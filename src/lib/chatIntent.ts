@@ -51,10 +51,10 @@ const GENERIC_REQUEST_WORDS = new Set([
 ]);
 
 function isGenericKnowledgeBaseRequest(text: string): boolean {
-  const words =
+  const words: string[] =
     text
       .toLocaleLowerCase()
-      .replaceAll("what's", "what is")
+      .replace(/what's/g, "what is")
       .match(/[\p{L}\p{N}]+/gu) ?? [];
   return (
     words.length > 0 &&
@@ -73,7 +73,8 @@ export function isKnowledgeBaseOverviewRequest(
     return true;
   }
 
-  const previousUserMessage = priorUserMessages.at(-1) ?? "";
+  const previousUserMessage =
+    priorUserMessages[priorUserMessages.length - 1] ?? "";
   const clarifiesKnowledgeBase = /\b(?:knowledge\s*base|collection|base)\b/i.test(
     question
   );
