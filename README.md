@@ -195,6 +195,11 @@ creates a **draft prerelease** with the files attached. Review the draft and
 publish it from GitHub Releases when ready. The workflow uses the repository's
 automatically provided `GITHUB_TOKEN`; no token secret needs to be added.
 
+You can also run it from **GitHub → Actions → Draft Release → Run workflow**.
+Enter an existing version tag; the workflow checks out that tag before building.
+The workflow file must first be present on the repository's default branch for
+the manual-run button to appear.
+
 These installers are currently unsigned. Configure platform signing and
 notarization before presenting macOS or Windows builds as trusted public
 installers; otherwise users may see operating-system security warnings. OCR
