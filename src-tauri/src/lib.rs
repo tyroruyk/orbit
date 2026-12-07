@@ -5,7 +5,11 @@ use serde::{Deserialize, Serialize};
 use sqlx::{AssertSqlSafe, Row, SqlitePool};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
-use std::{fs, path::PathBuf, time::Duration};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 use tauri::{AppHandle, Emitter, State, ipc::Channel};
 use tauri_plugin_opener::OpenerExt;
 use tauri_plugin_sql::{DbInstances, DbPool};
@@ -986,6 +990,7 @@ fn is_allowed_index_statement(statement: &IndexSqlStatement) -> bool {
 
     match query.as_str() {
         "CREATE TABLE IF NOT EXISTS folders ( path TEXT PRIMARY KEY, added_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP )"
+        | "CREATE TABLE IF NOT EXISTS pending_folder_scans ( path TEXT PRIMARY KEY )"
         | "CREATE TABLE IF NOT EXISTS files ( path TEXT PRIMARY KEY, name TEXT NOT NULL, extension TEXT NOT NULL, size INTEGER NOT NULL, content TEXT NOT NULL DEFAULT '' )"
         | "CREATE INDEX IF NOT EXISTS idx_files_name ON files (name)"
         | "CREATE INDEX IF NOT EXISTS idx_files_extension ON files (extension)"
@@ -1016,6 +1021,7 @@ fn is_allowed_index_statement(statement: &IndexSqlStatement) -> bool {
         | "DELETE FROM kg_nodes"
         | "DELETE FROM kg_edges"
         | "DELETE FROM kg_scope_state"
+        | "DELETE FROM pending_folder_scans"
         | "INSERT INTO file_chunks_fts (file_chunks_fts) VALUES ('rebuild')"
         | "DELETE FROM folders"
         | "DELETE FROM files" => no_values,
@@ -1024,6 +1030,8 @@ fn is_allowed_index_statement(statement: &IndexSqlStatement) -> bool {
         }
         "DELETE FROM files WHERE path = $1 OR path LIKE $2" => statement.values.len() == 2,
         "DELETE FROM folders WHERE path = $1" => statement.values.len() == 1,
+        "DELETE FROM pending_folder_scans WHERE path = $1" => statement.values.len() == 1,
+        "DELETE FROM pending_folder_scans WHERE path NOT IN (SELECT path FROM folders)" => no_values,
         "INSERT INTO knowledge_bases (id, name) VALUES ($1, $2)" => statement.values.len() == 2,
         "DELETE FROM knowledge_base_files WHERE knowledge_base_id = $1"
         | "DELETE FROM knowledge_bases WHERE id = $1" => statement.values.len() == 1,
@@ -1041,6 +1049,11 @@ fn is_allowed_index_statement(statement: &IndexSqlStatement) -> bool {
                 "INSERT OR REPLACE INTO files (path, name, extension, size, content) VALUES",
                 statement.values.len(),
                 5,
+            ) || is_placeholder_insert(
+                &query,
+                "INSERT OR IGNORE INTO pending_folder_scans (path) VALUES",
+                statement.values.len(),
+                1,
             ) || is_placeholder_insert(
                 &query,
                 "INSERT OR IGNORE INTO knowledge_base_files (knowledge_base_id, file_path) VALUES",
@@ -1391,22 +1404,182 @@ struct ScanResult {
     content_limit_reached: bool,
 }
 
+#[derive(Debug, Serialize)]
+struct ScanBatch {
+    files: Vec<IndexedFile>,
+    contents: Vec<ExtractedContent>,
+    processed_files: usize,
+}
+
+#[derive(Debug, Serialize)]
+struct ScanSummary {
+    folders: Vec<String>,
+    file_count: usize,
+    skipped: Vec<String>,
+    truncated: bool,
+    extraction_failures: usize,
+    extraction_failure_samples: Vec<String>,
+    extraction_warnings: usize,
+    extraction_warning_samples: Vec<String>,
+    content_truncated: usize,
+    content_limit_reached: bool,
+}
+
 /// Directories are visited without following symlinks, and unreadable or
 /// disappearing entries are skipped rather than aborting the scan.
-#[tauri::command]
+#[cfg(test)]
 fn scan_folders(folders: Vec<String>) -> Result<ScanResult, String> {
     scan_folders_inner(folders, false)
 }
 
 #[tauri::command]
-fn refresh_folders(folders: Vec<String>) -> Result<ScanResult, String> {
-    scan_folders_inner(folders, true)
+fn scan_folders_stream(
+    folders: Vec<String>,
+    extract_content: bool,
+    on_batch: Channel<ScanBatch>,
+) -> Result<ScanSummary, String> {
+    scan_folders_batched(folders, false, &[], extract_content, |batch| {
+        on_batch.send(batch).map_err(|error| error.to_string())
+    })
 }
 
+#[tauri::command]
+async fn scan_selected_files(
+    instances: State<'_, DbInstances>,
+    paths: Vec<String>,
+    on_batch: Channel<ScanBatch>,
+) -> Result<ScanSummary, String> {
+    const MAX_FILES: usize = 10_000;
+    const QUERY_CHUNK_SIZE: usize = 900;
+
+    let pool = {
+        let instances = instances.0.read().await;
+        match instances.get("sqlite:orbit.db") {
+            Some(DbPool::Sqlite(pool)) => pool.clone(),
+            _ => return Err("The local SQLite database is not loaded.".into()),
+        }
+    };
+
+    if paths.len() > MAX_FILES {
+        return Err(format!("Select no more than {MAX_FILES} files at a time."));
+    }
+
+    let mut requested_paths = Vec::with_capacity(paths.len());
+    let mut seen_paths = HashSet::with_capacity(paths.len());
+    for path in paths {
+        if seen_paths.insert(path.clone()) {
+            requested_paths.push(path);
+        }
+    }
+
+    let mut files = Vec::with_capacity(requested_paths.len());
+    for paths_chunk in requested_paths.chunks(QUERY_CHUNK_SIZE) {
+        let mut query_builder = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+            "SELECT path, name, extension FROM files WHERE path IN (",
+        );
+        let mut separated = query_builder.separated(", ");
+        for path in paths_chunk {
+            separated.push_bind(path);
+        }
+        drop(separated);
+        query_builder.push(")");
+
+        for (path, name, extension) in query_builder
+            .build_query_as::<(String, String, String)>()
+            .fetch_all(&pool)
+            .await
+            .map_err(|error| error.to_string())?
+        {
+            let metadata = fs::symlink_metadata(&path).map_err(|error| {
+                format!("Could not access selected file {path}: {error}")
+            })?;
+            if !metadata.is_file() || metadata.file_type().is_symlink() {
+                return Err(format!("Selected path is not a regular file: {path}"));
+            }
+
+            files.push(IndexedFile {
+                name,
+                path,
+                extension,
+                size: metadata.len(),
+            });
+        }
+    }
+
+    if files.len() != requested_paths.len() {
+        return Err("One or more selected files are no longer in the local index.".into());
+    }
+
+    scan_indexed_files_batched(
+        files,
+        Vec::new(),
+        Vec::new(),
+        false,
+        true,
+        16,
+        |batch| on_batch.send(batch).map_err(|error| error.to_string()),
+    )
+}
+
+#[tauri::command]
+fn refresh_folders(
+    folders: Vec<String>,
+    pending_folders: Vec<String>,
+) -> Result<ScanResult, String> {
+    scan_folders_inner_excluding(folders, true, &pending_folders)
+}
+
+#[cfg(test)]
 fn scan_folders_inner(
     folders: Vec<String>,
     skip_missing_roots: bool,
 ) -> Result<ScanResult, String> {
+    scan_folders_inner_excluding(folders, skip_missing_roots, &[])
+}
+
+fn scan_folders_inner_excluding(
+    folders: Vec<String>,
+    skip_missing_roots: bool,
+    excluded_folders: &[String],
+) -> Result<ScanResult, String> {
+    let mut files = Vec::new();
+    let mut contents = Vec::new();
+    let summary = scan_folders_batched(
+        folders,
+        skip_missing_roots,
+        excluded_folders,
+        true,
+        |mut batch| {
+            files.append(&mut batch.files);
+            contents.append(&mut batch.contents);
+            Ok(())
+        },
+    )?;
+
+    files.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+
+    Ok(ScanResult {
+        folders: summary.folders,
+        files,
+        contents,
+        skipped: summary.skipped,
+        truncated: summary.truncated,
+        extraction_failures: summary.extraction_failures,
+        extraction_failure_samples: summary.extraction_failure_samples,
+        extraction_warnings: summary.extraction_warnings,
+        extraction_warning_samples: summary.extraction_warning_samples,
+        content_truncated: summary.content_truncated,
+        content_limit_reached: summary.content_limit_reached,
+    })
+}
+
+fn scan_folders_batched(
+    folders: Vec<String>,
+    skip_missing_roots: bool,
+    excluded_folders: &[String],
+    extract_content: bool,
+    emit_batch: impl FnMut(ScanBatch) -> Result<(), String>,
+) -> Result<ScanSummary, String> {
     const MAX_FILES: usize = 10_000;
 
     let mut files = Vec::new();
@@ -1436,6 +1609,13 @@ fn scan_folders_inner(
         let mut pending = vec![PathBuf::from(folder)];
 
         while let Some(directory) = pending.pop() {
+            if excluded_folders
+                .iter()
+                .any(|excluded| directory.starts_with(Path::new(excluded.as_str())))
+            {
+                continue;
+            }
+
             // An unreadable directory is recorded and skipped; the scan continues.
             let entries = match fs::read_dir(&directory) {
                 Ok(entries) => entries,
@@ -1510,9 +1690,29 @@ fn scan_folders_inner(
         }
     }
 
-    files.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    scan_indexed_files_batched(
+        files,
+        valid_folders,
+        skipped,
+        truncated,
+        extract_content,
+        128,
+        emit_batch,
+    )
+}
 
-    let mut contents = Vec::new();
+fn scan_indexed_files_batched(
+    mut files: Vec<IndexedFile>,
+    folders: Vec<String>,
+    skipped: Vec<String>,
+    truncated: bool,
+    extract_content: bool,
+    batch_file_limit: usize,
+    mut emit_batch: impl FnMut(ScanBatch) -> Result<(), String>,
+) -> Result<ScanSummary, String> {
+    const BATCH_CONTENT_BYTE_LIMIT: usize = 512 * 1024;
+
+    files.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
     let mut extraction_failures = 0;
     let mut extraction_failure_samples = Vec::new();
     let mut extraction_warnings = 0;
@@ -1520,51 +1720,100 @@ fn scan_folders_inner(
     let mut content_truncated = 0;
     let mut content_limit_reached = false;
     let mut remaining_content_bytes = MAX_SCAN_CONTENT_BYTES;
+    let file_count = files.len();
+    let mut batch_files = Vec::with_capacity(batch_file_limit);
+    let mut batch_contents = Vec::new();
+    let mut batch_content_bytes = 0;
 
-    for (file_index, file) in files.iter().enumerate() {
-        let extracted = match extract_file(&PathBuf::from(&file.path), &file.extension, file.size) {
-            Ok(Some(extracted)) => extracted,
-            Ok(None) => continue,
-            Err(error) => {
-                extraction_failures += 1;
-                if extraction_failure_samples.len() < 5 {
-                    extraction_failure_samples.push(format!("{}: {error}", file.name));
+    for (file_index, file) in files.into_iter().enumerate() {
+        if extract_content && remaining_content_bytes == 0 {
+            content_limit_reached = true;
+        } else if extract_content {
+            let extracted = match extract_file(
+                &PathBuf::from(&file.path),
+                &file.extension,
+                file.size,
+            ) {
+                Ok(Some(extracted)) => extracted,
+                Ok(None) => {
+                    batch_files.push(file);
+                    if batch_files.len() >= batch_file_limit {
+                        emit_batch(ScanBatch {
+                            files: std::mem::take(&mut batch_files),
+                            contents: std::mem::take(&mut batch_contents),
+                            processed_files: file_index + 1,
+                        })?;
+                        batch_content_bytes = 0;
+                    }
+                    continue;
                 }
-                continue;
+                Err(error) => {
+                    extraction_failures += 1;
+                    if extraction_failure_samples.len() < 5 {
+                        extraction_failure_samples.push(format!("{}: {error}", file.name));
+                    }
+                    batch_files.push(file);
+                    if batch_files.len() >= batch_file_limit {
+                        emit_batch(ScanBatch {
+                            files: std::mem::take(&mut batch_files),
+                            contents: std::mem::take(&mut batch_contents),
+                            processed_files: file_index + 1,
+                        })?;
+                        batch_content_bytes = 0;
+                    }
+                    continue;
+                }
+            };
+
+            for warning in &extracted.warnings {
+                extraction_warnings += 1;
+                if extraction_warning_samples.len() < 5 {
+                    extraction_warning_samples.push(format!("{}: {warning}", file.name));
+                }
             }
-        };
 
-        for warning in &extracted.warnings {
-            extraction_warnings += 1;
-            if extraction_warning_samples.len() < 5 {
-                extraction_warning_samples.push(format!("{}: {warning}", file.name));
+            let max_bytes = MAX_FILE_CONTENT_BYTES.min(remaining_content_bytes);
+            let (content, file_truncated) =
+                truncate_to_utf8_boundary(extracted.text, max_bytes);
+            if extracted.truncated || file_truncated {
+                content_truncated += 1;
+            }
+
+            remaining_content_bytes = remaining_content_bytes.saturating_sub(content.len());
+            if !content.is_empty() {
+                batch_content_bytes += content.len();
+                batch_contents.push(ExtractedContent {
+                    path: file.path.clone(),
+                    content,
+                });
             }
         }
 
-        let max_bytes = MAX_FILE_CONTENT_BYTES.min(remaining_content_bytes);
-        let (content, file_truncated) = truncate_to_utf8_boundary(extracted.text, max_bytes);
-        if extracted.truncated || file_truncated {
-            content_truncated += 1;
-        }
+        batch_files.push(file);
 
-        remaining_content_bytes = remaining_content_bytes.saturating_sub(content.len());
-        if !content.is_empty() {
-            contents.push(ExtractedContent {
-                path: file.path.clone(),
-                content,
-            });
-        }
-
-        if remaining_content_bytes == 0 {
-            content_limit_reached = file_index + 1 < files.len();
-            break;
+        if batch_files.len() >= batch_file_limit
+            || batch_content_bytes >= BATCH_CONTENT_BYTE_LIMIT
+        {
+            emit_batch(ScanBatch {
+                files: std::mem::take(&mut batch_files),
+                contents: std::mem::take(&mut batch_contents),
+                processed_files: file_index + 1,
+            })?;
+            batch_content_bytes = 0;
         }
     }
 
-    Ok(ScanResult {
-        folders: valid_folders,
-        files,
-        contents,
+    if !batch_files.is_empty() {
+        emit_batch(ScanBatch {
+            files: batch_files,
+            contents: batch_contents,
+            processed_files: file_count,
+        })?;
+    }
+
+    Ok(ScanSummary {
+        folders,
+        file_count,
         skipped,
         truncated,
         extraction_failures,
@@ -1648,7 +1897,8 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .invoke_handler(tauri::generate_handler![
-            scan_folders,
+            scan_folders_stream,
+            scan_selected_files,
             refresh_folders,
             watch_index_folders,
             execute_index_transaction,
@@ -1734,6 +1984,7 @@ mod tests {
     fn allows_generated_placeholder_inserts_only() {
         for query in [
             "CREATE TABLE IF NOT EXISTS knowledge_bases ( id TEXT PRIMARY KEY, name TEXT NOT NULL COLLATE NOCASE UNIQUE, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP )",
+            "CREATE TABLE IF NOT EXISTS pending_folder_scans ( path TEXT PRIMARY KEY )",
             "CREATE TABLE IF NOT EXISTS knowledge_base_files ( knowledge_base_id TEXT NOT NULL, file_path TEXT NOT NULL, PRIMARY KEY (knowledge_base_id, file_path) )",
             "CREATE TABLE IF NOT EXISTS file_chunks ( id INTEGER PRIMARY KEY AUTOINCREMENT, file_path TEXT NOT NULL, chunk_index INTEGER NOT NULL, heading TEXT NOT NULL DEFAULT '', content TEXT NOT NULL, char_count INTEGER NOT NULL DEFAULT 0, UNIQUE(file_path, chunk_index) )",
             "CREATE INDEX IF NOT EXISTS idx_file_chunks_path ON file_chunks (file_path)",
@@ -1743,6 +1994,7 @@ mod tests {
             "CREATE INDEX IF NOT EXISTS idx_chunk_embeddings_model ON chunk_embeddings (model)",
             "DELETE FROM knowledge_bases",
             "DELETE FROM knowledge_base_files WHERE file_path NOT IN (SELECT path FROM files)",
+            "DELETE FROM pending_folder_scans WHERE path NOT IN (SELECT path FROM folders)",
             "DELETE FROM file_chunks WHERE file_path NOT IN (SELECT path FROM files)",
             "DELETE FROM file_chunk_state WHERE file_path NOT IN (SELECT path FROM files)",
             "DELETE FROM chunk_embeddings WHERE chunk_id NOT IN (SELECT id FROM file_chunks)",
@@ -1764,6 +2016,12 @@ mod tests {
         let statement = IndexSqlStatement {
             query: "INSERT OR IGNORE INTO knowledge_base_files (knowledge_base_id, file_path) VALUES ($1, $2), ($3, $4)".into(),
             values: vec![serde_json::Value::Null; 4],
+        };
+        assert!(is_allowed_index_statement(&statement));
+
+        let statement = IndexSqlStatement {
+            query: "INSERT OR IGNORE INTO pending_folder_scans (path) VALUES ($1), ($2)".into(),
+            values: vec![serde_json::Value::Null; 2],
         };
         assert!(is_allowed_index_statement(&statement));
     }
@@ -1836,6 +2094,114 @@ mod tests {
         assert_eq!(result.extraction_failures, 0);
     }
 
+    #[test]
+    fn streams_file_metadata_in_bounded_batches() {
+        let root = fixture("scan-batches");
+        for index in 0..129 {
+            fs::write(root.join(format!("{index:03}.bin")), b"binary").unwrap();
+        }
+
+        let mut batch_sizes = Vec::new();
+        let result = scan_folders_batched(
+            vec![root.to_string_lossy().to_string()],
+            false,
+            &[],
+            false,
+            |batch| {
+                batch_sizes.push(batch.files.len());
+                assert!(batch.files.len() <= 128);
+                assert!(batch.contents.is_empty());
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        assert_eq!(result.file_count, 129);
+        assert_eq!(batch_sizes, vec![128, 1]);
+    }
+
+    #[test]
+    fn metadata_scan_does_not_extract_text() {
+        let root = fixture("metadata-only-scan");
+        fs::write(root.join("notes.txt"), "not extracted during folder add").unwrap();
+
+        let mut scanned_files = Vec::new();
+        let result = scan_folders_batched(
+            vec![root.to_string_lossy().to_string()],
+            false,
+            &[],
+            false,
+            |batch| {
+                scanned_files.extend(batch.files);
+                assert!(batch.contents.is_empty());
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        assert_eq!(result.file_count, 1);
+        assert_eq!(scanned_files[0].name, "notes.txt");
+        assert_eq!(result.extraction_failures, 0);
+    }
+
+    #[test]
+    fn selected_file_scan_extracts_only_requested_files() {
+        let root = fixture("selected-file-scan");
+        let selected = root.join("selected.txt");
+        let unselected = root.join("unselected.txt");
+        fs::write(&selected, "selected content").unwrap();
+        fs::write(&unselected, "must not be scanned").unwrap();
+
+        let mut batches = Vec::new();
+        let result = scan_indexed_files_batched(
+            vec![IndexedFile {
+                name: "selected.txt".into(),
+                path: selected.to_string_lossy().to_string(),
+                extension: "txt".into(),
+                size: fs::metadata(&selected).unwrap().len(),
+            }],
+            Vec::new(),
+            Vec::new(),
+            false,
+            true,
+            16,
+            |batch| {
+                batches.push(batch);
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        assert_eq!(result.file_count, 1);
+        assert_eq!(batches[0].files.len(), 1);
+        assert_eq!(
+            batches[0].files[0].path,
+            selected.to_string_lossy().to_string()
+        );
+        assert_eq!(batches[0].contents[0].content, "selected content");
+    }
+
+    #[test]
+    fn caps_total_extracted_content_for_large_folders() {
+        let root = fixture("scan-content-limit");
+        let content = "x".repeat(MAX_FILE_CONTENT_BYTES);
+        for index in 0..17 {
+            fs::write(root.join(format!("{index:02}.txt")), &content).unwrap();
+        }
+
+        let result = scan_folders(vec![root.to_string_lossy().to_string()]).unwrap();
+
+        assert_eq!(
+            result
+                .contents
+                .iter()
+                .map(|file| file.content.len())
+                .sum::<usize>(),
+            MAX_SCAN_CONTENT_BYTES
+        );
+        assert!(result.content_limit_reached);
+    }
+
     #[cfg(unix)]
     #[test]
     fn unreadable_directory_is_skipped_not_fatal() {
@@ -1891,6 +2257,24 @@ mod tests {
         assert_eq!(result.folders, vec![root.to_string_lossy().to_string()]);
         assert_eq!(names(&result), vec!["kept.txt"]);
         assert_eq!(result.skipped, vec![missing.to_string_lossy().to_string()]);
+    }
+
+    #[test]
+    fn watcher_refresh_excludes_pending_nested_folders() {
+        let root = fixture("watch-pending-nested");
+        let pending = root.join("pending");
+        fs::create_dir_all(&pending).unwrap();
+        fs::write(root.join("kept.txt"), "indexed").unwrap();
+        fs::write(pending.join("deferred.txt"), "not indexed yet").unwrap();
+
+        let result = scan_folders_inner_excluding(
+            vec![root.to_string_lossy().to_string()],
+            true,
+            &[pending.to_string_lossy().to_string()],
+        )
+        .unwrap();
+
+        assert_eq!(names(&result), vec!["kept.txt"]);
     }
 
     #[test]

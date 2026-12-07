@@ -221,19 +221,21 @@ calls.
 
 ### 6.1 Initial and explicit scan
 
-1. The user selects a folder using the Tauri dialog.
-2. The frontend invokes `scan_folders` with the selected roots.
-3. Rust validates roots, walks directories without following symlinks, skips
-   hidden paths, deduplicates overlapping roots, and gathers file metadata.
-4. Rust attempts local text extraction for recognized formats and returns
-   metadata, extracted content, and scan diagnostics.
-5. The frontend replaces the saved folder and file index atomically through
-   `replaceIndex()`.
-6. The UI refreshes its folder/file state and configures recursive watching.
+1. Adding a folder in File Search invokes `scan_folders_stream` with text
+   extraction disabled. Rust gathers file metadata and streams bounded batches
+   through a Tauri channel; the frontend persists each batch to SQLite and
+   rebuilds the search index when the scan completes.
+2. The Knowledge Base source picker displays the indexed folder tree and files.
+   The user can select individual files or all available files under a folder.
+3. **Add selected files** invokes `scan_selected_files` only for those indexed
+   paths. Rust verifies each path is still an indexed regular file, extracts
+   its content, and streams bounded batches; the frontend persists them, rebuilds
+   full-text search, and then attaches the selected paths to the collection.
 
 Scanning has explicit bounds: at most 10,000 files per scan; documents above
 10 MiB are not extracted; extracted content is capped at 256 KiB per file and
-24 MiB per scan. Spreadsheet parsing is capped at 50,000 cells. OCR is bounded
+4 MiB per scan. Scan batches contain at most 128 file records and about 512 KiB
+of extracted content. Spreadsheet parsing is capped at 50,000 cells. OCR is bounded
 by image/page limits in `extraction.rs`. Extraction failures and truncation
 affect content availability, not whether file metadata is retained. An
 interactive scan fails for a missing/inaccessible root; unreadable subfolders
@@ -250,12 +252,21 @@ At startup the frontend migrates the database, reads persisted folders and
 files, then configures the watcher. Startup displays stored index rows; it does
 not perform a full scan.
 
+Adding a folder from File Search indexes file metadata only and marks it as
+pending; it does not extract text or run OCR. Pending roots are excluded from
+watcher refreshes, including when a pending root is nested below an already
+watched folder. Adding selected files to a Knowledge Base extracts only those
+files, not every file in their folders. A root remains pending until every
+currently indexed file in that root belongs to the selected Knowledge Base;
+then the frontend clears its pending state and enables recursive watching.
+
 Rust's `watch_index_folders` watches valid roots recursively and emits
 `index-changed` for create, modify, remove, or generic filesystem events. The
 frontend debounces these events for 700 ms and calls `refresh_folders`.
-Refresh rescans current roots, tolerates roots that were deleted, then replaces
-the index. Overlapping refresh requests are coalesced so a pending change is
-processed after the active scan. Watcher errors are emitted separately as
+Refresh rescans indexed roots, tolerates roots that were deleted, excludes
+pending roots, then replaces the index while retaining pending folder
+registrations. Overlapping refresh requests are coalesced so a pending change
+is processed after the active scan. Watcher errors are emitted separately as
 `index-watch-error`.
 
 Changes made while ORBIT is closed are discovered on a later refresh/scan, not
@@ -401,8 +412,9 @@ The current frontend-facing Rust command surface is registered in `run()`:
 
 | Command | Responsibility |
 |---|---|
-| `scan_folders` | Validate and scan selected roots; return metadata, text, and diagnostics |
-| `refresh_folders` | Rescan existing roots while tolerating deleted roots |
+| `scan_folders_stream` | Validate and scan selected roots; stream bounded batches and return diagnostics |
+| `scan_selected_files` | Validate indexed file paths and stream bounded text-extraction batches |
+| `refresh_folders` | Rescan indexed roots while tolerating deleted roots and excluding pending roots |
 | `watch_index_folders` | Replace recursive watcher configuration |
 | `execute_index_transaction` | Audit and atomically execute serialized frontend writes |
 | `open_indexed_file` | Open an indexed path using the operating system |

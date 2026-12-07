@@ -7,7 +7,7 @@ use zip::ZipArchive;
 
 pub const MAX_DOCUMENT_BYTES: u64 = 10 * 1024 * 1024;
 pub const MAX_FILE_CONTENT_BYTES: usize = 256 * 1024;
-pub const MAX_SCAN_CONTENT_BYTES: usize = 24 * 1024 * 1024;
+pub const MAX_SCAN_CONTENT_BYTES: usize = 4 * 1024 * 1024;
 
 const MAX_XML_PART_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_WORKBOOK_CELLS: usize = 50_000;

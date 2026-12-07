@@ -1,7 +1,16 @@
-import { useEffect, useMemo, useState, type FormEvent } from "react";
+import {
+  useEffect,
+  useMemo,
+  useState,
+  type FormEvent,
+  type ReactNode,
+} from "react";
 import { invoke } from "@tauri-apps/api/core";
 import {
+  ChevronRight,
   FileText,
+  Folder,
+  FolderOpen,
   Library,
   Maximize2,
   MessageSquare,
@@ -19,16 +28,22 @@ import {
   getKnowledgeBases,
   removeKnowledgeBaseFile,
   type IndexedFile,
+  type IndexedFolder,
   type KnowledgeBase,
 } from "./lib/database";
+import { buildFolderTree, type FolderTreeNode } from "./lib/fileTree";
+import { scanAndPersistSelectedFiles } from "./lib/folderScan";
 
 type KnowledgeBasePageProps = {
   indexedFiles: IndexedFile[];
+  indexedFolders: IndexedFolder[];
+  onFoldersProcessed: (folders: string[]) => Promise<void>;
   onOpenFullGraph: (knowledgeBaseId: string) => void;
   onAskAboutNode: (knowledgeBaseId: string, prompt: string) => void;
 };
 
-const SOURCE_LIST_LIMIT = 100;
+const SOURCE_FILE_LIMIT = 300;
+const SOURCE_FOLDER_LIMIT = 300;
 
 function formatFileSize(size: number): string {
   if (size < 1024) return `${size} B`;
@@ -42,6 +57,8 @@ function getErrorMessage(error: unknown): string {
 
 export default function KnowledgeBasePage({
   indexedFiles,
+  indexedFolders,
+  onFoldersProcessed,
   onOpenFullGraph,
   onAskAboutNode,
 }: KnowledgeBasePageProps) {
@@ -58,9 +75,16 @@ export default function KnowledgeBasePage({
   const [isLoadingBases, setIsLoadingBases] = useState(true);
   const [isLoadingSources, setIsLoadingSources] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
+  const [isProcessingSources, setIsProcessingSources] = useState(false);
+  const [processedFileCount, setProcessedFileCount] = useState(0);
+  const [processingTotal, setProcessingTotal] = useState(0);
   const [error, setError] = useState<string | null>(null);
+  const [sourceNotice, setSourceNotice] = useState<string | null>(null);
   const [kbGraph, setKbGraph] = useState<GraphData | null>(null);
   const [isLoadingGraph, setIsLoadingGraph] = useState(false);
+  const [expandedSourceFolders, setExpandedSourceFolders] = useState<Set<string>>(
+    () => new Set()
+  );
   const [selectedGraphNodeKey, setSelectedGraphNodeKey] = useState<
     string | null
   >(null);
@@ -89,6 +113,7 @@ export default function KnowledgeBasePage({
   useEffect(() => {
     setSelectedPaths(new Set());
     setSourceQuery("");
+    setSourceNotice(null);
     setIsAddingSources(false);
     setIsDeleteConfirming(false);
 
@@ -153,17 +178,156 @@ export default function KnowledgeBasePage({
     () => new Set(sourceFiles.map((file) => file.path)),
     [sourceFiles]
   );
-  const matchingFiles = useMemo(() => {
+  const sourceFolderTree = useMemo(() => {
     const query = sourceQuery.trim().toLocaleLowerCase();
-    return indexedFiles.filter(
-      (file) =>
-        !sourcePaths.has(file.path) &&
-        (!query ||
-          file.name.toLocaleLowerCase().includes(query) ||
-          file.path.toLocaleLowerCase().includes(query))
+    function filterNode(node: FolderTreeNode): FolderTreeNode {
+      const files = node.files.filter(
+        (file) =>
+          !sourcePaths.has(file.path) &&
+          (!query ||
+            file.name.toLocaleLowerCase().includes(query) ||
+            file.path.toLocaleLowerCase().includes(query))
+      );
+      const directories = node.directories
+        .map(filterNode)
+        .filter((directory) => directory.fileCount > 0);
+      return {
+        ...node,
+        files,
+        directories,
+        fileCount:
+          files.length +
+          directories.reduce((count, directory) => count + directory.fileCount, 0),
+      };
+    }
+
+    return buildFolderTree(indexedFolders, indexedFiles)
+      .map(filterNode)
+      .filter((folder) => !query || folder.fileCount > 0);
+  }, [indexedFiles, indexedFolders, sourcePaths, sourceQuery]);
+  const candidateFileCount = sourceFolderTree.reduce(
+    (count, folder) => count + folder.fileCount,
+    0
+  );
+
+  function getFolderFiles(node: FolderTreeNode): IndexedFile[] {
+    return [
+      ...node.files,
+      ...node.directories.flatMap(getFolderFiles),
+    ];
+  }
+
+  function toggleFolderSelection(node: FolderTreeNode) {
+    const paths = getFolderFiles(node).map((file) => file.path);
+    if (paths.length === 0) return;
+
+    setSelectedPaths((current) => {
+      const next = new Set(current);
+      const allSelected = paths.every((path) => current.has(path));
+      for (const path of paths) {
+        if (allSelected) next.delete(path);
+        else next.add(path);
+      }
+      return next;
+    });
+  }
+
+  function areFolderFilesSelected(node: FolderTreeNode): boolean {
+    return (
+      node.fileCount > 0 &&
+      node.files.every((file) => selectedPaths.has(file.path)) &&
+      node.directories.every(areFolderFilesSelected)
     );
-  }, [indexedFiles, sourcePaths, sourceQuery]);
-  const visibleFiles = matchingFiles.slice(0, SOURCE_LIST_LIMIT);
+  }
+
+  function toggleSourceFolder(path: string) {
+    setExpandedSourceFolders((current) => {
+      const next = new Set(current);
+      if (next.has(path)) next.delete(path);
+      else next.add(path);
+      return next;
+    });
+  }
+
+  function renderSourceFolder(node: FolderTreeNode, depth = 0) {
+    if (renderedSourceFolderCount >= SOURCE_FOLDER_LIMIT) return null;
+    renderedSourceFolderCount += 1;
+    const isExpanded = expandedSourceFolders.has(node.path);
+    const allSelected = areFolderFilesSelected(node);
+    const visibleFiles = node.files.slice(
+      0,
+      Math.max(0, SOURCE_FILE_LIMIT - renderedSourceFileCount)
+    );
+    renderedSourceFileCount += visibleFiles.length;
+    const visibleDirectories: ReactNode[] = [];
+    if (isExpanded) {
+      for (const directory of node.directories) {
+        if (renderedSourceFolderCount >= SOURCE_FOLDER_LIMIT) break;
+        visibleDirectories.push(renderSourceFolder(directory, depth + 1));
+      }
+    }
+
+    return (
+      <div className="tree-folder" key={node.path}>
+        <div
+          className="tree-folder-row knowledge-source-folder-row"
+          style={{ paddingLeft: `${depth * 18}px` }}
+        >
+          <button
+            className="tree-folder-toggle"
+            aria-expanded={isExpanded}
+            onClick={() => toggleSourceFolder(node.path)}
+            title={depth === 0 ? node.path : node.name}
+          >
+            <ChevronRight
+              className={`tree-chevron ${isExpanded ? "expanded" : ""}`}
+              size={15}
+            />
+            {isExpanded ? <FolderOpen size={17} /> : <Folder size={17} />}
+            <span>{depth === 0 ? node.path : node.name}</span>
+            <small>
+              {node.fileCount} file{node.fileCount === 1 ? "" : "s"}
+            </small>
+          </button>
+          <button
+            className="secondary-button knowledge-folder-select"
+            disabled={isSaving || node.fileCount === 0}
+            onClick={() => toggleFolderSelection(node)}
+          >
+            {allSelected ? "Deselect all" : "Select all"}
+          </button>
+        </div>
+
+        {isExpanded && (
+          <div className="tree-children">
+            {visibleDirectories}
+            {visibleFiles.map((file) => (
+              <label
+                className="knowledge-candidate"
+                key={file.path}
+                style={{ paddingLeft: `${(depth + 1) * 18 + 15}px` }}
+              >
+                <input
+                  checked={selectedPaths.has(file.path)}
+                  disabled={isSaving}
+                  onChange={() => toggleSource(file.path)}
+                  type="checkbox"
+                />
+                <FileText size={15} />
+                <span>
+                  <strong>{file.name}</strong>
+                  <small>{formatFileSize(file.size)}</small>
+                </span>
+              </label>
+            ))}
+            {node.fileCount === 0 && (
+              <p className="index-empty">No indexed files in this folder yet.</p>
+            )}
+          </div>
+        )}
+      </div>
+    );
+  }
 
   async function handleCreate(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -213,17 +377,68 @@ export default function KnowledgeBasePage({
 
   async function handleAddSources() {
     if (!activeId || selectedPaths.size === 0 || isSaving) return;
+    const filePaths = [...selectedPaths];
     setError(null);
+    setSourceNotice(null);
     setIsSaving(true);
+    setIsProcessingSources(true);
+    setProcessedFileCount(0);
+    setProcessingTotal(filePaths.length);
     try {
-      await addKnowledgeBaseFiles(activeId, [...selectedPaths]);
-      setSourceFiles(await getKnowledgeBaseFiles(activeId));
+      const summary = await scanAndPersistSelectedFiles(
+        filePaths,
+        setProcessedFileCount
+      );
+      await addKnowledgeBaseFiles(activeId, filePaths);
+      const nextSourceFiles = await getKnowledgeBaseFiles(activeId);
+      const sourceFilePaths = new Set(nextSourceFiles.map((file) => file.path));
+      const processedFolders = buildFolderTree(indexedFolders, indexedFiles)
+        .filter((folder) => {
+          const paths = getFolderFiles(folder).map((file) => file.path);
+          return paths.length > 0 && paths.every((path) => sourceFilePaths.has(path));
+        })
+        .map((folder) => folder.path);
+      await onFoldersProcessed(processedFolders);
+      setSourceFiles(nextSourceFiles);
       setKnowledgeBases(await getKnowledgeBases());
       setSelectedPaths(new Set());
       setIsAddingSources(false);
+      const notices = [
+        `Indexed and added ${summary.file_count} file${
+          summary.file_count === 1 ? "" : "s"
+        } to this knowledge base.`,
+      ];
+      if (summary.extraction_failures > 0) {
+        notices.push(
+          `Text extraction failed for ${summary.extraction_failures} file${
+            summary.extraction_failures === 1 ? "" : "s"
+          }; filenames were still added.`
+        );
+      }
+      if (summary.extraction_warnings > 0) {
+        notices.push(
+          `Text extraction was incomplete for ${summary.extraction_warnings} file${
+            summary.extraction_warnings === 1 ? "" : "s"
+          }.`
+        );
+      }
+      if (summary.content_truncated > 0) {
+        notices.push(
+          `Extracted text was capped for ${summary.content_truncated} file${
+            summary.content_truncated === 1 ? "" : "s"
+          }.`
+        );
+      }
+      if (summary.content_limit_reached) {
+        notices.push(
+          "The per-scan text limit was reached; some selected file contents were not indexed."
+        );
+      }
+      setSourceNotice(notices.join(" "));
     } catch (addError) {
-      setError(`Could not add sources: ${getErrorMessage(addError)}`);
+      setError(`Could not index and add sources: ${getErrorMessage(addError)}`);
     } finally {
+      setIsProcessingSources(false);
       setIsSaving(false);
     }
   }
@@ -245,6 +460,9 @@ export default function KnowledgeBasePage({
     }
   }
 
+  let renderedSourceFileCount = 0;
+  let renderedSourceFolderCount = 0;
+
   return (
     <section className="page-content knowledge-page">
       <div className="page-heading">
@@ -258,6 +476,11 @@ export default function KnowledgeBasePage({
       {error && (
         <p className="index-error" role="alert">
           {error}
+        </p>
+      )}
+      {sourceNotice && (
+        <p className="index-notice" role="status">
+          {sourceNotice}
         </p>
       )}
 
@@ -325,11 +548,14 @@ export default function KnowledgeBasePage({
                 <div className="knowledge-actions">
                   <button
                     className="primary-button"
-                    disabled={isAddingSources || isSaving || indexedFiles.length === 0}
-                    onClick={() => setIsAddingSources(true)}
+                    disabled={isAddingSources || isSaving || isLoadingSources}
+                    onClick={() => {
+                      setExpandedSourceFolders(new Set());
+                      setIsAddingSources(true);
+                    }}
                   >
                     <Plus size={15} />
-                    Add sources
+                    Add files
                   </button>
                   <button
                     className="icon-button knowledge-delete"
@@ -375,9 +601,10 @@ export default function KnowledgeBasePage({
               {isAddingSources && (
                 <div className="knowledge-source-picker">
                   <div className="knowledge-picker-heading">
-                    <strong>Add indexed files</strong>
+                    <strong>Add files</strong>
                     <button
                       className="icon-button"
+                      disabled={isSaving}
                       onClick={() => setIsAddingSources(false)}
                       title="Close source picker"
                     >
@@ -386,34 +613,45 @@ export default function KnowledgeBasePage({
                   </div>
                   <input
                     aria-label="Filter indexed files"
+                    disabled={isSaving}
                     onChange={(event) => setSourceQuery(event.target.value)}
                     placeholder="Filter by file name or path..."
                     value={sourceQuery}
                   />
+                  {isProcessingSources && (
+                    <div
+                      className="index-scan-progress"
+                      role="progressbar"
+                      aria-label="Indexing selected files"
+                      aria-valuetext={`Indexed ${processedFileCount} of ${processingTotal} files`}
+                    >
+                      <span />
+                    </div>
+                  )}
+                  {isProcessingSources && (
+                    <p className="index-empty" role="status">
+                      Extracting and indexing {processedFileCount} of{" "}
+                      {processingTotal} selected file
+                      {processingTotal === 1 ? "" : "s"}…
+                    </p>
+                  )}
                   <div className="knowledge-candidates">
-                    {visibleFiles.map((file) => (
-                      <label className="knowledge-candidate" key={file.path}>
-                        <input
-                          checked={selectedPaths.has(file.path)}
-                          onChange={() => toggleSource(file.path)}
-                          type="checkbox"
-                        />
-                        <FileText size={15} />
-                        <span>
-                          <strong>{file.name}</strong>
-                          <small>{file.path}</small>
-                        </span>
-                      </label>
-                    ))}
-                    {matchingFiles.length === 0 && (
+                    {sourceFolderTree.map((folder) =>
+                      renderSourceFolder(folder)
+                    )}
+                    {candidateFileCount === 0 && (
                       <p className="index-empty">
-                        No indexed files available to add.
+                        {indexedFolders.length === 0
+                          ? "Add a folder in File Search to browse files here."
+                          : sourceQuery
+                          ? "No files match this filter."
+                          : "No unassigned indexed files are available to add."}
                       </p>
                     )}
-                    {matchingFiles.length > SOURCE_LIST_LIMIT && (
+                    {candidateFileCount > SOURCE_FILE_LIMIT && (
                       <p className="index-empty">
-                        Showing {SOURCE_LIST_LIMIT} of {matchingFiles.length}.
-                        Filter to narrow the list.
+                        Showing up to {SOURCE_FILE_LIMIT} files at a time. Filter
+                        to find other files.
                       </p>
                     )}
                   </div>
@@ -421,10 +659,13 @@ export default function KnowledgeBasePage({
                     <span>{selectedPaths.size} selected</span>
                     <button
                       className="primary-button"
-                      disabled={selectedPaths.size === 0 || isSaving}
+                      disabled={
+                        selectedPaths.size === 0 ||
+                        isSaving
+                      }
                       onClick={() => void handleAddSources()}
                     >
-                      Add selected
+                      Add selected files
                     </button>
                   </div>
                 </div>
@@ -461,8 +702,8 @@ export default function KnowledgeBasePage({
                     <strong>This knowledge base has no sources yet</strong>
                     <p>
                       {indexedFiles.length === 0
-                        ? "Index a folder from File Search before adding sources."
-                        : "Add indexed files to build a focused collection."}
+                        ? "Add a folder in File Search to index metadata, then select files here to extract and add them."
+                        : "Select indexed files here to extract their text and add them to this collection."}
                     </p>
                   </div>
                 )}

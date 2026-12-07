@@ -30,6 +30,8 @@ import ChatPage, { type ChatSeed } from "./ChatPage";
 import GraphPage from "./GraphPage";
 import KnowledgeBasePage from "./KnowledgeBasePage";
 import {
+  completeFolderMetadataScan,
+  completeScannedFolderScan,
   addKnowledgeBaseFiles,
   clearChunkCache,
   clearEmbeddingCache,
@@ -38,9 +40,11 @@ import {
   getIndexedFolders,
   getKnowledgeBaseIdsForFile,
   getKnowledgeBases,
+  getPendingFolderScans,
   getSavedFiles,
   getStorageStats,
   migrateIndex,
+  registerFolders,
   removeFolder,
   replaceIndex,
   resetAllLocalData,
@@ -52,6 +56,7 @@ import {
   type StorageStats,
 } from "./lib/database";
 import { buildFolderTree, type FolderTreeNode } from "./lib/fileTree";
+import { scanAndPersistFolders } from "./lib/folderScan";
 
 type Page = "chat" | "search" | "library" | "graph" | "settings";
 type FilePickerOrigin = "tree" | "results";
@@ -118,7 +123,7 @@ function getScanNotice(result: ScanResult): string | null {
   }
   if (result.content_limit_reached) {
     notices.push(
-      "The 24 MiB per-scan content limit was reached; later file contents were not indexed."
+      "The 4 MiB per-scan content limit was reached; later file contents were not indexed."
     );
   }
 
@@ -196,6 +201,24 @@ function App() {
     }
   }, []);
 
+  const handleFoldersProcessed = useCallback(
+    async (folders: string[]) => {
+      if (folders.length === 0) return;
+
+      await completeScannedFolderScan(folders);
+      const savedFolders = await getIndexedFolders();
+      const pendingFolders = new Set(await getPendingFolderScans());
+      setSelectedFolders(savedFolders);
+      setIndexedFiles(await getSavedFiles());
+      await syncIndexWatcher(
+        savedFolders
+          .filter((folder) => !pendingFolders.has(folder.path))
+          .map((folder) => folder.path)
+      );
+    },
+    [syncIndexWatcher]
+  );
+
   const refreshWatchedIndex = useCallback(async () => {
     if (isScanningRef.current) return;
     if (watcherRefreshInProgress.current) {
@@ -209,9 +232,31 @@ function App() {
     try {
       do {
         watcherRefreshPending.current = false;
-        const folders = (await getIndexedFolders()).map((folder) => folder.path);
-        const result = await invoke<ScanResult>("refresh_folders", { folders });
-        await replaceIndex(result.folders, result.files, result.contents);
+        const allFolders = await getIndexedFolders();
+        const pendingFolders = new Set(await getPendingFolderScans());
+        const foldersToScan = allFolders
+          .filter((folder) => !pendingFolders.has(folder.path))
+          .map((folder) => folder.path);
+        if (foldersToScan.length === 0) break;
+
+        const result = await invoke<ScanResult>("refresh_folders", {
+          folders: foldersToScan,
+          pendingFolders: [...pendingFolders],
+        });
+        const retainedPendingFolders = allFolders
+          .filter((folder) => pendingFolders.has(folder.path))
+          .map((folder) => folder.path);
+        const retainedFolderPaths = new Set([
+          ...result.folders,
+          ...retainedPendingFolders,
+        ]);
+        await replaceIndex(
+          allFolders
+            .map((folder) => folder.path)
+            .filter((folder) => retainedFolderPaths.has(folder)),
+          result.files,
+          result.contents
+        );
 
         setSelectedFolders(await getIndexedFolders());
         setIndexedFiles(result.files);
@@ -219,7 +264,7 @@ function App() {
         setIndexNotice(
           getScanNotice(result) ?? "Files updated automatically."
         );
-        if (result.folders.join("\0") !== folders.join("\0")) {
+        if (result.folders.join("\0") !== foldersToScan.join("\0")) {
           await syncIndexWatcher(result.folders);
         }
 
@@ -267,11 +312,16 @@ function App() {
       // pooled connection, and this keeps counts consistent with the rows.
       const folders = await getIndexedFolders();
       const files = await getSavedFiles();
+      const pendingFolders = new Set(await getPendingFolderScans());
 
       setSelectedFolders(folders);
       setIndexedFiles(files);
       setIndexError(null);
-      await syncIndexWatcher(folders.map((folder) => folder.path));
+      await syncIndexWatcher(
+        folders
+          .filter((folder) => !pendingFolders.has(folder.path))
+          .map((folder) => folder.path)
+      );
     } catch (error) {
       console.error("Could not load local index:", error);
       setIndexError(
@@ -449,7 +499,7 @@ function App() {
       selected = await open({
         directory: true,
         multiple: true,
-        title: "Choose folders to index",
+        title: "Choose folders to register",
       });
     } catch (error) {
       setIndexError(
@@ -466,38 +516,57 @@ function App() {
 
     const picked = Array.isArray(selected) ? selected : [selected];
     const existing = new Set(selectedFolders.map((folder) => folder.path));
+    const newFolders = picked.filter((folder) => !existing.has(folder));
     const nextFolderPaths = [
       ...selectedFolders.map((folder) => folder.path),
-      ...picked.filter((folder) => !existing.has(folder)),
+      ...newFolders,
     ];
 
-    if (nextFolderPaths.length === selectedFolders.length) {
-      setIndexNotice("That folder is already indexed.");
+    if (newFolders.length === 0) {
+      setIndexNotice("That folder is already registered.");
       return;
     }
 
     closeKnowledgeBasePicker();
-    isScanningRef.current = true;
-    setIsScanning(true);
     setIndexError(null);
     setIndexNotice(null);
+    isScanningRef.current = true;
+    setIsScanning(true);
 
     try {
-      const result = await invoke<ScanResult>("scan_folders", {
-        folders: nextFolderPaths,
-      });
-
-      // Persist folders and files in one transaction so they cannot drift apart.
-      await replaceIndex(result.folders, result.files, result.contents);
-
-      setIndexedFiles(result.files);
+      await registerFolders(nextFolderPaths, newFolders);
       setSelectedFolders(await getIndexedFolders());
-      await syncIndexWatcher(result.folders);
-      setIndexNotice(getScanNotice(result));
+      const pendingFolders = new Set(await getPendingFolderScans());
+      await syncIndexWatcher(
+        nextFolderPaths.filter((folder) => !pendingFolders.has(folder))
+      );
+      const { summary } = await scanAndPersistFolders(newFolders, false);
+      await completeFolderMetadataScan(summary.folders);
+      setIndexedFiles(await getSavedFiles());
+      setSelectedFolders(await getIndexedFolders());
+      const scanNotices = [
+        `Folder added. Indexed metadata for ${summary.file_count} file${
+          summary.file_count === 1 ? "" : "s"
+        }; select files from a knowledge base to extract text.`
+      ];
+      if (summary.truncated) {
+        scanNotices.push("The scan reached its 10,000-file limit.");
+      }
+      if (summary.skipped.length > 0) {
+        scanNotices.push(
+          `${summary.skipped.length} folder${
+            summary.skipped.length === 1 ? "" : "s"
+          } could not be read and ${
+            summary.skipped.length === 1 ? "was" : "were"
+          } skipped.`
+        );
+      }
+      setIndexNotice(scanNotices.join(" "));
     } catch (error) {
-      console.error("Folder scan failed:", error);
+      console.error("Could not add folder:", error);
+      await loadIndex();
       setIndexError(
-        `Could not index this folder: ${
+        `Could not index folder metadata: ${
           error instanceof Error ? error.message : String(error)
         }`
       );
@@ -859,11 +928,29 @@ function App() {
       // whether files were added or removed on disk since the last scan.
       isScanningRef.current = true;
       setIsScanning(true);
-      const result = await invoke<ScanResult>("scan_folders", {
-        folders: nextFolderPaths,
+      const pendingFolders = new Set(await getPendingFolderScans());
+      const foldersToScan = nextFolderPaths.filter(
+        (path) => !pendingFolders.has(path)
+      );
+      if (foldersToScan.length === 0) {
+        setSelectedFolders(await getIndexedFolders());
+        await syncIndexWatcher([]);
+        return;
+      }
+
+      const result = await invoke<ScanResult>("refresh_folders", {
+        folders: foldersToScan,
+        pendingFolders: [...pendingFolders],
       });
 
-      await replaceIndex(result.folders, result.files, result.contents);
+      const retainedPendingFolders = nextFolderPaths.filter((path) =>
+        pendingFolders.has(path)
+      );
+      await replaceIndex(
+        [...result.folders, ...retainedPendingFolders],
+        result.files,
+        result.contents
+      );
 
       setIndexedFiles(result.files);
       setSelectedFolders(await getIndexedFolders());
@@ -1223,8 +1310,11 @@ function App() {
                 !isScanning && (
                   <div className="empty-state">
                     <FolderOpen size={28} />
-                    <h3>No folders indexed yet</h3>
-                    <p>Add a folder to build your private local index.</p>
+                  <h3>No folders added yet</h3>
+                  <p>
+                    Add a folder here, then scan it from a knowledge base to
+                    index its files.
+                  </p>
                   </div>
                 )}
 
@@ -1295,6 +1385,8 @@ function App() {
         {page === "library" && (
           <KnowledgeBasePage
             indexedFiles={indexedFiles}
+            indexedFolders={selectedFolders}
+            onFoldersProcessed={handleFoldersProcessed}
             onOpenFullGraph={(knowledgeBaseId) => {
               setRequestedGraphScope({
                 scopeId: knowledgeBaseId,

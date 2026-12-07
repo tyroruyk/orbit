@@ -2338,6 +2338,40 @@ textarea:focus-visible {
   font-size: 11px;
 }
 
+.index-scan-progress {
+  height: 3px;
+  margin: 0 0 12px;
+  overflow: hidden;
+  background: #282630;
+  border-radius: 999px;
+}
+
+.index-scan-progress span {
+  display: block;
+  width: 35%;
+  height: 100%;
+  background: #9c8cff;
+  border-radius: inherit;
+  animation: index-scan-progress 1.4s ease-in-out infinite;
+}
+
+@keyframes index-scan-progress {
+  from {
+    transform: translateX(-110%);
+  }
+
+  to {
+    transform: translateX(310%);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .index-scan-progress span {
+    width: 100%;
+    animation: none;
+  }
+}
+
 .primary-button:disabled {
   opacity: 0.6;
   cursor: wait;
@@ -2733,6 +2767,16 @@ textarea:focus-visible {
 
 .knowledge-candidate:hover {
   background: #1b1a20;
+}
+
+.knowledge-source-folder-row {
+  padding-right: 7px;
+}
+
+.knowledge-folder-select {
+  flex-shrink: 0;
+  padding: 6px 7px;
+  font-size: 9px;
 }
 
 .knowledge-candidate > input {

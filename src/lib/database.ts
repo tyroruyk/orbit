@@ -62,7 +62,7 @@ export type StorageStats = {
   graphEdgeCount: number;
 };
 
-/** Shape returned by the Rust `scan_folders` command. */
+/** Shape returned by Rust's full `refresh_folders` result. */
 export type ScanResult = {
   folders: string[];
   files: IndexedFile[];
@@ -75,6 +75,17 @@ export type ScanResult = {
   extraction_warning_samples: string[];
   content_truncated: number;
   content_limit_reached: boolean;
+};
+
+export type ScanBatch = {
+  files: IndexedFile[];
+  contents: IndexedContent[];
+  processed_files: number;
+};
+
+/** Final counters and diagnostics returned after streamed scan batches. */
+export type ScanSummary = Omit<ScanResult, "files" | "contents"> & {
+  file_count: number;
 };
 
 /**
@@ -152,6 +163,14 @@ export function initializeDatabase(): Promise<Database> {
               CREATE TABLE IF NOT EXISTS folders (
                 path TEXT PRIMARY KEY,
                 added_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+              )
+            `,
+            values: [],
+          },
+          {
+            query: `
+              CREATE TABLE IF NOT EXISTS pending_folder_scans (
+                path TEXT PRIMARY KEY
               )
             `,
             values: [],
@@ -428,28 +447,57 @@ async function migrateIndexOnce(): Promise<void> {
 function writeFolders(folders: string[]): SqlStatement[] {
   const statements: SqlStatement[] = [
     { query: "DELETE FROM folders", values: [] },
+    ...writeFolderInserts(folders),
   ];
 
-  if (folders.length === 0) {
-    return statements;
-  }
-
-  // One statement instead of one round trip per folder.
-  const placeholders = folders.map((_, index) => `($${index + 1})`).join(", ");
   statements.push({
-    query: `INSERT OR IGNORE INTO folders (path) VALUES ${placeholders}`,
-    values: folders,
+    query:
+      "DELETE FROM pending_folder_scans WHERE path NOT IN (SELECT path FROM folders)",
+    values: [],
   });
   return statements;
 }
 
-function writeFiles(
+function writeFolderInserts(folders: string[]): SqlStatement[] {
+  const statements: SqlStatement[] = [];
+
+  for (let start = 0; start < folders.length; start += INSERT_CHUNK_SIZE) {
+    const chunk = folders.slice(start, start + INSERT_CHUNK_SIZE);
+    const placeholders = chunk
+      .map((_, index) => `($${index + 1})`)
+      .join(", ");
+    statements.push({
+      query: `INSERT OR IGNORE INTO folders (path) VALUES ${placeholders}`,
+      values: chunk,
+    });
+  }
+
+  return statements;
+}
+
+function writePendingFolderScans(folders: string[]): SqlStatement[] {
+  const statements: SqlStatement[] = [];
+
+  for (let start = 0; start < folders.length; start += INSERT_CHUNK_SIZE) {
+    const chunk = folders.slice(start, start + INSERT_CHUNK_SIZE);
+    const placeholders = chunk
+      .map((_, index) => `($${index + 1})`)
+      .join(", ");
+    statements.push({
+      query: `INSERT OR IGNORE INTO pending_folder_scans (path) VALUES ${placeholders}`,
+      values: chunk,
+    });
+  }
+
+  return statements;
+}
+
+function writeFileInserts(
   files: IndexedFile[],
-  contents: IndexedContent[] = []
+  contents: IndexedContent[] = [],
+  rebuildSearchIndex = true
 ): SqlStatement[] {
-  const statements: SqlStatement[] = [
-    { query: "DELETE FROM files", values: [] },
-  ];
+  const statements: SqlStatement[] = [];
 
   const contentByPath = new Map(
     contents.map(({ path, content }) => [path, content] as const)
@@ -499,10 +547,23 @@ function writeFiles(
     start = end;
   }
 
-  statements.push({
-    query: "INSERT INTO files_fts (files_fts) VALUES ('rebuild')",
-    values: [],
-  });
+  if (rebuildSearchIndex) {
+    statements.push({
+      query: "INSERT INTO files_fts (files_fts) VALUES ('rebuild')",
+      values: [],
+    });
+  }
+  return statements;
+}
+
+function writeFiles(
+  files: IndexedFile[],
+  contents: IndexedContent[] = []
+): SqlStatement[] {
+  const statements: SqlStatement[] = [
+    { query: "DELETE FROM files", values: [] },
+    ...writeFileInserts(files, contents),
+  ];
   statements.push({
     query:
       "DELETE FROM knowledge_base_files WHERE file_path NOT IN (SELECT path FROM files)",
@@ -615,6 +676,75 @@ export async function saveFolders(folders: string[]): Promise<void> {
   await runWrite(writeFolders(folders));
 }
 
+/** Registers roots as pending until their Knowledge Base content scan completes. */
+export async function registerFolders(
+  folders: string[],
+  pendingFolders: string[]
+): Promise<void> {
+  await runWrite([
+    ...writeFolders(folders),
+    ...writePendingFolderScans(pendingFolders),
+  ]);
+}
+
+/** Folder roots awaiting text extraction from a Knowledge Base scan. */
+export async function getPendingFolderScans(): Promise<string[]> {
+  const db = await initializeDatabase();
+  const rows = await db.select<{ path: string }[]>(
+    "SELECT path FROM pending_folder_scans ORDER BY rowid"
+  );
+  return rows.map((row) => row.path);
+}
+
+/** Adds one bounded scan batch to the shared index. */
+export async function appendScannedFileBatch(
+  files: IndexedFile[],
+  contents: IndexedContent[] = []
+): Promise<void> {
+  const statements = writeFileInserts(files, contents, false);
+  if (statements.length > 0) await runWrite(statements);
+}
+
+/** Marks completed scan roots as indexed so watchers can refresh them. */
+export async function completeScannedFolderScan(
+  folders: string[]
+): Promise<void> {
+  const statements = writeFolderInserts(folders);
+  for (const folder of folders) {
+    statements.push({
+      query: "DELETE FROM pending_folder_scans WHERE path = $1",
+      values: [folder],
+    });
+  }
+  statements.push({
+    query: "INSERT INTO files_fts (files_fts) VALUES ('rebuild')",
+    values: [],
+  });
+  if (statements.length > 0) await runWrite(statements);
+}
+
+/** Persists folder roots and searchable metadata without clearing scan-pending state. */
+export async function completeFolderMetadataScan(
+  folders: string[]
+): Promise<void> {
+  const statements = writeFolderInserts(folders);
+  statements.push({
+    query: "INSERT INTO files_fts (files_fts) VALUES ('rebuild')",
+    values: [],
+  });
+  await runWrite(statements);
+}
+
+/** Rebuilds full-text search after one or more streamed file batches. */
+export async function rebuildFileSearchIndex(): Promise<void> {
+  await runWrite([
+    {
+      query: "INSERT INTO files_fts (files_fts) VALUES ('rebuild')",
+      values: [],
+    },
+  ]);
+}
+
 /** Replaces only the file index, keeping the folder list. */
 export async function saveFiles(
   files: IndexedFile[],
@@ -634,6 +764,10 @@ export async function removeFolder(folderPath: string): Promise<void> {
       ],
     },
     { query: "DELETE FROM folders WHERE path = $1", values: [folderPath] },
+    {
+      query: "DELETE FROM pending_folder_scans WHERE path = $1",
+      values: [folderPath],
+    },
     {
       query:
         "DELETE FROM knowledge_base_files WHERE file_path NOT IN (SELECT path FROM files)",
@@ -670,6 +804,7 @@ export async function clearIndex(): Promise<void> {
     { query: "DELETE FROM kg_edges", values: [] },
     { query: "DELETE FROM kg_nodes", values: [] },
     { query: "DELETE FROM kg_scope_state", values: [] },
+    { query: "DELETE FROM pending_folder_scans", values: [] },
     { query: "DELETE FROM folders", values: [] },
     { query: "INSERT INTO files_fts (files_fts) VALUES ('rebuild')", values: [] },
     { query: "INSERT INTO file_chunks_fts (file_chunks_fts) VALUES ('rebuild')", values: [] },
@@ -688,6 +823,7 @@ export async function resetAllLocalData(): Promise<StorageStats> {
     { query: "DELETE FROM kg_edges", values: [] },
     { query: "DELETE FROM kg_nodes", values: [] },
     { query: "DELETE FROM kg_scope_state", values: [] },
+    { query: "DELETE FROM pending_folder_scans", values: [] },
     { query: "DELETE FROM folders", values: [] },
     { query: "INSERT INTO files_fts (files_fts) VALUES ('rebuild')", values: [] },
     { query: "INSERT INTO file_chunks_fts (file_chunks_fts) VALUES ('rebuild')", values: [] },

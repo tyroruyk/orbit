@@ -45,10 +45,12 @@ Created by Avishek Dutta ·
 
 ### Index your folders, persistently
 
-Add one or more folders and ORBIT scans them recursively in Rust. It records
-each file's name, path, extension, and size, and extracts bounded text from
-supported documents for search and retrieval. The index is stored in a local
-SQLite database, so it **survives closing and reopening the app**.
+Add one or more folders in File Search and ORBIT indexes each file's name, path,
+extension, and size. This metadata scan does not extract text or run OCR. To
+add files to a Knowledge Base, browse the indexed folder tree and select files.
+ORBIT then extracts bounded text and OCRs only those selected files.
+The index is stored in a local SQLite database, so it **survives closing and
+reopening the app**.
 
 The scanner is built to be resilient rather than brittle:
 
@@ -90,7 +92,9 @@ text is still indexed and OCR limitations are reported during scanning.
 | Windows | Install Tesseract and Poppler and make their command-line tools available on `PATH` |
 
 Individual documents are limited to 10 MiB for extraction and 256 KiB of indexed
-text; each scan stores at most 24 MiB of extracted text. Extraction errors and
+text; each scan stores at most 4 MiB of extracted text. Scan results are persisted
+in bounded batches to keep large folders from creating a large in-memory payload.
+Extraction errors and
 content limits are reported without dropping file metadata.
 
 #### Query sanitising
@@ -167,8 +171,11 @@ canvas to pan, and drag nodes to arrange the view.
 
 ## Using ORBIT
 
-1. **Index files.** Add a folder from the Files view. ORBIT indexes the folder
-   locally; the original files are not moved or modified.
+1. **Choose files to index.** Add a folder from File Search to index file
+   metadata. In a Knowledge Base, browse that folder tree, select individual
+   files or all files in a folder, and choose **Add selected files** to extract
+   text and attach them. ORBIT indexes locally; original files are not moved or
+   modified.
 2. **Search or curate sources.** Use File Search for ranked matches across
    filenames, paths, and extracted text. Create a Knowledge Base to choose a
    focused set of indexed files for a project or subject.
@@ -423,7 +430,7 @@ The `database.ts` module also retains `saveFolders`, `saveFiles`, and
 **Settings → Storage Management**.
 
 **Limits to be aware of:** the scan caps at 10,000 files; extraction is limited to
-10 MiB per source file, 256 KiB of text per file, and 24 MiB per scan; spreadsheets
+10 MiB per source file, 256 KiB of text per file, and 4 MiB per scan; spreadsheets
 are limited to 50,000 cells; search terms are capped at 8 per query; the folder tree
 renders up to 300 expanded file rows and search shows up to 300 ranked results.
 
