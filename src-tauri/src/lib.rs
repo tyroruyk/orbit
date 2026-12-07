@@ -1586,7 +1586,9 @@ fn is_allowed_index_statement(statement: &IndexSqlStatement) -> bool {
         "DELETE FROM files WHERE path = $1 OR path LIKE $2" => statement.values.len() == 2,
         "DELETE FROM folders WHERE path = $1" => statement.values.len() == 1,
         "DELETE FROM pending_folder_scans WHERE path = $1" => statement.values.len() == 1,
-        "DELETE FROM pending_folder_scans WHERE path NOT IN (SELECT path FROM folders)" => no_values,
+        "DELETE FROM pending_folder_scans WHERE path NOT IN (SELECT path FROM folders)" => {
+            no_values
+        }
         "INSERT INTO knowledge_bases (id, name) VALUES ($1, $2)" => statement.values.len() == 2,
         "DELETE FROM knowledge_base_files WHERE knowledge_base_id = $1"
         | "DELETE FROM knowledge_bases WHERE id = $1" => statement.values.len() == 1,
@@ -2045,9 +2047,8 @@ async fn scan_selected_files(
             .await
             .map_err(|error| error.to_string())?
         {
-            let metadata = fs::symlink_metadata(&path).map_err(|error| {
-                format!("Could not access selected file {path}: {error}")
-            })?;
+            let metadata = fs::symlink_metadata(&path)
+                .map_err(|error| format!("Could not access selected file {path}: {error}"))?;
             if !metadata.is_file() || metadata.file_type().is_symlink() {
                 return Err(format!("Selected path is not a regular file: {path}"));
             }
@@ -2065,15 +2066,9 @@ async fn scan_selected_files(
         return Err("One or more selected files are no longer in the local index.".into());
     }
 
-    scan_indexed_files_batched(
-        files,
-        Vec::new(),
-        Vec::new(),
-        false,
-        true,
-        16,
-        |batch| on_batch.send(batch).map_err(|error| error.to_string()),
-    )
+    scan_indexed_files_batched(files, Vec::new(), Vec::new(), false, true, 16, |batch| {
+        on_batch.send(batch).map_err(|error| error.to_string())
+    })
 }
 
 #[tauri::command]
@@ -2284,41 +2279,38 @@ fn scan_indexed_files_batched(
         if extract_content && remaining_content_bytes == 0 {
             content_limit_reached = true;
         } else if extract_content {
-            let extracted = match extract_file(
-                &PathBuf::from(&file.path),
-                &file.extension,
-                file.size,
-            ) {
-                Ok(Some(extracted)) => extracted,
-                Ok(None) => {
-                    batch_files.push(file);
-                    if batch_files.len() >= batch_file_limit {
-                        emit_batch(ScanBatch {
-                            files: std::mem::take(&mut batch_files),
-                            contents: std::mem::take(&mut batch_contents),
-                            processed_files: file_index + 1,
-                        })?;
-                        batch_content_bytes = 0;
+            let extracted =
+                match extract_file(&PathBuf::from(&file.path), &file.extension, file.size) {
+                    Ok(Some(extracted)) => extracted,
+                    Ok(None) => {
+                        batch_files.push(file);
+                        if batch_files.len() >= batch_file_limit {
+                            emit_batch(ScanBatch {
+                                files: std::mem::take(&mut batch_files),
+                                contents: std::mem::take(&mut batch_contents),
+                                processed_files: file_index + 1,
+                            })?;
+                            batch_content_bytes = 0;
+                        }
+                        continue;
                     }
-                    continue;
-                }
-                Err(error) => {
-                    extraction_failures += 1;
-                    if extraction_failure_samples.len() < 5 {
-                        extraction_failure_samples.push(format!("{}: {error}", file.name));
+                    Err(error) => {
+                        extraction_failures += 1;
+                        if extraction_failure_samples.len() < 5 {
+                            extraction_failure_samples.push(format!("{}: {error}", file.name));
+                        }
+                        batch_files.push(file);
+                        if batch_files.len() >= batch_file_limit {
+                            emit_batch(ScanBatch {
+                                files: std::mem::take(&mut batch_files),
+                                contents: std::mem::take(&mut batch_contents),
+                                processed_files: file_index + 1,
+                            })?;
+                            batch_content_bytes = 0;
+                        }
+                        continue;
                     }
-                    batch_files.push(file);
-                    if batch_files.len() >= batch_file_limit {
-                        emit_batch(ScanBatch {
-                            files: std::mem::take(&mut batch_files),
-                            contents: std::mem::take(&mut batch_contents),
-                            processed_files: file_index + 1,
-                        })?;
-                        batch_content_bytes = 0;
-                    }
-                    continue;
-                }
-            };
+                };
 
             for warning in &extracted.warnings {
                 extraction_warnings += 1;
@@ -2328,8 +2320,7 @@ fn scan_indexed_files_batched(
             }
 
             let max_bytes = MAX_FILE_CONTENT_BYTES.min(remaining_content_bytes);
-            let (content, file_truncated) =
-                truncate_to_utf8_boundary(extracted.text, max_bytes);
+            let (content, file_truncated) = truncate_to_utf8_boundary(extracted.text, max_bytes);
             if extracted.truncated || file_truncated {
                 content_truncated += 1;
             }
@@ -2346,8 +2337,7 @@ fn scan_indexed_files_batched(
 
         batch_files.push(file);
 
-        if batch_files.len() >= batch_file_limit
-            || batch_content_bytes >= BATCH_CONTENT_BYTE_LIMIT
+        if batch_files.len() >= batch_file_limit || batch_content_bytes >= BATCH_CONTENT_BYTE_LIMIT
         {
             emit_batch(ScanBatch {
                 files: std::mem::take(&mut batch_files),
@@ -2571,7 +2561,10 @@ mod tests {
         .unwrap();
         assert_eq!(parsed.tool_calls.len(), 1);
         assert_eq!(parsed.tool_calls[0].function.name, "calculate_math");
-        assert_eq!(parsed.tool_calls[0].function.arguments["expression"], "123 * 456");
+        assert_eq!(
+            parsed.tool_calls[0].function.arguments["expression"],
+            "123 * 456"
+        );
 
         let mut splitter = ToolCallTagSplitter::new(false);
         let mut content = String::new();
@@ -2603,7 +2596,8 @@ mod tests {
     #[test]
     fn preserves_invalid_or_unknown_tool_call_tags_as_content() {
         let mut splitter = ToolCallTagSplitter::new(false);
-        let (evs, calls) = splitter.push("<tool_call>{\"name\":\"unknown_tool\",\"arguments\":{}}</tool_call>");
+        let (evs, calls) =
+            splitter.push("<tool_call>{\"name\":\"unknown_tool\",\"arguments\":{}}</tool_call>");
         assert!(calls.is_empty());
         let mut text = String::new();
         for ev in evs.into_iter().chain(splitter.flush()) {
@@ -2611,7 +2605,10 @@ mod tests {
                 text.push_str(&piece);
             }
         }
-        assert_eq!(text, "<tool_call>{\"name\":\"unknown_tool\",\"arguments\":{}}</tool_call>");
+        assert_eq!(
+            text,
+            "<tool_call>{\"name\":\"unknown_tool\",\"arguments\":{}}</tool_call>"
+        );
     }
 
     #[test]

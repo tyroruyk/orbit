@@ -151,7 +151,11 @@ fn summarize_tool_call(name: &str, arguments: &Value) -> String {
         "convert_units" => {
             let value = arguments
                 .get("value")
-                .and_then(|v| v.as_f64().map(|n| n.to_string()).or_else(|| v.as_str().map(str::to_string)))
+                .and_then(|v| {
+                    v.as_f64()
+                        .map(|n| n.to_string())
+                        .or_else(|| v.as_str().map(str::to_string))
+                })
                 .unwrap_or_else(|| "?".into());
             let from = arguments
                 .get("from_unit")
@@ -208,7 +212,8 @@ pub async fn execute_tool(
                 .ok_or_else(|| "Missing string argument 'expression'.".to_string());
             expr.and_then(|raw| {
                 let eval = evaluate_math_expression(raw)?;
-                let model_json = serde_json::to_string(&eval).unwrap_or_else(|_| eval.result.clone());
+                let model_json =
+                    serde_json::to_string(&eval).unwrap_or_else(|_| eval.result.clone());
                 let ui_result = match eval.exact_fraction.as_deref() {
                     Some(frac) => format!("{} (exact: {})", eval.result, frac),
                     None => eval.result.clone(),
@@ -235,7 +240,8 @@ pub async fn execute_tool(
 
             match (value, from_unit, to_unit) {
                 (Ok(v), Ok(from), Ok(to)) => convert_units(v, from, to).map(|out| {
-                    let model_json = serde_json::to_string(&out).unwrap_or_else(|_| out.formatted.clone());
+                    let model_json =
+                        serde_json::to_string(&out).unwrap_or_else(|_| out.formatted.clone());
                     (model_json, out.formatted)
                 }),
                 (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => Err(e),
@@ -855,7 +861,9 @@ fn tokenize(input: &str) -> Result<Vec<Token>, String> {
             continue;
         }
 
-        if ch.is_ascii_digit() || (ch == '.' && i + 1 < chars.len() && chars[i + 1].is_ascii_digit()) {
+        if ch.is_ascii_digit()
+            || (ch == '.' && i + 1 < chars.len() && chars[i + 1].is_ascii_digit())
+        {
             let start = i;
             let mut seen_dot = ch == '.';
             i += 1;
@@ -963,7 +971,9 @@ fn tokenize(input: &str) -> Result<Vec<Token>, String> {
                 i += 1;
             }
             other => {
-                return Err(format!("Unexpected character '{other}' in math expression."));
+                return Err(format!(
+                    "Unexpected character '{other}' in math expression."
+                ));
             }
         }
     }
@@ -979,7 +989,10 @@ fn is_value_end(token: &Token) -> bool {
 }
 
 fn starts_factor_for_implicit_mul(token: &Token) -> bool {
-    matches!(token, Token::Number(_) | Token::Ident(_) | Token::LParen | Token::SqrtSymbol)
+    matches!(
+        token,
+        Token::Number(_) | Token::Ident(_) | Token::LParen | Token::SqrtSymbol
+    )
 }
 
 struct Parser<'a> {
@@ -1061,9 +1074,8 @@ impl<'a> Parser<'a> {
                 }
                 Some(Token::Percent) => {
                     // Postfix `%` (percentage, e.g. `15% * 200` or `50 + 10%`) vs binary `%` (modulo, e.g. `17 % 5`).
-                    let is_binary_modulo = self
-                        .peek_next()
-                        .is_some_and(starts_factor_for_implicit_mul);
+                    let is_binary_modulo =
+                        self.peek_next().is_some_and(starts_factor_for_implicit_mul);
                     if is_binary_modulo {
                         self.pos += 1;
                         let rhs = self.parse_unary(depth + 1)?;
@@ -1127,9 +1139,8 @@ impl<'a> Parser<'a> {
                     val = eval_factorial(val)?;
                 }
                 Some(Token::Percent) => {
-                    let is_binary_modulo = self
-                        .peek_next()
-                        .is_some_and(starts_factor_for_implicit_mul);
+                    let is_binary_modulo =
+                        self.peek_next().is_some_and(starts_factor_for_implicit_mul);
                     if is_binary_modulo {
                         break;
                     }
@@ -1306,7 +1317,10 @@ fn call_math_function(name: &str, args: &[MathValue]) -> Result<MathValue, Strin
             expect_arity(name, args, 1, 1)?;
             match args[0] {
                 MathValue::Exact(r) => Ok(MathValue::Exact(Rational {
-                    num: r.num.checked_abs().ok_or_else(|| "Overflow in abs().".to_string())?,
+                    num: r
+                        .num
+                        .checked_abs()
+                        .ok_or_else(|| "Overflow in abs().".to_string())?,
                     den: r.den,
                 })),
                 MathValue::Approx(f) => MathValue::from_f64(f.abs()),
@@ -1677,7 +1691,9 @@ fn call_math_function(name: &str, args: &[MathValue]) -> Result<MathValue, Strin
                 let diff = x.sub(mean)?;
                 sq_sum = sq_sum.add(diff.mul(diff)?)?;
             }
-            sq_sum.div(MathValue::Exact(Rational::from_i128((args.len() - 1) as i128)))
+            sq_sum.div(MathValue::Exact(Rational::from_i128(
+                (args.len() - 1) as i128,
+            )))
         }
         "stddev" | "stdev" => {
             expect_arity(name, args, 1, 256)?;
@@ -1845,16 +1861,20 @@ fn lookup_unit(raw: &str) -> Option<UnitSpec> {
         .replace(' ', "");
     match key.as_str() {
         // Length (base: meter)
-        "mm" | "millimeter" | "millimeters" | "millimetre" | "millimetres" => Some(UnitSpec::Linear {
-            category: UnitCategory::Length,
-            canonical: "mm",
-            to_base_factor: 0.001,
-        }),
-        "cm" | "centimeter" | "centimeters" | "centimetre" | "centimetres" => Some(UnitSpec::Linear {
-            category: UnitCategory::Length,
-            canonical: "cm",
-            to_base_factor: 0.01,
-        }),
+        "mm" | "millimeter" | "millimeters" | "millimetre" | "millimetres" => {
+            Some(UnitSpec::Linear {
+                category: UnitCategory::Length,
+                canonical: "mm",
+                to_base_factor: 0.001,
+            })
+        }
+        "cm" | "centimeter" | "centimeters" | "centimetre" | "centimetres" => {
+            Some(UnitSpec::Linear {
+                category: UnitCategory::Length,
+                canonical: "cm",
+                to_base_factor: 0.01,
+            })
+        }
         "m" | "meter" | "meters" | "metre" | "metres" => Some(UnitSpec::Linear {
             category: UnitCategory::Length,
             canonical: "m",
@@ -2022,11 +2042,13 @@ fn lookup_unit(raw: &str) -> Option<UnitSpec> {
         }),
 
         // Volume (base: liter)
-        "ml" | "milliliter" | "milliliters" | "millilitre" | "millilitres" => Some(UnitSpec::Linear {
-            category: UnitCategory::Volume,
-            canonical: "mL",
-            to_base_factor: 0.001,
-        }),
+        "ml" | "milliliter" | "milliliters" | "millilitre" | "millilitres" => {
+            Some(UnitSpec::Linear {
+                category: UnitCategory::Volume,
+                canonical: "mL",
+                to_base_factor: 0.001,
+            })
+        }
         "l" | "liter" | "liters" | "litre" | "litres" => Some(UnitSpec::Linear {
             category: UnitCategory::Volume,
             canonical: "L",
@@ -2190,10 +2212,9 @@ pub fn convert_units(
     if !value.is_finite() {
         return Err("Value must be a finite number.".into());
     }
-    let from = lookup_unit(from_unit)
-        .ok_or_else(|| format!("Unsupported source unit '{from_unit}'."))?;
-    let to = lookup_unit(to_unit)
-        .ok_or_else(|| format!("Unsupported target unit '{to_unit}'."))?;
+    let from =
+        lookup_unit(from_unit).ok_or_else(|| format!("Unsupported source unit '{from_unit}'."))?;
+    let to = lookup_unit(to_unit).ok_or_else(|| format!("Unsupported target unit '{to_unit}'."))?;
 
     match (from, to) {
         (
@@ -2345,7 +2366,10 @@ fn get_current_datetime_payload() -> (String, String) {
         "unixTimestamp": unix_secs,
     }))
     .unwrap_or_else(|_| iso.clone());
-    (model_json, format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02} UTC"))
+    (
+        model_json,
+        format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02} UTC"),
+    )
 }
 
 #[cfg(test)]
@@ -2373,7 +2397,10 @@ mod tests {
 
     #[test]
     fn evaluates_precedence_percentages_and_implicit_multiplication() {
-        assert_eq!(evaluate_math_expression("2 + 3 * 4 ^ 2").unwrap().result, "50");
+        assert_eq!(
+            evaluate_math_expression("2 + 3 * 4 ^ 2").unwrap().result,
+            "50"
+        );
         assert_eq!(evaluate_math_expression("2^3^2").unwrap().result, "512");
         assert_eq!(evaluate_math_expression("15% * 200").unwrap().result, "30");
         assert_eq!(evaluate_math_expression("17 % 5").unwrap().result, "2");
@@ -2396,7 +2423,9 @@ mod tests {
         let stats = evaluate_math_expression("avg(10, 20, 30, 40)").unwrap();
         assert_eq!(stats.result, "25");
 
-        let steps = evaluate_math_expression("r = 0.06 / 12; n = 12; p = 1000; round(p * (1 + r)^n, 2)").unwrap();
+        let steps =
+            evaluate_math_expression("r = 0.06 / 12; n = 12; p = 1000; round(p * (1 + r)^n, 2)")
+                .unwrap();
         assert_eq!(steps.result, "1061.68");
     }
 
