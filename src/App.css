@@ -1370,9 +1370,7 @@ textarea:focus-visible {
 
 .page-content {
   width: 100%;
-  max-width: 850px;
-  margin: 0 auto;
-  padding: 50px 35px;
+  padding: 50px max(35px, calc((100% - 780px) / 2));
   overflow-y: auto;
 }
 
@@ -2472,7 +2470,8 @@ textarea:focus-visible {
 }
 
 .knowledge-page {
-  max-width: 1100px;
+  padding-right: max(35px, calc((100% - 1030px) / 2));
+  padding-left: max(35px, calc((100% - 1030px) / 2));
 }
 
 .knowledge-layout {
@@ -2491,8 +2490,13 @@ textarea:focus-visible {
 }
 
 .knowledge-sidebar {
+  position: sticky;
+  top: 16px;
   display: flex;
   flex-direction: column;
+  align-self: start;
+  max-height: calc(100vh - 90px);
+  overflow-y: auto;
   padding: 12px;
 }
 
