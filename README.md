@@ -1,22 +1,34 @@
-# ORBIT
-
-**A private, local AI workspace that connects language models with your own files.**
-
-ORBIT is an offline-first desktop application for indexing, searching, and
-asking questions about files on your computer. The index and chat data stay
-local. ORBIT has no account, telemetry, or cloud AI integration; AI features
-connect to the Ollama service running on your machine.
-
-Created by Avishek Dutta · [Website](https://tyroruyk.github.io/) ·
-[GitHub](https://github.com/tyroruyk/orbit)
-
+<div align="center">
+ 
+<h1>ORBIT</h1>
+ 
+<p><strong>A private, local AI workspace that connects language models with your own files.</strong></p>
+ 
+<p>
+ORBIT is an offline-first desktop application for indexing, searching, and<br>
+asking questions about files on your computer. The index and chat data stay<br>
+local. ORBIT has no account, telemetry, or cloud AI integration;<br>
+AI features connect to the Ollama service running on your machine.
+</p>
+ 
+<p>
+Created by Avishek Dutta ·
+<a href="https://tyroruyk.github.io/">Website</a> ·
+<a href="https://github.com/tyroruyk/orbit">GitHub</a>
+</p>
+ 
+</div>
+ 
 > **Status: early development (v0.1.0).** ORBIT currently includes local file
 > indexing and search, curated knowledge bases, Ollama chat with retrieval, and
 > a local knowledge graph. See [Current limitations](#current-limitations) for
 > features that are not available yet.
 
+---
+
 ## Contents
 
+- [Demo](#demo)
 - [Features](#features)
 - [Using ORBIT](#using-orbit)
 - [Current limitations](#current-limitations)
@@ -43,7 +55,7 @@ The scanner is built to be resilient rather than brittle:
 
 - Skips hidden files and directories (`.git`, `.DS_Store`, …)
 - Never follows symbolic links
-- **Skips unreadable directories instead of failing** — a single `Permission denied`
+- **Skips unreadable directories instead of failing**: a single `Permission denied`
   subfolder is reported in the UI and everything else is still indexed
 - Deduplicates overlapping roots (indexing `~/docs` and `~/docs/notes` won't double-count)
 - Caps a scan at **10,000 files** and tells you when it truncated
@@ -55,8 +67,8 @@ Search is backed by SQLite's **FTS5** full-text engine with **bm25 relevance
 ranking**, not a linear string scan. Search covers filenames, paths, and locally
 extracted text from common documents:
 
-- Matches as you type — prefix search means `chem` finds `Chemistry_Midterm_Guide.pdf`
-- Accent-insensitive — `cafe` finds `Café`
+- Matches as you type: prefix search means `chem` finds `Chemistry_Midterm_Guide.pdf`
+- Accent-insensitive: `cafe` finds `Café`
 - Works with non-Latin scripts, including Indic scripts like `বাংলা`
 - Results ranked by relevance, not alphabetically
 - Debounced (120 ms) so typing doesn't fire a query per keystroke
@@ -65,15 +77,24 @@ Plain-text and source files are indexed when they contain readable text. ORBIT
 also extracts text from PDF, DOCX, XLSX, PPTX, and RTF files. Image-only PDFs
 are OCR'd with the system's Tesseract and Poppler (`pdftoppm`) installations.
 Common image files are OCR'd too, including pictures embedded in DOCX and PPTX.
+
+#### OCR setup
+
 OCR uses English by default. Install Tesseract with English language data; install
 Poppler as well to OCR scanned PDFs. If either tool is missing, regular document
 text is still indexed and OCR limitations are reported during scanning.
-On macOS, install both with `brew install tesseract poppler`; on Debian or Ubuntu,
-install `tesseract-ocr tesseract-ocr-eng poppler-utils`. On Windows, install
-Tesseract and Poppler and make their command-line tools available on `PATH`.
+
+| OS | Install |
+|---|---|
+| macOS | `brew install tesseract poppler` |
+| Debian / Ubuntu | `sudo apt install tesseract-ocr tesseract-ocr-eng poppler-utils` |
+| Windows | Install Tesseract and Poppler and make their command-line tools available on `PATH` |
+
 Individual documents are limited to 10 MiB for extraction and 256 KiB of indexed
 text; each scan stores at most 24 MiB of extracted text. Extraction errors and
 content limits are reported without dropping file metadata.
+
+#### Query sanitising
 
 Search input is **sanitised, not passed through**. Nearly every character a user
 naturally types is an FTS5 operator: `"`, `(`, `-`, `:`, `^`, `*`, and bare
@@ -99,11 +120,11 @@ Optionally select a Knowledge Base for **Knowledge-Base-First** Q&A (or toggle
 **Strict KB** to restrict answers exclusively to your sources). ORBIT runs a
 Rust hybrid RAG pipeline ([`src-tauri/src/rag.rs`](src-tauri/src/rag.rs)):
 
-- **Small-KB fast path** — collections up to 8 files and 16 KiB of text are passed in full without lossy snippet slicing
-- **Structure-aware chunking** — larger documents are split into ~1,000-character overlapping passages with section headings tracked and cached incrementally in SQLite
-- **Query extraction & follow-up expansion** — strips conversational stopwords and carries context from recent turns for follow-up questions
-- **Hybrid BM25 + semantic retrieval** — combines strict/relaxed FTS5 BM25, filename matching, and optional local Ollama `/api/embed` vectors (auto-detected when an embedding model like `nomic-embed-text` is installed) using Reciprocal Rank Fusion (RRF) and adjacent-chunk merging
-- **Inline citations & source inspection** — cites `[1]`, `[2]`, shows match type and section headings, and opens cited files directly
+- **Small-KB fast path**: collections up to 8 files and 16 KiB of text are passed in full without lossy snippet slicing
+- **Structure-aware chunking**: larger documents are split into ~1,000-character overlapping passages with section headings tracked and cached incrementally in SQLite
+- **Query extraction & follow-up expansion**: strips conversational stopwords and carries context from recent turns for follow-up questions
+- **Hybrid BM25 + semantic retrieval**: combines strict/relaxed FTS5 BM25, filename matching, and optional local Ollama `/api/embed` vectors (auto-detected when an embedding model like `nomic-embed-text` is installed) using Reciprocal Rank Fusion (RRF) and adjacent-chunk merging
+- **Inline citations & source inspection**: cites `[1]`, `[2]`, shows match type and section headings, and opens cited files directly
 
 Assistant responses stream as the model generates them. Markdown, GitHub
 Flavored Markdown, and inline (`$...$`) and display (`$$...$$`) LaTeX math are
@@ -143,6 +164,8 @@ their relationships and supporting passages, or optionally use a local Ollama
 model to enrich the graph with semantic relationships. Scroll to zoom, drag the
 canvas to pan, and drag nodes to arrange the view.
 
+---
+
 ## Using ORBIT
 
 1. **Index files.** Add a folder from the Files view. ORBIT indexes the folder
@@ -165,7 +188,9 @@ canvas to pan, and drag nodes to arrange the view.
 Assistant math supports standard LaTeX delimiters: `$a^2+b^2=c^2$` for inline
 expressions and `$$\sum_{i=1}^{n} i$$` for display equations.
 
-### Current limitations
+---
+
+## Current limitations
 
 These features are either not available yet or have the constraints noted:
 
@@ -286,11 +311,11 @@ Enter an existing version tag; the workflow checks out that tag before building.
 The workflow file must first be present on the repository's default branch for
 the manual-run button to appear.
 
-These installers are currently unsigned. Configure platform signing and
-notarization before presenting macOS or Windows builds as trusted public
-installers; otherwise users may see operating-system security warnings. OCR
-also relies on system-installed Tesseract, and scanned-PDF OCR additionally
-requires Poppler. Those runtime tools are not bundled by the workflows.
+> **Note:** These installers are currently unsigned. Configure platform signing
+> and notarization before presenting macOS or Windows builds as trusted public
+> installers; otherwise users may see operating-system security warnings. OCR
+> also relies on system-installed Tesseract, and scanned-PDF OCR additionally
+> requires Poppler. Those runtime tools are not bundled by the workflows.
 
 The workflows are CI and packaging automation, not proof of release readiness:
 run them successfully on GitHub and test the resulting installers on each
@@ -311,7 +336,7 @@ identifier `com.ashenarc.orbit`:
 | Linux | `~/.config/com.ashenarc.orbit/orbit.db` |
 | Windows | `%APPDATA%\com.ashenarc.orbit\orbit.db` |
 
-Alongside it you'll see `orbit.db-wal` and `orbit.db-shm` — normal SQLite
+Alongside it you'll see `orbit.db-wal` and `orbit.db-shm`, which are normal SQLite
 write-ahead-log files. Everything is local and readable with any SQLite tool:
 
 ```bash
@@ -346,21 +371,21 @@ those tables change.
 These each fix a real bug that was reproduced, not a hypothetical:
 
 **1. Scans degrade, they don't abort.** The original scanner returned an error on the
-first unreadable directory, which — because the index is only written after a
-successful scan — destroyed the user's entire existing index. It now collects
+first unreadable directory, which, because the index is only written after a
+successful scan, destroyed the user's entire existing index. It now collects
 `skipped` paths and continues.
 
 **2. Writes are serialised through a queue.** The Tauri SQL plugin wraps sqlx's
 connection pool (10 connections) and exposes no transaction API. Each `execute()`
 borrows *whichever* connection is free, so a naive `BEGIN` … `COMMIT` can land on two
-different connections — the `BEGIN` locks one while the next statement fails with
+different connections: the `BEGIN` locks one while the next statement fails with
 `SQLITE_BUSY` on another. Concurrent writes also collide directly, because SQLite
 allows exactly one writer. Both were reproduced: **2 of 8 concurrent writes succeeded
 without a queue, 8 of 8 with it.** All multi-statement writes now run through
 `withWriteLock` in [`src/lib/database.ts`](src/lib/database.ts).
 
 **3. WAL mode, but not `busy_timeout`.** WAL is a persistent property of the database
-file and lets reads proceed during a write — verified to survive across pooled
+file and lets reads proceed during a write, verified to survive across pooled
 connections. `busy_timeout` is **per-connection** and therefore cannot be relied on
 through a connection pool, which is why the write queue above is the real fix.
 
@@ -383,6 +408,8 @@ orbit/
 │       ├── database.ts       # SQLite data layer, schema v3, write queue, storage cleanup
 │       ├── fileTree.ts       # nested folder tree builder (+ tests)
 │       └── searchQuery.ts    # pure FTS5 query builder (+ tests)
+├── public/
+│   └── orbit-explainer-with-audio.mp4   # demo video
 └── src-tauri/                # Rust backend
     ├── src/lib.rs            # scanner, Ollama client/streaming, SQL audit, storage commands
     ├── src/rag.rs            # structure-aware chunking, BM25 + vector RRF hybrid RAG
@@ -414,7 +441,7 @@ renders up to 300 expanded file rows and search shows up to 300 ranked results.
 | **5 · Productivity** | Summarisation, writing/code assistant | ⬜ Not started |
 | **6 · Public release** | Packaging for macOS/Windows/Linux, docs, releases | ⬜ Not started |
 
-Next up: persistent chat history, in-app file previews, and semantic search in File Search.
+**Next up:** persistent chat history, in-app file previews, and semantic search in File Search.
 
 ---
 
@@ -425,7 +452,7 @@ Next up: persistent chat history, in-app file previews, and semantic search in F
 2. **Your files stay yours.** File contents are never uploaded; the index is a local
    SQLite file you can inspect or delete.
 3. **Boring, dependable technology.** SQLite and Rust rather than a stack of services.
-4. **Degrade gracefully.** A locked folder, a corrupt file, a huge directory — the app
+4. **Degrade gracefully.** A locked folder, a corrupt file, a huge directory: the app
    skips it and tells you, rather than failing wholesale.
 
 ---
