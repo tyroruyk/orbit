@@ -28,7 +28,6 @@ Created by Avishek Dutta ·
 
 ## Contents
 
-- [Demo](#demo)
 - [Features](#features)
 - [Using ORBIT](#using-orbit)
 - [Current limitations](#current-limitations)
