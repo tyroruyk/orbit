@@ -1,4 +1,4 @@
-name: Draft Release
+name: Release
 
 on:
   push:
@@ -144,9 +144,9 @@ jobs:
           tagName: ${{ env.RELEASE_TAG }}
           releaseName: ORBIT ${{ env.RELEASE_TAG }}
           releaseBody: >-
-            Preview build. Chat requires a separate Ollama installation.
+            Chat requires a separate Ollama installation.
             OCR requires Tesseract, and scanned-PDF OCR also requires Poppler.
             See the README for setup details.
-          releaseDraft: true
-          prerelease: true
+          releaseDraft: false
+          prerelease: false
           args: ${{ matrix.args }}
