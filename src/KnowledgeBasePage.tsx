@@ -1,11 +1,16 @@
 import { useEffect, useMemo, useState, type FormEvent } from "react";
+import { invoke } from "@tauri-apps/api/core";
 import {
   FileText,
   Library,
+  Maximize2,
+  MessageSquare,
   Plus,
+  Share2,
   Trash2,
   X,
 } from "lucide-react";
+import GraphCanvas, { type GraphData } from "./components/GraphCanvas";
 import {
   addKnowledgeBaseFiles,
   createKnowledgeBase,
@@ -19,6 +24,8 @@ import {
 
 type KnowledgeBasePageProps = {
   indexedFiles: IndexedFile[];
+  onOpenFullGraph: (knowledgeBaseId: string) => void;
+  onAskAboutNode: (knowledgeBaseId: string, prompt: string) => void;
 };
 
 const SOURCE_LIST_LIMIT = 100;
@@ -35,6 +42,8 @@ function getErrorMessage(error: unknown): string {
 
 export default function KnowledgeBasePage({
   indexedFiles,
+  onOpenFullGraph,
+  onAskAboutNode,
 }: KnowledgeBasePageProps) {
   const [knowledgeBases, setKnowledgeBases] = useState<KnowledgeBase[]>([]);
   const [activeId, setActiveId] = useState<string | null>(null);
@@ -50,6 +59,11 @@ export default function KnowledgeBasePage({
   const [isLoadingSources, setIsLoadingSources] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [kbGraph, setKbGraph] = useState<GraphData | null>(null);
+  const [isLoadingGraph, setIsLoadingGraph] = useState(false);
+  const [selectedGraphNodeKey, setSelectedGraphNodeKey] = useState<
+    string | null
+  >(null);
 
   useEffect(() => {
     let cancelled = false;
@@ -100,6 +114,37 @@ export default function KnowledgeBasePage({
       cancelled = true;
     };
   }, [activeId]);
+
+  useEffect(() => {
+    setSelectedGraphNodeKey(null);
+    if (!activeId || sourceFiles.length === 0) {
+      setKbGraph(null);
+      return;
+    }
+
+    let cancelled = false;
+    setIsLoadingGraph(true);
+    invoke<GraphData>("get_knowledge_graph", { scopeId: activeId })
+      .then((data) => {
+        if (!cancelled) setKbGraph(data);
+      })
+      .catch(() => {
+        if (!cancelled) setKbGraph(null);
+      })
+      .finally(() => {
+        if (!cancelled) setIsLoadingGraph(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [activeId, sourceFiles]);
+
+  const selectedGraphNode = useMemo(
+    () =>
+      kbGraph?.nodes.find((n) => n.nodeKey === selectedGraphNodeKey) ?? null,
+    [kbGraph, selectedGraphNodeKey]
+  );
 
   const activeKnowledgeBase = knowledgeBases.find(
     (knowledgeBase) => knowledgeBase.id === activeId
@@ -422,6 +467,88 @@ export default function KnowledgeBasePage({
                   </div>
                 )}
               </div>
+
+              {sourceFiles.length > 0 && (
+                <section className="knowledge-graph-section">
+                  <div className="knowledge-graph-header">
+                    <div>
+                      <h3>
+                        <Share2 size={14} />
+                        Visual Knowledge Graph
+                      </h3>
+                      <p>
+                        {isLoadingGraph
+                          ? "Building node connections..."
+                          : kbGraph
+                          ? `${kbGraph.fileCount} files · ${kbGraph.conceptCount} concepts · ${kbGraph.edges.length} connections`
+                          : "Interactive concept map for this collection"}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      className="secondary-button"
+                      onClick={() => onOpenFullGraph(activeKnowledgeBase.id)}
+                    >
+                      <Maximize2 size={13} />
+                      Full explorer
+                    </button>
+                  </div>
+
+                  {kbGraph && kbGraph.nodes.length > 0 ? (
+                    <div className="knowledge-graph-canvas-wrap">
+                      <GraphCanvas
+                        active={true}
+                        nodes={kbGraph.nodes}
+                        edges={kbGraph.edges}
+                        selectedNodeKey={selectedGraphNodeKey}
+                        initialScale={0.78}
+                        onSelectNode={setSelectedGraphNodeKey}
+                      />
+                    </div>
+                  ) : !isLoadingGraph ? (
+                    <p className="index-empty">
+                      Add files with readable text to visualize graph nodes.
+                    </p>
+                  ) : null}
+
+                  {selectedGraphNode && (
+                    <div className="knowledge-graph-selection">
+                      <div>
+                        <span
+                          className={`legend-dot ${
+                            selectedGraphNode.aiEnriched
+                              ? "ai"
+                              : selectedGraphNode.kind === "file"
+                              ? "file"
+                              : "concept"
+                          }`}
+                        />
+                        <strong>{selectedGraphNode.label}</strong>
+                        <small>
+                          {selectedGraphNode.kind} · {selectedGraphNode.degree}{" "}
+                          connection
+                          {selectedGraphNode.degree === 1 ? "" : "s"}
+                        </small>
+                      </div>
+                      <button
+                        type="button"
+                        className="primary-button"
+                        onClick={() =>
+                          onAskAboutNode(
+                            activeKnowledgeBase.id,
+                            selectedGraphNode.kind === "file"
+                              ? `Summarize key insights and connections from ${selectedGraphNode.label}`
+                              : `Explain ${selectedGraphNode.label} and how it connects across these sources`
+                          )
+                        }
+                      >
+                        <MessageSquare size={13} />
+                        Ask AI
+                      </button>
+                    </div>
+                  )}
+                </section>
+              )}
             </>
           ) : (
             <div className="knowledge-empty">

@@ -14,6 +14,10 @@ import {
   ExternalLink,
   X,
   Check,
+  Database,
+  RefreshCw,
+  Share2,
+  Trash2,
 } from "lucide-react";
 import "./App.css";
 import { open } from "@tauri-apps/plugin-dialog";
@@ -22,26 +26,34 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { buildMatchQuery } from "./lib/searchQuery";
-import ChatPage from "./ChatPage";
+import ChatPage, { type ChatSeed } from "./ChatPage";
+import GraphPage from "./GraphPage";
 import KnowledgeBasePage from "./KnowledgeBasePage";
 import {
   addKnowledgeBaseFiles,
+  clearChunkCache,
+  clearEmbeddingCache,
+  clearGraphCache,
+  compactStorage,
   getIndexedFolders,
   getKnowledgeBaseIdsForFile,
   getKnowledgeBases,
   getSavedFiles,
+  getStorageStats,
   migrateIndex,
   removeFolder,
   replaceIndex,
+  resetAllLocalData,
   searchFiles,
   type IndexedFile,
   type IndexedFolder,
   type KnowledgeBase,
   type ScanResult,
+  type StorageStats,
 } from "./lib/database";
 import { buildFolderTree, type FolderTreeNode } from "./lib/fileTree";
 
-type Page = "chat" | "search" | "library" | "settings";
+type Page = "chat" | "search" | "library" | "graph" | "settings";
 type FilePickerOrigin = "tree" | "results";
 
 /** How many indexed files to render when no search is active. */
@@ -54,7 +66,15 @@ const navigation = [
   { id: "chat" as Page, label: "AI Chat", icon: MessageSquare },
   { id: "search" as Page, label: "File Search", icon: Search },
   { id: "library" as Page, label: "Knowledge Base", icon: Library },
+  { id: "graph" as Page, label: "Knowledge Graph", icon: Share2 },
 ];
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
 
 function getScanNotice(result: ScanResult): string | null {
   const notices: string[] = [];
@@ -108,6 +128,11 @@ function getScanNotice(result: ScanResult): string | null {
 function App() {
   const [page, setPage] = useState<Page>("chat");
   const [chatResetVersion, setChatResetVersion] = useState(0);
+  const [pendingChatSeed, setPendingChatSeed] = useState<ChatSeed | null>(null);
+  const [requestedGraphScope, setRequestedGraphScope] = useState<{
+    scopeId: string;
+    nonce: number;
+  } | null>(null);
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [selectedFolders, setSelectedFolders] = useState<IndexedFolder[]>([]);
   const [expandedFolders, setExpandedFolders] = useState<Set<string>>(
@@ -144,6 +169,14 @@ function App() {
     useState(false);
   const [savingKnowledgeBaseFilePath, setSavingKnowledgeBaseFilePath] =
     useState<string | null>(null);
+  const [storageStats, setStorageStats] = useState<StorageStats | null>(null);
+  const [isLoadingStorage, setIsLoadingStorage] = useState(false);
+  const [storageActionBusy, setStorageActionBusy] = useState<string | null>(
+    null
+  );
+  const [storageNotice, setStorageNotice] = useState<string | null>(null);
+  const [storageError, setStorageError] = useState<string | null>(null);
+  const [isConfirmingResetIndex, setIsConfirmingResetIndex] = useState(false);
   const knowledgeBasePickerRequest = useRef(0);
   const isScanningRef = useRef(false);
   const watcherRefreshInProgress = useRef(false);
@@ -215,6 +248,7 @@ function App() {
     chat: "AI Chat",
     search: "File Search",
     library: "Knowledge Base",
+    graph: "Knowledge Graph",
     settings: "Settings",
   };
 
@@ -336,6 +370,32 @@ function App() {
       cancelled = true;
     };
   }, [page]);
+
+  const refreshStorageStats = useCallback(async () => {
+    setIsLoadingStorage(true);
+    setStorageError(null);
+    try {
+      const stats = await getStorageStats();
+      setStorageStats(stats);
+    } catch (error) {
+      setStorageError(
+        `Could not inspect local storage: ${
+          error instanceof Error ? error.message : String(error)
+        }`
+      );
+    } finally {
+      setIsLoadingStorage(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (page !== "settings") {
+      setIsConfirmingResetIndex(false);
+      return;
+    }
+    setStorageNotice(null);
+    void refreshStorageStats();
+  }, [page, refreshStorageStats]);
 
   useEffect(() => {
     if (page === "search") return;
@@ -474,6 +534,126 @@ function App() {
           error instanceof Error ? error.message : String(error)
         }`
       );
+    }
+  }
+
+  async function handleClearEmbeddings() {
+    if (storageActionBusy || isScanning) return;
+    setStorageActionBusy("embeddings");
+    setStorageError(null);
+    setStorageNotice(null);
+    try {
+      await clearEmbeddingCache();
+      const next = await compactStorage();
+      setStorageStats(next);
+      setStorageNotice(
+        "Cleared cached semantic embeddings and compacted the database."
+      );
+    } catch (error) {
+      setStorageError(
+        `Could not clear embeddings: ${
+          error instanceof Error ? error.message : String(error)
+        }`
+      );
+    } finally {
+      setStorageActionBusy(null);
+    }
+  }
+
+  async function handleClearChunks() {
+    if (storageActionBusy || isScanning) return;
+    setStorageActionBusy("chunks");
+    setStorageError(null);
+    setStorageNotice(null);
+    try {
+      await clearChunkCache();
+      const next = await compactStorage();
+      setStorageStats(next);
+      setStorageNotice(
+        "Cleared cached RAG passages and embeddings. They rebuild automatically on next KB chat."
+      );
+    } catch (error) {
+      setStorageError(
+        `Could not clear RAG chunk cache: ${
+          error instanceof Error ? error.message : String(error)
+        }`
+      );
+    } finally {
+      setStorageActionBusy(null);
+    }
+  }
+
+  async function handleClearGraph() {
+    if (storageActionBusy || isScanning) return;
+    setStorageActionBusy("graph");
+    setStorageError(null);
+    setStorageNotice(null);
+    try {
+      await clearGraphCache();
+      const next = await compactStorage();
+      setStorageStats(next);
+      setStorageNotice(
+        "Cleared Knowledge Graph nodes and edges. They regenerate automatically when opened."
+      );
+    } catch (error) {
+      setStorageError(
+        `Could not clear Knowledge Graph cache: ${
+          error instanceof Error ? error.message : String(error)
+        }`
+      );
+    } finally {
+      setStorageActionBusy(null);
+    }
+  }
+
+  async function handleCompactStorage() {
+    if (storageActionBusy || isScanning) return;
+    setStorageActionBusy("compact");
+    setStorageError(null);
+    setStorageNotice(null);
+    try {
+      const next = await compactStorage();
+      setStorageStats(next);
+      setStorageNotice(
+        `Database compacted (${formatBytes(next.dbFileBytes)} on disk).`
+      );
+    } catch (error) {
+      setStorageError(
+        `Could not compact database: ${
+          error instanceof Error ? error.message : String(error)
+        }`
+      );
+    } finally {
+      setStorageActionBusy(null);
+    }
+  }
+
+  async function handleResetLocalData() {
+    if (storageActionBusy || isScanning) return;
+    setStorageActionBusy("reset");
+    setStorageError(null);
+    setStorageNotice(null);
+    try {
+      const next = await resetAllLocalData();
+      setStorageStats(next);
+      setIndexedFiles([]);
+      setSelectedFolders([]);
+      setKnowledgeBases([]);
+      setSearchResults([]);
+      setSearchResultCount(null);
+      setIsConfirmingResetIndex(false);
+      await syncIndexWatcher([]);
+      setStorageNotice(
+        "Cleared all indexed folders, files, knowledge bases, and caches. Original files on disk were not touched."
+      );
+    } catch (error) {
+      setStorageError(
+        `Could not reset local index: ${
+          error instanceof Error ? error.message : String(error)
+        }`
+      );
+    } finally {
+      setStorageActionBusy(null);
     }
   }
 
@@ -956,6 +1136,20 @@ function App() {
         <ChatPage
           active={page === "chat"}
           resetVersion={chatResetVersion}
+          pendingSeed={pendingChatSeed}
+        />
+
+        <GraphPage
+          active={page === "graph"}
+          requestedScope={requestedGraphScope}
+          onAskAboutNode={(knowledgeBaseId, prompt) => {
+            setPendingChatSeed({
+              knowledgeBaseId,
+              prompt,
+              nonce: Date.now(),
+            });
+            setPage("chat");
+          }}
         />
 
         {page === "search" && (
@@ -1099,7 +1293,24 @@ function App() {
         )}
 
         {page === "library" && (
-          <KnowledgeBasePage indexedFiles={indexedFiles} />
+          <KnowledgeBasePage
+            indexedFiles={indexedFiles}
+            onOpenFullGraph={(knowledgeBaseId) => {
+              setRequestedGraphScope({
+                scopeId: knowledgeBaseId,
+                nonce: Date.now(),
+              });
+              setPage("graph");
+            }}
+            onAskAboutNode={(knowledgeBaseId, prompt) => {
+              setPendingChatSeed({
+                knowledgeBaseId,
+                prompt,
+                nonce: Date.now(),
+              });
+              setPage("chat");
+            }}
+          />
         )}
 
         {page === "settings" && (
@@ -1107,6 +1318,222 @@ function App() {
             <div className="page-heading">
               <h1>Settings</h1>
               <p>Configure your local AI workspace.</p>
+            </div>
+
+            <div className="settings-section">
+              <div className="storage-heading">
+                <div>
+                  <h3>Storage Management</h3>
+                  <p>
+                    Inspect and clean local SQLite caches, extracted text, RAG
+                    passages, and vector embeddings. Original files on disk are
+                    never deleted.
+                  </p>
+                </div>
+                <button
+                  className="icon-button"
+                  disabled={isLoadingStorage || Boolean(storageActionBusy)}
+                  onClick={() => void refreshStorageStats()}
+                  title="Refresh storage stats"
+                  aria-label="Refresh storage stats"
+                  type="button"
+                >
+                  <RefreshCw
+                    className={isLoadingStorage ? "is-spinning" : ""}
+                    size={15}
+                  />
+                </button>
+              </div>
+
+              {storageError && (
+                <p className="settings-error" role="alert">
+                  {storageError}
+                </p>
+              )}
+              {storageNotice && (
+                <p className="storage-notice" role="status">
+                  {storageNotice}
+                </p>
+              )}
+
+              <div className="storage-cards">
+                <div className="storage-card">
+                  <span>Database on disk</span>
+                  <strong>
+                    {storageStats
+                      ? formatBytes(storageStats.dbFileBytes)
+                      : isLoadingStorage
+                      ? "Calculating..."
+                      : "—"}
+                  </strong>
+                  <small title={storageStats?.dbPath ?? ""}>
+                    {storageStats?.dbPath || "sqlite:orbit.db"}
+                  </small>
+                </div>
+                <div className="storage-card">
+                  <span>Indexed files & text</span>
+                  <strong>
+                    {storageStats
+                      ? `${storageStats.fileCount.toLocaleString()} files`
+                      : "—"}
+                  </strong>
+                  <small>
+                    {storageStats
+                      ? `${storageStats.folderCount} folder${
+                          storageStats.folderCount === 1 ? "" : "s"
+                        } · ${formatBytes(storageStats.extractedTextBytes)} text`
+                      : ""}
+                  </small>
+                </div>
+                <div className="storage-card">
+                  <span>RAG chunk cache</span>
+                  <strong>
+                    {storageStats
+                      ? `${storageStats.chunkCount.toLocaleString()} chunks`
+                      : "—"}
+                  </strong>
+                  <small>
+                    {storageStats
+                      ? `${storageStats.knowledgeBaseCount} KB${
+                          storageStats.knowledgeBaseCount === 1 ? "" : "s"
+                        } · ${formatBytes(storageStats.chunkBytes)}`
+                      : ""}
+                  </small>
+                </div>
+                <div className="storage-card">
+                  <span>Vector embeddings</span>
+                  <strong>
+                    {storageStats
+                      ? `${storageStats.embeddingCount.toLocaleString()} vectors`
+                      : "—"}
+                  </strong>
+                  <small>
+                    {storageStats
+                      ? formatBytes(storageStats.embeddingBytes)
+                      : ""}
+                  </small>
+                </div>
+                <div className="storage-card">
+                  <span>Knowledge Graph</span>
+                  <strong>
+                    {storageStats
+                      ? `${storageStats.graphNodeCount.toLocaleString()} nodes`
+                      : "—"}
+                  </strong>
+                  <small>
+                    {storageStats
+                      ? `${storageStats.graphEdgeCount.toLocaleString()} connections`
+                      : ""}
+                  </small>
+                </div>
+              </div>
+
+              <div className="storage-actions">
+                <button
+                  className="secondary-button"
+                  type="button"
+                  disabled={
+                    Boolean(storageActionBusy) ||
+                    isScanning ||
+                    (storageStats?.embeddingCount ?? 0) === 0
+                  }
+                  onClick={() => void handleClearEmbeddings()}
+                >
+                  {storageActionBusy === "embeddings"
+                    ? "Clearing..."
+                    : "Clear embeddings"}
+                </button>
+                <button
+                  className="secondary-button"
+                  type="button"
+                  disabled={
+                    Boolean(storageActionBusy) ||
+                    isScanning ||
+                    ((storageStats?.chunkCount ?? 0) === 0 &&
+                      (storageStats?.embeddingCount ?? 0) === 0)
+                  }
+                  onClick={() => void handleClearChunks()}
+                >
+                  {storageActionBusy === "chunks"
+                    ? "Clearing..."
+                    : "Clear RAG chunk cache"}
+                </button>
+                <button
+                  className="secondary-button"
+                  type="button"
+                  disabled={
+                    Boolean(storageActionBusy) ||
+                    isScanning ||
+                    ((storageStats?.graphNodeCount ?? 0) === 0 &&
+                      (storageStats?.graphEdgeCount ?? 0) === 0)
+                  }
+                  onClick={() => void handleClearGraph()}
+                >
+                  {storageActionBusy === "graph"
+                    ? "Clearing..."
+                    : "Clear graph cache"}
+                </button>
+                <button
+                  className="secondary-button"
+                  type="button"
+                  disabled={Boolean(storageActionBusy) || isScanning}
+                  onClick={() => void handleCompactStorage()}
+                >
+                  <Database size={14} />
+                  {storageActionBusy === "compact"
+                    ? "Compacting..."
+                    : "Compact database"}
+                </button>
+                <button
+                  className="danger-button"
+                  type="button"
+                  disabled={
+                    Boolean(storageActionBusy) ||
+                    isScanning ||
+                    ((storageStats?.fileCount ?? 0) === 0 &&
+                      (storageStats?.folderCount ?? 0) === 0 &&
+                      (storageStats?.knowledgeBaseCount ?? 0) === 0)
+                  }
+                  onClick={() => setIsConfirmingResetIndex(true)}
+                >
+                  <Trash2 size={14} />
+                  Reset local index
+                </button>
+              </div>
+
+              {isConfirmingResetIndex && (
+                <div
+                  className="knowledge-delete-confirm storage-reset-confirm"
+                  role="group"
+                  aria-labelledby="storage-reset-prompt"
+                >
+                  <p id="storage-reset-prompt">
+                    Clear all indexed folders, extracted file text, knowledge
+                    bases, RAG chunks, and embeddings from ORBIT? Your original
+                    files on disk will not be touched.
+                  </p>
+                  <div>
+                    <button
+                      className="secondary-button"
+                      type="button"
+                      disabled={Boolean(storageActionBusy)}
+                      onClick={() => setIsConfirmingResetIndex(false)}
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      className="danger-button"
+                      type="button"
+                      disabled={Boolean(storageActionBusy)}
+                      onClick={() => void handleResetLocalData()}
+                    >
+                      {storageActionBusy === "reset"
+                        ? "Resetting..."
+                        : "Confirm reset"}
+                    </button>
+                  </div>
+                </div>
+              )}
             </div>
 
             <div className="settings-section">

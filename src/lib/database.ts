@@ -42,6 +42,24 @@ export type KnowledgeBaseContextSource = {
   name: string;
   path: string;
   excerpt: string;
+  heading?: string;
+  score?: number;
+  matchType?: string;
+};
+
+export type StorageStats = {
+  dbPath: string;
+  dbFileBytes: number;
+  folderCount: number;
+  fileCount: number;
+  extractedTextBytes: number;
+  knowledgeBaseCount: number;
+  chunkCount: number;
+  chunkBytes: number;
+  embeddingCount: number;
+  embeddingBytes: number;
+  graphNodeCount: number;
+  graphEdgeCount: number;
 };
 
 /** Shape returned by the Rust `scan_folders` command. */
@@ -206,6 +224,64 @@ export function initializeDatabase(): Promise<Database> {
               "CREATE INDEX IF NOT EXISTS idx_knowledge_base_files_path ON knowledge_base_files (file_path)",
             values: [],
           },
+          {
+            query: `
+              CREATE TABLE IF NOT EXISTS file_chunks (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                file_path TEXT NOT NULL,
+                chunk_index INTEGER NOT NULL,
+                heading TEXT NOT NULL DEFAULT '',
+                content TEXT NOT NULL,
+                char_count INTEGER NOT NULL DEFAULT 0,
+                UNIQUE(file_path, chunk_index)
+              )
+            `,
+            values: [],
+          },
+          {
+            query:
+              "CREATE INDEX IF NOT EXISTS idx_file_chunks_path ON file_chunks (file_path)",
+            values: [],
+          },
+          {
+            query: `
+              CREATE VIRTUAL TABLE IF NOT EXISTS file_chunks_fts USING fts5(
+                file_path,
+                heading,
+                content,
+                content='file_chunks',
+                content_rowid='id',
+                tokenize="unicode61 remove_diacritics 2"
+              )
+            `,
+            values: [],
+          },
+          {
+            query: `
+              CREATE TABLE IF NOT EXISTS file_chunk_state (
+                file_path TEXT PRIMARY KEY,
+                content_hash TEXT NOT NULL
+              )
+            `,
+            values: [],
+          },
+          {
+            query: `
+              CREATE TABLE IF NOT EXISTS chunk_embeddings (
+                chunk_id INTEGER NOT NULL,
+                model TEXT NOT NULL,
+                dims INTEGER NOT NULL,
+                vector BLOB NOT NULL,
+                PRIMARY KEY (chunk_id, model)
+              )
+            `,
+            values: [],
+          },
+          {
+            query:
+              "CREATE INDEX IF NOT EXISTS idx_chunk_embeddings_model ON chunk_embeddings (model)",
+            values: [],
+          },
         ],
         true
       );
@@ -221,7 +297,7 @@ export function initializeDatabase(): Promise<Database> {
 }
 
 /** Bump when the search index needs rebuilding for existing databases. */
-const SCHEMA_VERSION = "2";
+const SCHEMA_VERSION = "3";
 
 /**
  * Brings an existing database up to date with the current schema.
@@ -277,6 +353,62 @@ async function migrateIndexOnce(): Promise<void> {
       values: [],
     },
     { query: "INSERT INTO files_fts (files_fts) VALUES ('rebuild')", values: [] },
+    {
+      query: `
+        CREATE TABLE IF NOT EXISTS file_chunks (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          file_path TEXT NOT NULL,
+          chunk_index INTEGER NOT NULL,
+          heading TEXT NOT NULL DEFAULT '',
+          content TEXT NOT NULL,
+          char_count INTEGER NOT NULL DEFAULT 0,
+          UNIQUE(file_path, chunk_index)
+        )
+      `,
+      values: [],
+    },
+    {
+      query: "CREATE INDEX IF NOT EXISTS idx_file_chunks_path ON file_chunks (file_path)",
+      values: [],
+    },
+    {
+      query: `
+        CREATE VIRTUAL TABLE IF NOT EXISTS file_chunks_fts USING fts5(
+          file_path,
+          heading,
+          content,
+          content='file_chunks',
+          content_rowid='id',
+          tokenize="unicode61 remove_diacritics 2"
+        )
+      `,
+      values: [],
+    },
+    {
+      query: `
+        CREATE TABLE IF NOT EXISTS file_chunk_state (
+          file_path TEXT PRIMARY KEY,
+          content_hash TEXT NOT NULL
+        )
+      `,
+      values: [],
+    },
+    {
+      query: `
+        CREATE TABLE IF NOT EXISTS chunk_embeddings (
+          chunk_id INTEGER NOT NULL,
+          model TEXT NOT NULL,
+          dims INTEGER NOT NULL,
+          vector BLOB NOT NULL,
+          PRIMARY KEY (chunk_id, model)
+        )
+      `,
+      values: [],
+    },
+    {
+      query: "CREATE INDEX IF NOT EXISTS idx_chunk_embeddings_model ON chunk_embeddings (model)",
+      values: [],
+    },
     {
       query: `INSERT INTO index_meta (key, value) VALUES ('schema_version', $1)
               ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
@@ -374,6 +506,25 @@ function writeFiles(
   statements.push({
     query:
       "DELETE FROM knowledge_base_files WHERE file_path NOT IN (SELECT path FROM files)",
+    values: [],
+  });
+  statements.push({
+    query:
+      "DELETE FROM file_chunks WHERE file_path NOT IN (SELECT path FROM files)",
+    values: [],
+  });
+  statements.push({
+    query:
+      "DELETE FROM file_chunk_state WHERE file_path NOT IN (SELECT path FROM files)",
+    values: [],
+  });
+  statements.push({
+    query:
+      "DELETE FROM chunk_embeddings WHERE chunk_id NOT IN (SELECT id FROM file_chunks)",
+    values: [],
+  });
+  statements.push({
+    query: "INSERT INTO file_chunks_fts (file_chunks_fts) VALUES ('rebuild')",
     values: [],
   });
   return statements;
@@ -488,7 +639,23 @@ export async function removeFolder(folderPath: string): Promise<void> {
         "DELETE FROM knowledge_base_files WHERE file_path NOT IN (SELECT path FROM files)",
       values: [],
     },
+    {
+      query:
+        "DELETE FROM file_chunks WHERE file_path NOT IN (SELECT path FROM files)",
+      values: [],
+    },
+    {
+      query:
+        "DELETE FROM file_chunk_state WHERE file_path NOT IN (SELECT path FROM files)",
+      values: [],
+    },
+    {
+      query:
+        "DELETE FROM chunk_embeddings WHERE chunk_id NOT IN (SELECT id FROM file_chunks)",
+      values: [],
+    },
     { query: "INSERT INTO files_fts (files_fts) VALUES ('rebuild')", values: [] },
+    { query: "INSERT INTO file_chunks_fts (file_chunks_fts) VALUES ('rebuild')", values: [] },
   ]);
 }
 
@@ -497,9 +664,66 @@ export async function clearIndex(): Promise<void> {
   await runWrite([
     { query: "DELETE FROM files", values: [] },
     { query: "DELETE FROM knowledge_base_files", values: [] },
+    { query: "DELETE FROM chunk_embeddings", values: [] },
+    { query: "DELETE FROM file_chunk_state", values: [] },
+    { query: "DELETE FROM file_chunks", values: [] },
+    { query: "DELETE FROM kg_edges", values: [] },
+    { query: "DELETE FROM kg_nodes", values: [] },
+    { query: "DELETE FROM kg_scope_state", values: [] },
     { query: "DELETE FROM folders", values: [] },
     { query: "INSERT INTO files_fts (files_fts) VALUES ('rebuild')", values: [] },
+    { query: "INSERT INTO file_chunks_fts (file_chunks_fts) VALUES ('rebuild')", values: [] },
   ]);
+}
+
+/** Wipes the entire local index and knowledge bases, then compacts the database. */
+export async function resetAllLocalData(): Promise<StorageStats> {
+  await runWrite([
+    { query: "DELETE FROM files", values: [] },
+    { query: "DELETE FROM knowledge_base_files", values: [] },
+    { query: "DELETE FROM knowledge_bases", values: [] },
+    { query: "DELETE FROM chunk_embeddings", values: [] },
+    { query: "DELETE FROM file_chunk_state", values: [] },
+    { query: "DELETE FROM file_chunks", values: [] },
+    { query: "DELETE FROM kg_edges", values: [] },
+    { query: "DELETE FROM kg_nodes", values: [] },
+    { query: "DELETE FROM kg_scope_state", values: [] },
+    { query: "DELETE FROM folders", values: [] },
+    { query: "INSERT INTO files_fts (files_fts) VALUES ('rebuild')", values: [] },
+    { query: "INSERT INTO file_chunks_fts (file_chunks_fts) VALUES ('rebuild')", values: [] },
+  ]);
+  return compactStorage();
+}
+
+export async function clearGraphCache(): Promise<void> {
+  await runWrite([
+    { query: "DELETE FROM kg_edges", values: [] },
+    { query: "DELETE FROM kg_nodes", values: [] },
+    { query: "DELETE FROM kg_scope_state", values: [] },
+  ]);
+}
+
+export async function clearEmbeddingCache(): Promise<void> {
+  await runWrite([{ query: "DELETE FROM chunk_embeddings", values: [] }]);
+}
+
+export async function clearChunkCache(): Promise<void> {
+  await runWrite([
+    { query: "DELETE FROM chunk_embeddings", values: [] },
+    { query: "DELETE FROM file_chunk_state", values: [] },
+    { query: "DELETE FROM file_chunks", values: [] },
+    { query: "INSERT INTO file_chunks_fts (file_chunks_fts) VALUES ('rebuild')", values: [] },
+  ]);
+}
+
+export async function getStorageStats(): Promise<StorageStats> {
+  await migrateIndex();
+  return invoke<StorageStats>("get_storage_stats");
+}
+
+export async function compactStorage(): Promise<StorageStats> {
+  await initializeDatabase();
+  return withWriteLock(() => invoke<StorageStats>("compact_storage"));
 }
 
 export async function getKnowledgeBases(): Promise<KnowledgeBase[]> {

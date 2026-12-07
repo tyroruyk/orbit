@@ -2,27 +2,42 @@
 
 **A private, local AI workspace that connects language models with your own files.**
 
-ORBIT is an offline-first desktop application. Your files, index, and chat stay
-on your machine. There is no telemetry, account, or cloud API; chat connects
-only to the local Ollama service.
+ORBIT is an offline-first desktop application for indexing, searching, and
+asking questions about files on your computer. The index and chat data stay
+local. ORBIT has no account, telemetry, or cloud AI integration; AI features
+connect to the Ollama service running on your machine.
 
 Created by Avishek Dutta · [Website](https://tyroruyk.github.io/) ·
 [GitHub](https://github.com/tyroruyk/orbit)
 
-> **Status: early development (v0.1.0).** ORBIT provides local file indexing,
-> full-text search, curated knowledge bases, and offline chat through Ollama.
-> See [What it can do today](#what-it-can-do-today) for current limits.
+> **Status: early development (v0.1.0).** ORBIT currently includes local file
+> indexing and search, curated knowledge bases, Ollama chat with retrieval, and
+> a local knowledge graph. See [Current limitations](#current-limitations) for
+> features that are not available yet.
+
+## Contents
+
+- [Features](#features)
+- [Using ORBIT](#using-orbit)
+- [Current limitations](#current-limitations)
+- [Tech stack](#tech-stack)
+- [Getting started](#getting-started)
+- [How it works](#how-it-works)
+- [Project structure](#project-structure)
+- [Roadmap](#roadmap)
+- [Design principles](#design-principles)
+- [License](#license)
 
 ---
 
-## What it can do today
+## Features
 
 ### Index your folders, persistently
 
-Point ORBIT at one or more folders and it walks them recursively in Rust, recording
-every file's name, path, extension, and size, plus bounded extracted text for
-searchable documents. The index is written to a local SQLite database, so **it
-survives closing and reopening the app** — no rescan on startup.
+Add one or more folders and ORBIT scans them recursively in Rust. It records
+each file's name, path, extension, and size, and extracts bounded text from
+supported documents for search and retrieval. The index is stored in a local
+SQLite database, so it **survives closing and reopening the app**.
 
 The scanner is built to be resilient rather than brittle:
 
@@ -71,16 +86,33 @@ meaning. ORBIT splits input into terms, quotes each one, and appends `*`. See
 ORBIT connects only to Ollama at `127.0.0.1:11434`; prompts are not sent to a
 cloud provider. Install Ollama and download a model once (for example,
 `ollama pull <model-name>`). After the model is installed, inference works
-offline while Ollama is running. Select any installed model in the chat view.
+offline while Ollama is running. Select any installed model in the chat view;
+ORBIT reuses a pooled local HTTP client, pre-warms the selected model with
+`keep_alive`, adapts `num_ctx` to the prompt budget, and lets you stop active
+generation at any time.
 
-Optionally select a Knowledge Base to retrieve relevant indexed excerpts for
-each question. ORBIT uses local FTS5 search, sends only those excerpts to the
-local model, and shows which files were used. This is lexical retrieval, not
-embedding-based semantic search. Assistant responses stream as the local model
-generates them and render Markdown such as headings, lists, tables, and code.
-Conversations are currently kept for the current app session only.
+Choose **Fast**, **Balanced**, or **Deep** response depth, and toggle **Think**
+when using reasoning-capable models (such as `qwen3` or `deepseek-r1`) to view
+a collapsible thought-process trace or skip hidden reasoning for lower latency.
 
-### Manage your index
+Optionally select a Knowledge Base for **Knowledge-Base-First** Q&A (or toggle
+**Strict KB** to restrict answers exclusively to your sources). ORBIT runs a
+Rust hybrid RAG pipeline ([`src-tauri/src/rag.rs`](src-tauri/src/rag.rs)):
+
+- **Small-KB fast path** — collections up to 8 files and 16 KiB of text are passed in full without lossy snippet slicing
+- **Structure-aware chunking** — larger documents are split into ~1,000-character overlapping passages with section headings tracked and cached incrementally in SQLite
+- **Query extraction & follow-up expansion** — strips conversational stopwords and carries context from recent turns for follow-up questions
+- **Hybrid BM25 + semantic retrieval** — combines strict/relaxed FTS5 BM25, filename matching, and optional local Ollama `/api/embed` vectors (auto-detected when an embedding model like `nomic-embed-text` is installed) using Reciprocal Rank Fusion (RRF) and adjacent-chunk merging
+- **Inline citations & source inspection** — cites `[1]`, `[2]`, shows match type and section headings, and opens cited files directly
+
+Assistant responses stream as the model generates them. Markdown, GitHub
+Flavored Markdown, and inline (`$...$`) and display (`$$...$$`) LaTeX math are
+rendered in assistant messages. Retrieved source files and graph connections
+appear as compact, expandable details alongside each response. Responses also
+show throughput and retrieval timing. Conversations are kept for the current
+app session only.
+
+### Manage your index and storage
 
 Indexed folders appear as a collapsed directory tree. Expand folders to browse
 their subfolders and files; each folder shows its file count and can be removed,
@@ -90,6 +122,11 @@ While ORBIT is running, indexed folders are watched recursively. Added, edited,
 renamed, and deleted files trigger a debounced re-index; changes are not watched
 while the app is closed.
 
+The **Settings** page includes **Storage Management** to inspect on-disk SQLite
+usage (`orbit.db` + WAL/SHM), extracted text size, RAG chunk cache, and vector
+embeddings, and to clear embedding/chunk caches, compact (`VACUUM`) the
+database, or reset the local index without touching original files on disk.
+
 ### Build knowledge bases from your files
 
 Create local collections for a course, project, client, or other area of work.
@@ -98,17 +135,47 @@ them, then remove sources or delete a collection whenever it is no longer
 useful. Collections are curated source sets for collection-aware chat; they do
 not move or copy the original files.
 
-### What it can **not** do yet
+### Explore your knowledge graph
 
-These are planned, not present. Please don't file them as bugs:
+Open **Knowledge Graph** to explore how indexed files connect through shared
+topics and concepts. Filter by knowledge base, search and select nodes to inspect
+their relationships and supporting passages, or optionally use a local Ollama
+model to enrich the graph with semantic relationships. Scroll to zoom, drag the
+canvas to pan, and drag nodes to arrange the view.
+
+## Using ORBIT
+
+1. **Index files.** Add a folder from the Files view. ORBIT indexes the folder
+   locally; the original files are not moved or modified.
+2. **Search or curate sources.** Use File Search for ranked matches across
+   filenames, paths, and extracted text. Create a Knowledge Base to choose a
+   focused set of indexed files for a project or subject.
+3. **Ask questions.** Open Chat, select an installed Ollama model, and
+   optionally select a Knowledge Base. Enable **Strict KB** when answers must
+   rely only on that collection. Select a response depth; for supported
+   reasoning models, **Think** shows the model's separate thought trace.
+4. **Inspect the context.** Expand the source and graph-connection labels under
+   a response to review the local passages and related graph. The labels share
+   a row where space permits and wrap on narrower chat bubbles.
+5. **Explore relationships and manage storage.** Use Knowledge Graph to search
+   and inspect file/concept connections. Settings → Storage Management shows
+   local database and cache usage and provides cache cleanup and database
+   maintenance actions.
+
+Assistant math supports standard LaTeX delimiters: `$a^2+b^2=c^2$` for inline
+expressions and `$$\sum_{i=1}^{n} i$$` for display equations.
+
+### Current limitations
+
+These features are either not available yet or have the constraints noted:
 
 | Feature | Status |
 |---|---|
 | In-app Ollama model download/management | ❌ Models are installed through Ollama |
 | Persistent chat history | ❌ Chats last for the current app session |
 | In-app file preview | ❌ Not started |
-| Semantic search / embeddings | ❌ Not started; current retrieval uses FTS5 |
-| Settings that persist | ❌ The Settings page is currently informational |
+| Semantic search in File Search | 🔵 Hybrid semantic search works in KB Chat when an Ollama embedding model is installed; File Search uses FTS5 |
+| Settings that persist | 🔵 Settings includes Storage Management; UI preferences aren't persisted across restarts yet |
 
 ---
 
@@ -117,7 +184,7 @@ These are planned, not present. Please don't file them as bugs:
 | Layer | Choice |
 |---|---|
 | Shell | Tauri 2 |
-| Frontend | React 19, TypeScript 6, Vite 8 |
+| Frontend | React 19, TypeScript 6, Vite 8, React Markdown, remark-gfm, remark-math, rehype-katex, KaTeX |
 | Icons | Lucide React |
 | Backend | Rust (edition 2024) |
 | Local AI | Ollama through a loopback-only Rust HTTP client |
@@ -135,6 +202,7 @@ No database server or Docker; the app makes no cloud AI requests.
 
 - **Node.js** 20+ (developed against v24) and npm
 - **Rust** stable with `cargo` (developed against 1.99)
+- **Ollama** to use local model chat; install it from <https://ollama.com/>
 - Platform toolchain:
   - macOS: Xcode Command Line Tools
   - Windows: MSVC Build Tools + WebView2
@@ -144,12 +212,30 @@ Full per-platform instructions: <https://tauri.app/start/prerequisites/>
 
 ### Run it
 
+Start Ollama and download at least one chat model. For example:
+
+```bash
+ollama pull qwen3
+```
+
+Ollama must be running while using chat. Knowledge Base chat can also use an
+installed embedding model for semantic retrieval; `nomic-embed-text` is one
+option:
+
+```bash
+ollama pull nomic-embed-text
+```
+
+Then install the app dependencies and launch ORBIT:
+
 ```bash
 npm install
 npm run tauri dev
 ```
 
 The first Rust build takes a few minutes; later builds are incremental.
+Indexing and File Search do not require Ollama. Without an embedding model,
+Knowledge Base retrieval still uses lexical search.
 
 ### Build a release
 
@@ -238,17 +324,22 @@ To reset ORBIT completely, quit the app and delete that directory.
 ### Schema
 
 ```sql
-folders    (path TEXT PRIMARY KEY, added_at TEXT NOT NULL)
-files      (path TEXT PRIMARY KEY, name TEXT, extension TEXT, size INTEGER, content TEXT)
-files_fts  -- FTS5 virtual table over files(name, path, content)
-index_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)
-knowledge_bases (id TEXT PRIMARY KEY, name TEXT UNIQUE, created_at TEXT)
+folders              (path TEXT PRIMARY KEY, added_at TEXT NOT NULL)
+files                (path TEXT PRIMARY KEY, name TEXT, extension TEXT, size INTEGER, content TEXT)
+files_fts            -- FTS5 virtual table over files(name, path, content)
+file_chunks          (id INTEGER PRIMARY KEY, file_path TEXT, chunk_index INTEGER, heading TEXT, content TEXT, char_count INTEGER)
+file_chunks_fts      -- FTS5 virtual table over file_chunks(file_path, heading, content)
+file_chunk_state     (file_path TEXT PRIMARY KEY, content_hash TEXT NOT NULL)
+chunk_embeddings     (chunk_id INTEGER, model TEXT, dims INTEGER, vector BLOB)
+index_meta           (key TEXT PRIMARY KEY, value TEXT NOT NULL)
+knowledge_bases      (id TEXT PRIMARY KEY, name TEXT UNIQUE, created_at TEXT)
 knowledge_base_files (knowledge_base_id TEXT, file_path TEXT, PRIMARY KEY (...))
 ```
 
-`files_fts` is an **external-content** FTS5 table (`content='files'`): it stores only
-the inverted index and reads indexed text from `files`. The cost is that it must
-be rebuilt after `files` changes.
+`files_fts` and `file_chunks_fts` are **external-content** FTS5 tables
+(`content='files'` and `content='file_chunks'`): they store only the inverted
+index and read indexed text from their backing tables, so they are rebuilt when
+those tables change.
 
 ### Three deliberate engineering decisions
 
@@ -280,24 +371,30 @@ through a connection pool, which is why the write queue above is the real fix.
 ```
 orbit/
 ├── src/                      # React frontend
-│   ├── App.tsx               # UI shell, navigation, index/search state
-│   ├── ChatPage.tsx          # Local Ollama chat and knowledge-base context
+│   ├── App.tsx               # UI shell, navigation, index/search, Storage Management
+│   ├── ChatPage.tsx          # Local Ollama chat, KB RAG, Markdown/LaTeX, streaming & thinking
 │   ├── KnowledgeBasePage.tsx # Local knowledge-base collections and sources
+│   ├── GraphPage.tsx         # Interactive knowledge graph and node inspector
 │   ├── App.css               # dark theme
+│   ├── components/
+│   │   └── GraphCanvas.tsx   # Canvas-based force graph, zoom and pan
 │   └── lib/
-│       ├── database.ts       # SQLite data layer, schema, write queue
-│       ├── searchQuery.ts    # pure FTS5 query builder
-│       └── searchQuery.test.ts
+│       ├── chatIntent.ts     # overview/summary intent detection (+ tests)
+│       ├── database.ts       # SQLite data layer, schema v3, write queue, storage cleanup
+│       ├── fileTree.ts       # nested folder tree builder (+ tests)
+│       └── searchQuery.ts    # pure FTS5 query builder (+ tests)
 └── src-tauri/                # Rust backend
-    ├── src/lib.rs            # scan_folders command + scanner tests
-    ├── src/extraction.rs     # local document text extraction + tests
+    ├── src/lib.rs            # scanner, Ollama client/streaming, SQL audit, storage commands
+    ├── src/rag.rs            # structure-aware chunking, BM25 + vector RRF hybrid RAG
+    ├── src/extraction.rs     # local document text extraction + OCR + tests
     ├── capabilities/         # Tauri 2 permissions
     └── tauri.conf.json
 ```
 
-The `database.ts` module exposes a few helpers (`saveFolders`, `saveFiles`,
-`clearIndex`, `rebuildSearchIndex`) that are implemented and tested but not yet wired
-to UI controls — available for the settings/index-management work ahead.
+The `database.ts` module also retains `saveFolders`, `saveFiles`, and
+`rebuildSearchIndex` helpers for direct index updates, while `resetAllLocalData`,
+`clearEmbeddingCache`, `clearChunkCache`, and `compactStorage` are wired into
+**Settings → Storage Management**.
 
 **Limits to be aware of:** the scan caps at 10,000 files; extraction is limited to
 10 MiB per source file, 256 KiB of text per file, and 24 MiB per scan; spreadsheets
@@ -313,11 +410,11 @@ renders up to 300 expanded file rows and search shows up to 300 ranked results.
 | **1 · Desktop foundation** | Tauri app, dark UI, settings, local database | ✅ Complete |
 | **2 · Local AI** | Ollama chat, model selection, streaming; saved history remains | 🔵 Core chat available |
 | **3 · File intelligence** | Folder selection, indexing, full-text search, document extraction/OCR, file watching, **previews** | 🔵 Previews pending |
-| **4 · AI knowledge base** | Knowledge-base Q&A with lexical retrieval; embeddings and semantic search remain | 🔵 Lexical retrieval available |
+| **4 · AI knowledge base** | Knowledge-base-first Q&A, chunked BM25 + optional Ollama vector hybrid RAG, Strict KB mode | 🔵 Hybrid KB RAG available |
 | **5 · Productivity** | Summarisation, writing/code assistant | ⬜ Not started |
 | **6 · Public release** | Packaging for macOS/Windows/Linux, docs, releases | ⬜ Not started |
 
-Next up: persistent chat history and semantic retrieval.
+Next up: persistent chat history, in-app file previews, and semantic search in File Search.
 
 ---
 

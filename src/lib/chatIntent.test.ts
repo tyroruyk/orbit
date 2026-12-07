@@ -12,6 +12,14 @@ test("recognizes direct requests to summarize the whole knowledge base", () => {
     isKnowledgeBaseOverviewRequest("What's in the knowledge base?", []),
     true
   );
+  assert.equal(
+    isKnowledgeBaseOverviewRequest("What are the most important takeaways?", []),
+    true
+  );
+  assert.equal(
+    isKnowledgeBaseOverviewRequest("Give me a study guide for these sources", []),
+    true
+  );
 });
 
 test("recognizes a short knowledge-base clarification after a summary request", () => {
@@ -30,6 +38,10 @@ test("keeps topic-specific summaries on normal retrieval", () => {
   );
   assert.equal(
     isKnowledgeBaseOverviewRequest("Summarize this document", []),
+    false
+  );
+  assert.equal(
+    isKnowledgeBaseOverviewRequest("What are the key takeaways on photosynthesis?", []),
     false
   );
 });
