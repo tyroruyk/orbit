@@ -432,4 +432,4 @@ Next up: persistent chat history, in-app file previews, and semantic search in F
 
 ## License
 
-Not yet chosen. A license will be added before the first public release.
+ORBIT is licensed under the MIT License. See the [LICENSE](LICENSE) file for details.
