@@ -7,20 +7,25 @@ import {
   type FormEvent,
 } from "react";
 import {
+  ArrowLeftRight,
   ArrowUp,
   BookOpen,
   Bot,
   Brain,
+  Calculator,
   Check,
+  Clock,
   Copy,
   Cpu,
   ExternalLink,
   RefreshCw,
+  Search,
   Share2,
   ShieldCheck,
   Sparkles,
   Square,
   UserRound,
+  Wrench,
   Zap,
 } from "lucide-react";
 import { Channel, invoke } from "@tauri-apps/api/core";
@@ -60,11 +65,23 @@ type ChatMessageMeta = {
   cancelled?: boolean;
 };
 
+type ToolExecutionTrace = {
+  id: string;
+  name: string;
+  arguments: Record<string, unknown>;
+  summary: string;
+  status: "running" | "completed" | "error";
+  result?: string | null;
+  error?: string | null;
+  durationMs?: number | null;
+};
+
 type ChatMessage = {
   id: number;
   role: "user" | "assistant";
   content: string;
   thinking?: string;
+  toolCalls?: ToolExecutionTrace[];
   sources?: KnowledgeBaseContextSource[];
   graphConnections?: string[];
   meta?: ChatMessageMeta;
@@ -72,7 +89,9 @@ type ChatMessage = {
 
 type ChatStreamEvent =
   | { kind: "content"; text: string }
-  | { kind: "thinking"; text: string };
+  | { kind: "thinking"; text: string }
+  | { kind: "toolCall"; call: ToolExecutionTrace }
+  | { kind: "toolResult"; call: ToolExecutionTrace };
 
 type OllamaWorkspaceInfo = {
   chatModels: string[];
@@ -82,6 +101,7 @@ type OllamaWorkspaceInfo = {
 
 type OllamaModelCapabilities = {
   supportsThinking: boolean;
+  supportsTools: boolean;
 };
 
 type RagRetrievalResult = {
@@ -98,13 +118,16 @@ type RagRetrievalResult = {
 type OllamaChatResult = {
   content: string;
   thinking: string;
-  sources: KnowledgeBaseContextSource[];
+  sources: KnowledgeSourceList;
+  toolCalls: ToolExecutionTrace[];
   cancelled: boolean;
   evalCount: number | null;
   evalDurationNs: number | null;
   promptEvalCount: number | null;
   totalDurationNs: number | null;
 };
+
+type KnowledgeSourceList = KnowledgeBaseContextSource[];
 
 type ChatActivity = "preparing" | "retrieving" | "streaming" | null;
 
@@ -133,7 +156,8 @@ function formatMatchLabel(matchType?: string): string | null {
 
 function formatMessageTelemetry(
   meta?: ChatMessageMeta,
-  sourceCount = 0
+  sourceCount = 0,
+  toolCount = 0
 ): string | null {
   if (!meta) return null;
   const parts: string[] = [];
@@ -149,6 +173,10 @@ function formatMessageTelemetry(
     if (typeof meta.retrievalMs === "number") {
       parts.push(`${meta.retrievalMs} ms`);
     }
+  }
+
+  if (toolCount > 0) {
+    parts.push(`${toolCount} tool call${toolCount === 1 ? "" : "s"}`);
   }
 
   if (meta.embeddingModel) {
@@ -172,6 +200,52 @@ function formatMessageTelemetry(
   }
 
   return parts.length > 0 ? parts.join(" · ") : null;
+}
+
+function getToolDisplayMeta(name: string): { label: string; icon: "math" | "units" | "time" | "search" | "tool" } {
+  switch (name) {
+    case "calculate_math":
+      return { label: "Math calculation", icon: "math" };
+    case "convert_units":
+      return { label: "Unit conversion", icon: "units" };
+    case "get_current_datetime":
+      return { label: "Date & time", icon: "time" };
+    case "search_knowledge_base":
+      return { label: "KB search", icon: "search" };
+    default:
+      return { label: name, icon: "tool" };
+  }
+}
+
+function ToolIcon({ kind }: { kind: "math" | "units" | "time" | "search" | "tool" }) {
+  switch (kind) {
+    case "math":
+      return <Calculator size={12} />;
+    case "units":
+      return <ArrowLeftRight size={12} />;
+    case "time":
+      return <Clock size={12} />;
+    case "search":
+      return <Search size={12} />;
+    default:
+      return <Wrench size={12} />;
+  }
+}
+
+function upsertToolTraces(
+  existing: ToolExecutionTrace[] | undefined,
+  updates: ToolExecutionTrace[]
+): ToolExecutionTrace[] {
+  const next = existing ? [...existing] : [];
+  for (const item of updates) {
+    const idx = next.findIndex((entry) => entry.id === item.id);
+    if (idx >= 0) {
+      next[idx] = item;
+    } else {
+      next.push(item);
+    }
+  }
+  return next;
 }
 
 type ParsedTriple = {
@@ -318,8 +392,11 @@ const ChatMessageItem = memo(function ChatMessageItem({
 }: ChatMessageItemProps) {
   const telemetry = formatMessageTelemetry(
     message.meta,
-    message.sources?.length ?? 0
+    message.sources?.length ?? 0,
+    message.toolCalls?.length ?? 0
   );
+  const hasRunningTool =
+    message.toolCalls?.some((call) => call.status === "running") ?? false;
 
   return (
     <article className={`chat-message ${message.role}`}>
@@ -336,7 +413,11 @@ const ChatMessageItem = memo(function ChatMessageItem({
           {message.role === "assistant" && isStreamingLast && (
             <span className="chat-streaming-label">
               <i />
-              {message.thinking && !message.content ? "Reasoning" : "Streaming"}
+              {hasRunningTool
+                ? "Using tool"
+                : message.thinking && !message.content
+                ? "Reasoning"
+                : "Streaming"}
             </span>
           )}
           {message.role === "assistant" && message.content && (
@@ -368,6 +449,60 @@ const ChatMessageItem = memo(function ChatMessageItem({
           </details>
         )}
 
+        {message.role === "assistant" &&
+          message.toolCalls &&
+          message.toolCalls.length > 0 && (
+            <div className="chat-tool-traces" aria-label="Tool calculations and calls">
+              {message.toolCalls.map((call) => {
+                const display = getToolDisplayMeta(call.name);
+                return (
+                  <details
+                    key={call.id}
+                    className={`chat-tool-trace status-${call.status}`}
+                  >
+                    <summary>
+                      <span className="chat-tool-badge">
+                        <ToolIcon kind={display.icon} />
+                        <span>{display.label}</span>
+                      </span>
+                      <code className="chat-tool-summary">{call.summary}</code>
+                      <span className="chat-tool-outcome">
+                        {call.status === "running"
+                          ? "Running…"
+                          : call.status === "error"
+                          ? call.error ?? "Failed"
+                          : `= ${call.result ?? "done"}`}
+                      </span>
+                      {typeof call.durationMs === "number" && (
+                        <span className="chat-tool-duration">
+                          {call.durationMs} ms
+                        </span>
+                      )}
+                    </summary>
+                    <div className="chat-tool-detail-body">
+                      <div>
+                        <small>Input</small>
+                        <pre>{JSON.stringify(call.arguments, null, 2)}</pre>
+                      </div>
+                      {call.result && (
+                        <div>
+                          <small>Exact output</small>
+                          <pre>{call.result}</pre>
+                        </div>
+                      )}
+                      {call.error && (
+                        <div>
+                          <small>Error</small>
+                          <pre>{call.error}</pre>
+                        </div>
+                      )}
+                    </div>
+                  </details>
+                );
+              })}
+            </div>
+          )}
+
         {message.content ? (
           <div
             className={`chat-message-text ${
@@ -385,7 +520,9 @@ const ChatMessageItem = memo(function ChatMessageItem({
               message.content
             )}
           </div>
-        ) : !message.thinking ? (
+        ) : isStreamingLast &&
+          !message.thinking &&
+          !(message.toolCalls?.length) ? (
           <div className="chat-thinking" role="status">
             <span className="chat-thinking-dots" aria-hidden="true">
               <i />
@@ -465,7 +602,9 @@ export default function ChatPage({
   const [selectedModel, setSelectedModel] = useState("");
   const [embeddingModel, setEmbeddingModel] = useState<string | null>(null);
   const [supportsThinking, setSupportsThinking] = useState(false);
+  const [supportsTools, setSupportsTools] = useState(false);
   const [enableThinking, setEnableThinking] = useState(false);
+  const [enableTools, setEnableTools] = useState(true);
   const [responseMode, setResponseMode] = useState<ResponseMode>("balanced");
   const [strictKb, setStrictKb] = useState(false);
   const [knowledgeBases, setKnowledgeBases] = useState<KnowledgeBase[]>([]);
@@ -486,6 +625,7 @@ export default function ChatPage({
   const messageSequence = useRef(0);
   const pendingContent = useRef("");
   const pendingThinking = useRef("");
+  const pendingToolUpdates = useRef<ToolExecutionTrace[]>([]);
   const streamFlushFrame = useRef<number | null>(null);
   const isSending = activity !== null;
   const isOllamaUnreachable =
@@ -498,6 +638,7 @@ export default function ChatPage({
     }
     pendingContent.current = "";
     pendingThinking.current = "";
+    pendingToolUpdates.current = [];
   }, []);
 
   const refreshModels = useCallback(async () => {
@@ -555,6 +696,7 @@ export default function ChatPage({
   useEffect(() => {
     if (!selectedModel || !active) {
       setSupportsThinking(false);
+      setSupportsTools(false);
       return;
     }
 
@@ -565,10 +707,14 @@ export default function ChatPage({
       .then((capabilities) => {
         if (!cancelled) {
           setSupportsThinking(capabilities.supportsThinking);
+          setSupportsTools(capabilities.supportsTools);
         }
       })
       .catch(() => {
-        if (!cancelled) setSupportsThinking(false);
+        if (!cancelled) {
+          setSupportsThinking(false);
+          setSupportsTools(false);
+        }
       });
 
     void invoke("warm_ollama_model", { model: selectedModel }).catch(() => undefined);
@@ -645,6 +791,11 @@ export default function ChatPage({
     const runningId = activeRequestId.current;
     if (runningId === null) return;
     activeRequestId.current = null;
+    if (activity !== "streaming") {
+      requestSequence.current += 1;
+      clearScheduledFlush();
+    }
+    setActivity(null);
     try {
       await invoke("cancel_ollama_chat", { requestId: runningId });
     } catch {
@@ -724,9 +875,11 @@ export default function ChatPage({
         if (requestSequence.current !== requestId) return;
         const contentChunk = pendingContent.current;
         const thinkingChunk = pendingThinking.current;
-        if (!contentChunk && !thinkingChunk) return;
+        const toolUpdates = pendingToolUpdates.current;
+        if (!contentChunk && !thinkingChunk && toolUpdates.length === 0) return;
         pendingContent.current = "";
         pendingThinking.current = "";
+        pendingToolUpdates.current = [];
 
         setMessages((current) =>
           current.map((message) =>
@@ -735,6 +888,10 @@ export default function ChatPage({
                   ...message,
                   content: message.content + contentChunk,
                   thinking: (message.thinking ?? "") + thinkingChunk,
+                  toolCalls:
+                    toolUpdates.length > 0
+                      ? upsertToolTraces(message.toolCalls, toolUpdates)
+                      : message.toolCalls,
                 }
               : message
           )
@@ -746,8 +903,10 @@ export default function ChatPage({
         if (requestSequence.current !== requestId) return;
         if (chunkEvent.kind === "content") {
           pendingContent.current += chunkEvent.text;
-        } else {
+        } else if (chunkEvent.kind === "thinking") {
           pendingThinking.current += chunkEvent.text;
+        } else {
+          pendingToolUpdates.current.push(chunkEvent.call);
         }
         if (streamFlushFrame.current === null) {
           streamFlushFrame.current = window.requestAnimationFrame(flushStreamBuffers);
@@ -757,16 +916,21 @@ export default function ChatPage({
       const response = await invoke<OllamaChatResult>("chat_with_ollama", {
         requestId,
         model: selectedModel,
-        messages: nextMessages.map(({ role, content }) => ({ role, content })),
+        messages: nextMessages
+          .filter((message) => message.content.length > 0)
+          .map(({ role, content }) => ({ role, content })),
         sources,
         manifest: retrieval?.manifest ?? [],
         graphConnections: retrieval?.graphConnections ?? [],
         totalKbFiles: retrieval?.totalKbFiles ?? null,
         retrievalMode: retrieval?.retrievalMode ?? null,
+        knowledgeBaseId: selectedKnowledgeBase?.id ?? null,
         knowledgeBaseName: selectedKnowledgeBase?.name ?? null,
         knowledgeBaseOverview,
+        embeddingModel,
         strictKb: Boolean(selectedKnowledgeBase && strictKb),
         enableThinking: supportsThinking ? enableThinking : null,
+        enableTools,
         responseMode,
         onEvent: channel,
       });
@@ -781,6 +945,7 @@ export default function ChatPage({
                 ...message,
                 content: response.content,
                 thinking: response.thinking,
+                toolCalls: response.toolCalls,
                 sources: response.sources,
                 graphConnections: retrieval?.graphConnections ?? [],
                 meta: {
@@ -805,7 +970,8 @@ export default function ChatPage({
             (message) =>
               message.id !== assistantMessageId ||
               message.content.length > 0 ||
-              (message.thinking?.length ?? 0) > 0
+              (message.thinking?.length ?? 0) > 0 ||
+              (message.toolCalls?.length ?? 0) > 0
           )
         );
       }
@@ -923,6 +1089,23 @@ export default function ChatPage({
               <option value="deep">Deep</option>
             </select>
           </label>
+
+          <button
+            type="button"
+            className={`chat-pill-toggle ${enableTools ? "active" : ""}`}
+            aria-pressed={enableTools}
+            onClick={() => setEnableTools((current) => !current)}
+            title={
+              !enableTools
+                ? "Tool calling is off (click to enable exact math calculator, unit converter, date/time, and KB search)"
+                : supportsTools
+                ? "Native tool calling active: exact math calculator, unit converter, date/time, and KB search"
+                : "Tool calling active (prompt-assisted for this model): exact math calculator, unit converter, date/time, and KB search"
+            }
+          >
+            <Wrench size={13} />
+            <span>Tools</span>
+          </button>
 
           {supportsThinking && (
             <button

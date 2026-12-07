@@ -119,6 +119,26 @@ Choose **Fast**, **Balanced**, or **Deep** response depth, and toggle **Think**
 when using reasoning-capable models (such as `qwen3` or `deepseek-r1`) to view
 a collapsible thought-process trace or skip hidden reasoning for lower latency.
 
+Local **Tools** are enabled by default in chat ([`src-tauri/src/tools.rs`](src-tauri/src/tools.rs))
+so models can delegate exact computations instead of guessing:
+
+- **Direct math calculations (`calculate_math`)**: evaluates arithmetic,
+  decimals, fractions, percentages, powers, factorials, multi-step variables,
+  trigonometry, logarithms, combinatorics, and statistics using exact 128-bit
+  rational arithmetic where exact (avoiding floating-point drift like `0.1 + 0.2`)
+  and clean IEEE-754 precision for transcendental functions
+- **Unit conversion (`convert_units`)**: converts length, mass, temperature,
+  time, area, volume, speed, data storage (decimal & binary), and angles
+- **Current date & time (`get_current_datetime`)**: reads local date, time,
+  timezone, UTC offset, and Unix timestamp from the machine
+- **Follow-up KB search (`search_knowledge_base`)**: runs targeted follow-up
+  queries against the active Knowledge Base and merges discovered sources into citations
+
+ORBIT automatically uses Ollama's native tool-calling API on models that
+advertise the `tools` capability and falls back to prompt-assisted
+`<tool_call>` parsing on other models. Tool inputs, exact outputs, and timings
+appear as collapsible cards above the assistant response.
+
 Optionally select a Knowledge Base for **Knowledge-Base-First** Q&A (or toggle
 **Strict KB** to restrict answers exclusively to your sources). ORBIT runs a
 Rust hybrid RAG pipeline ([`src-tauri/src/rag.rs`](src-tauri/src/rag.rs)):
@@ -181,11 +201,14 @@ canvas to pan, and drag nodes to arrange the view.
    focused set of indexed files for a project or subject.
 3. **Ask questions.** Open Chat, select an installed Ollama model, and
    optionally select a Knowledge Base. Enable **Strict KB** when answers must
-   rely only on that collection. Select a response depth; for supported
-   reasoning models, **Think** shows the model's separate thought trace.
-4. **Inspect the context.** Expand the source and graph-connection labels under
-   a response to review the local passages and related graph. The labels share
-   a row where space permits and wrap on narrower chat bubbles.
+   rely only on that collection. Select a response depth; keep **Tools**
+   enabled for direct math calculations, unit conversions, date/time, and
+   follow-up KB searches; for supported reasoning models, **Think** shows the
+   model's separate thought trace.
+4. **Inspect the context.** Expand tool calculation cards, source citations, and
+   graph-connection labels in a response to review exact calculations, local
+   passages, and related graph links. The source and graph labels share a row
+   where space permits and wrap on narrower chat bubbles.
 5. **Explore relationships and manage storage.** Use Knowledge Graph to search
    and inspect file/concept connections. Settings → Storage Management shows
    local database and cache usage and provides cache cleanup and database
@@ -206,7 +229,7 @@ These features are either not available yet or have the constraints noted:
 | Persistent chat history | ❌ Chats last for the current app session |
 | In-app file preview | ❌ Not started |
 | Semantic search in File Search | 🔵 Hybrid semantic search works in KB Chat when an Ollama embedding model is installed; File Search uses FTS5 |
-| Settings that persist | 🔵 Settings includes Storage Management; UI preferences aren't persisted across restarts yet |
+| Settings & window state that persist | 🔵 Window size, position, and maximized state persist across restarts (`window-state.json`), and Settings includes Storage Management; chat/UI toggles reset per session |
 
 ---
 
@@ -343,7 +366,9 @@ identifier `com.ashenarc.orbit`:
 | Windows | `%APPDATA%\com.ashenarc.orbit\orbit.db` |
 
 Alongside it you'll see `orbit.db-wal` and `orbit.db-shm`, which are normal SQLite
-write-ahead-log files. Everything is local and readable with any SQLite tool:
+write-ahead-log files, as well as `window-state.json`, which remembers the
+window's size, position, and maximized state between sessions. Everything is
+local and readable with any SQLite tool:
 
 ```bash
 sqlite3 "$HOME/Library/Application Support/com.ashenarc.orbit/orbit.db" \
@@ -417,9 +442,12 @@ orbit/
 ├── public/
 │   └── orbit-explainer-with-audio.mp4   # demo video
 └── src-tauri/                # Rust backend
-    ├── src/lib.rs            # scanner, Ollama client/streaming, SQL audit, storage commands
+    ├── src/lib.rs            # scanner, Ollama client/tool loop, SQL audit, storage commands
+    ├── src/tools.rs          # exact rational/scientific math, unit converter, time, KB search tools
+    ├── src/window_state.rs   # persistent window size, position, and maximized state
     ├── src/rag.rs            # structure-aware chunking, BM25 + vector RRF hybrid RAG
     ├── src/extraction.rs     # local document text extraction + OCR + tests
+    ├── src/graph.rs          # local concept graph + optional Ollama enrichment
     ├── capabilities/         # Tauri 2 permissions
     └── tauri.conf.json
 ```

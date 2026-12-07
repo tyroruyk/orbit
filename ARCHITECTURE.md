@@ -79,10 +79,12 @@ src/
   lib/fileTree.ts             Indexed paths to a display tree
 src-tauri/
   src/main.rs                 Native executable entry point
-  src/lib.rs                  Tauri commands, scanner, watcher, Ollama, storage
+  src/lib.rs                  Tauri commands, scanner, watcher, Ollama tool loop, storage
   src/extraction.rs           Local document text extraction and OCR
   src/rag.rs                  Chunking, lexical/semantic retrieval, context assembly
   src/graph.rs                Concept graph generation and graph-assisted retrieval
+  src/tools.rs                Local tool definitions, exact rational/scientific math, unit/time/KB tools
+  src/window_state.rs         Window geometry, monitor-bounds validation, and close/quit persistence
   capabilities/default.json  Webview plugin/command permissions
   tauri.conf.json             Build integration, window, bundle configuration
 ```
@@ -141,6 +143,13 @@ Specialized backend logic is separated into:
 - `graph.rs`: deterministic concept extraction, scoped graph synchronization,
   node/evidence inspection, query expansion, and Ollama-assisted edge
   enrichment.
+- `tools.rs`: local tool schemas and execution for `calculate_math` (exact
+  128-bit rational arithmetic with clean IEEE-754 scientific fallback),
+  `convert_units`, `get_current_datetime`, and `search_knowledge_base`.
+- `window_state.rs`: loads and persists `window-state.json` under the
+  application config/data directory, validates saved coordinates against
+  currently connected monitors, restores geometry before showing the main window,
+  and flushes updates on resize/move/close/exit.
 
 ## 5. Persistence model
 
@@ -318,13 +327,17 @@ When a user sends a message:
 2. If a knowledge base is selected, it invokes `retrieve_kb_context`, passing
    the question, up to two prior user messages, overview intent, selected
    embedding model, and response mode.
-3. It builds the chat request using retrieved sources and collection metadata,
-   then invokes `chat_with_ollama` with a Tauri channel for streaming output.
-4. Rust streams text and thinking events as the model generates. The frontend
-   batches updates into animation frames and renders Markdown, GFM, and LaTeX.
+3. It builds the chat request using retrieved sources, collection metadata, and
+   the **Tools** toggle state, then invokes `chat_with_ollama` with a Tauri
+   channel for streaming output.
+4. Rust runs up to six tool-calling rounds if the model invokes local tools
+   (`calculate_math`, `convert_units`, `get_current_datetime`, or
+   `search_knowledge_base`), streaming `content`, `thinking`, `toolCall`, and
+   `toolResult` events back to the webview. The frontend batches updates into
+   animation frames and renders Markdown, GFM, LaTeX, and collapsible tool cards.
 5. Cancellation invokes `cancel_ollama_chat` with the request ID. The result
-   contains final content, source and cancellation metadata, and Ollama timing
-   counters.
+   contains final content, thinking, tool traces, merged sources, cancellation
+   metadata, and accumulated Ollama timing counters.
 
 Without a selected knowledge base, chat sends no RAG context. Chat history is
 not stored in SQLite and is cleared by the UI's reset action or application
@@ -377,13 +390,15 @@ client configured not to use proxies and not to follow redirects. Model
 discovery uses `/api/tags`; model inspection uses `/api/show`; chat uses
 `/api/chat`; embeddings use `/api/embed`. Selected models may be warmed before
 chat, with a keep-alive period. Model capability metadata controls whether
-thinking can be requested.
+thinking and native Ollama `tools` can be requested.
 
 Chat uses Ollama's streaming response format. Rust parses newline-delimited
-JSON, separates content and thinking (including inline `<think>` tags split
-across network chunks), forwards events through a Tauri channel, and tracks
-active request tasks for cancellation. Network failures are surfaced to the
-frontend. No cloud model API is used by this integration.
+JSON, separates content, thinking (including inline `<think>` tags split across
+network chunks), and native `tool_calls` (with automatic prompt-assisted
+`<tool_call>...</tool_call>` fallback for models without native tool support),
+executes requested local tools in Rust, forwards events through a Tauri channel,
+and tracks active request tasks for cancellation. Network failures are surfaced
+to the frontend. No cloud model API is used by this integration.
 
 ## 9. Knowledge graph
 
@@ -420,21 +435,22 @@ The current frontend-facing Rust command surface is registered in `run()`:
 | `open_indexed_file` | Open an indexed path using the operating system |
 | `list_ollama_models` | List models installed in local Ollama |
 | `get_ollama_workspace_info` | Return chat models, all models, and detected embedding model |
-| `inspect_ollama_model` | Inspect capabilities such as reasoning/thinking |
+| `inspect_ollama_model` | Inspect capabilities such as reasoning/thinking and native tool calling |
 | `warm_ollama_model` | Load a selected model into Ollama |
 | `retrieve_kb_context` | Run collection-scoped retrieval and return sources/graph context |
 | `get_knowledge_graph` | Synchronize and load graph data for a scope |
 | `get_graph_node_details` | Return node, neighbor, and evidence details |
 | `enrich_knowledge_graph` | Add locally generated semantic relationships |
-| `chat_with_ollama` | Run and stream a local model chat request |
+| `chat_with_ollama` | Run and stream a local model chat request with multi-round local tool execution |
 | `cancel_ollama_chat` | Cancel a running chat task by request ID |
 | `get_storage_stats` | Return database and cache metrics |
 | `compact_storage` | Checkpoint/compact SQLite and return updated metrics |
 
 The filesystem watcher emits `index-changed` and `index-watch-error` Tauri
-events. Chat output uses a Tauri `Channel` with tagged `content` and `thinking`
-events. Command arguments/results are serialized through Tauri/Serde; TypeScript
-interfaces in the frontend document the expected payload shape.
+events. Chat output uses a Tauri `Channel` with tagged `content`, `thinking`,
+`toolCall`, and `toolResult` events. Command arguments/results are serialized
+through Tauri/Serde; TypeScript interfaces in the frontend document the expected
+payload shape.
 
 The default window capability grants core, opener, dialog, and SQL permissions,
 including SQL execute. Frontend and backend command changes must stay aligned:

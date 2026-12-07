@@ -973,9 +973,9 @@ textarea:focus-visible {
 
 .chat-context-details {
   display: flex;
-  flex-wrap: wrap;
-  align-items: flex-start;
-  gap: 0 14px;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 8px;
   margin-top: 10px;
 }
 
@@ -1030,6 +1030,119 @@ textarea:focus-visible {
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 10px;
   line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.chat-tool-traces {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 10px;
+}
+
+.chat-tool-trace {
+  padding: 6px 10px;
+  background: rgba(17, 16, 22, 0.78);
+  border: 1px solid #2e2b3c;
+  border-radius: 9px;
+}
+
+.chat-tool-trace.status-completed {
+  border-color: #34443f;
+}
+
+.chat-tool-trace.status-error {
+  border-color: #5a3238;
+}
+
+.chat-tool-trace > summary {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 7px;
+  cursor: pointer;
+  font-size: 10px;
+  list-style: none;
+}
+
+.chat-tool-trace > summary::-webkit-details-marker {
+  display: none;
+}
+
+.chat-tool-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: #b7aaf3;
+  font-weight: 500;
+}
+
+.chat-tool-summary {
+  max-width: 260px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 1px 6px;
+  color: #cfc8e8;
+  background: #22202d;
+  border: 1px solid #322f40;
+  border-radius: 5px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 9.5px;
+}
+
+.chat-tool-outcome {
+  color: #7cd4ab;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 10px;
+  font-weight: 500;
+}
+
+.chat-tool-trace.status-running .chat-tool-outcome {
+  color: #a99ee0;
+}
+
+.chat-tool-trace.status-error .chat-tool-outcome {
+  color: #e49399;
+}
+
+.chat-tool-duration {
+  margin-left: auto;
+  color: #706c7e;
+  font-size: 9px;
+}
+
+.chat-tool-detail-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid #282634;
+}
+
+.chat-tool-detail-body small {
+  display: block;
+  margin-bottom: 3px;
+  color: #88839a;
+  font-size: 9px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.chat-tool-detail-body pre {
+  margin: 0;
+  padding: 6px 8px;
+  max-height: 160px;
+  overflow: auto;
+  color: #cbc6db;
+  background: #121117;
+  border: 1px solid #2a2835;
+  border-radius: 6px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 9.5px;
+  line-height: 1.45;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
