@@ -167,6 +167,7 @@ function App() {
     }
   }, [fontScale]);
   const [page, setPage] = useState<Page>("chat");
+  const [ollamaReady, setOllamaReady] = useState(false);
   const [chatResetVersion, setChatResetVersion] = useState(0);
   const [pendingChatSeed, setPendingChatSeed] = useState<ChatSeed | null>(null);
   const [requestedGraphScope, setRequestedGraphScope] = useState<{
@@ -1248,7 +1249,11 @@ function App() {
           </div>
 
           <div className="topbar-right">
-            <div className="model-indicator">
+            <div
+              className="model-indicator"
+              data-ready={ollamaReady}
+              title={ollamaReady ? "Ollama ready" : "Ollama offline or connecting"}
+            >
               <span className="model-dot" />
               Ollama · local
             </div>
@@ -1259,6 +1264,7 @@ function App() {
           active={page === "chat"}
           resetVersion={chatResetVersion}
           pendingSeed={pendingChatSeed}
+          onOllamaReadyChange={setOllamaReady}
         />
 
         <GraphPage

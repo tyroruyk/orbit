@@ -16,7 +16,6 @@ import {
   Check,
   Clock,
   Copy,
-  Cpu,
   ExternalLink,
   Play,
   RefreshCw,
@@ -54,6 +53,7 @@ type ChatPageProps = {
   active: boolean;
   resetVersion: number;
   pendingSeed?: ChatSeed | null;
+  onOllamaReadyChange?: (ready: boolean) => void;
 };
 
 type ResponseMode = "fast" | "balanced" | "deep";
@@ -635,6 +635,7 @@ export default function ChatPage({
   active,
   resetVersion,
   pendingSeed,
+  onOllamaReadyChange,
 }: ChatPageProps) {
   const [models, setModels] = useState<string[]>([]);
   const [selectedModel, setSelectedModel] = useState("");
@@ -668,6 +669,11 @@ export default function ChatPage({
   const isSending = activity !== null;
   const isOllamaUnreachable =
     modelError?.startsWith("Could not reach Ollama at ") ?? false;
+  const isOllamaReady = !isLoadingModels && !modelError;
+
+  useEffect(() => {
+    onOllamaReadyChange?.(isOllamaReady);
+  }, [isOllamaReady, onOllamaReadyChange]);
 
   const clearScheduledFlush = useCallback(() => {
     if (streamFlushFrame.current !== null) {
@@ -1158,23 +1164,6 @@ export default function ChatPage({
     <section className="chat-workspace" hidden={!active}>
       <header className="chat-toolbar">
         <div className="chat-toolbar-controls">
-          <div
-            className="chat-local-status"
-            data-ready={!isLoadingModels && !modelError}
-          >
-            <span className="chat-status-dot" />
-            <Cpu size={14} />
-            <span>
-              {isLoadingModels
-                ? "Connecting"
-                : models.length > 0
-                ? "Ollama ready"
-                : modelError
-                ? "Ollama offline"
-                : "No model installed"}
-            </span>
-          </div>
-
           <label className="chat-select">
             <span className="sr-only">Local AI model</span>
             <select

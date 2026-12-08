@@ -271,6 +271,16 @@ textarea:focus-visible {
   font-size: 10px;
 }
 
+.model-indicator .model-dot {
+  background: #a27b62;
+  box-shadow: 0 0 8px rgba(162, 123, 98, 0.45);
+}
+
+.model-indicator[data-ready="true"] .model-dot {
+  background: #6fc69a;
+  box-shadow: 0 0 8px rgba(111, 198, 154, 0.55);
+}
+
 .chat-workspace {
   display: flex;
   flex: 1;
@@ -578,6 +588,7 @@ textarea:focus-visible {
   flex: 1;
   min-height: 0;
   padding: 24px max(24px, calc((100% - 820px) / 2));
+  overflow-x: hidden;
   overflow-y: auto;
   overscroll-behavior: contain;
   scrollbar-color: #393641 transparent;
@@ -1245,6 +1256,7 @@ textarea:focus-visible {
   max-height: 180px;
   padding: 8px 3px;
   resize: none;
+  overflow-x: hidden;
   overflow-y: auto;
   color: #e8e6ef;
   background: transparent;
