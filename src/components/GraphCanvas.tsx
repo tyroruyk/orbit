@@ -64,6 +64,10 @@ type GraphCanvasProps = {
   onSelectNode: (nodeKey: string | null) => void;
 };
 
+function getRenderRadius(baseRadius: number, scale: number): number {
+  return scale > 1 ? baseRadius / Math.sqrt(scale) : baseRadius;
+}
+
 const GraphCanvas = forwardRef<GraphCanvasHandle, GraphCanvasProps>(
   function GraphCanvas(
     {
@@ -373,12 +377,15 @@ const GraphCanvas = forwardRef<GraphCanvasHandle, GraphCanvasProps>(
             ? "#ece6ff"
             : "rgba(255,255,255,0.22)";
 
+          const renderRadius = getRenderRadius(node.radius, cam.scale);
+          const haloPadding = cam.scale > 1 ? 6 / Math.sqrt(cam.scale) : 6;
+
           ctx.save();
           ctx.globalAlpha = dim ? 0.18 : 1;
 
           if (isSelected || isHovered || isSearchHit) {
             ctx.beginPath();
-            ctx.arc(node.x, node.y, node.radius + 6, 0, Math.PI * 2);
+            ctx.arc(node.x, node.y, renderRadius + haloPadding, 0, Math.PI * 2);
             ctx.fillStyle =
               node.kind === "file"
                 ? "rgba(139, 124, 246, 0.25)"
@@ -389,7 +396,7 @@ const GraphCanvas = forwardRef<GraphCanvasHandle, GraphCanvasProps>(
           }
 
           ctx.beginPath();
-          ctx.arc(node.x, node.y, node.radius, 0, Math.PI * 2);
+          ctx.arc(node.x, node.y, renderRadius, 0, Math.PI * 2);
           ctx.fillStyle = fill;
           ctx.fill();
           ctx.lineWidth = isSelected ? 2.2 : 1.2;
@@ -414,9 +421,9 @@ const GraphCanvas = forwardRef<GraphCanvasHandle, GraphCanvasProps>(
                 : node.label;
             ctx.fillStyle = "rgba(12, 11, 16, 0.78)";
             const w = ctx.measureText(label).width + 8;
-            ctx.fillRect(node.x - w / 2, node.y + node.radius + 4, w, 14);
+            ctx.fillRect(node.x - w / 2, node.y + renderRadius + 4, w, 14);
             ctx.fillStyle = isSelected ? "#ffffff" : "#e3dff0";
-            ctx.fillText(label, node.x, node.y + node.radius + 6);
+            ctx.fillText(label, node.x, node.y + renderRadius + 6);
           }
 
           ctx.restore();
@@ -451,7 +458,9 @@ const GraphCanvas = forwardRef<GraphCanvasHandle, GraphCanvasProps>(
         const n = simNodes[i];
         const dx = worldX - n.x;
         const dy = worldY - n.y;
-        const hitRadius = n.radius + 5 / Math.max(0.5, cameraRef.current.scale);
+        const hitRadius =
+          getRenderRadius(n.radius, cameraRef.current.scale) +
+          5 / Math.max(0.5, cameraRef.current.scale);
         if (dx * dx + dy * dy <= hitRadius * hitRadius) {
           return n;
         }

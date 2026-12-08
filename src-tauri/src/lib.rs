@@ -182,7 +182,7 @@ impl OllamaState {
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(3))
-            .timeout(Duration::from_secs(240))
+            .read_timeout(Duration::from_secs(180))
             .pool_max_idle_per_host(4)
             .build()
             .expect("valid reqwest client configuration");
@@ -2441,6 +2441,8 @@ pub fn run() {
         .plugin(tauri_plugin_sql::Builder::default().build())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_process::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
             let store = window_state::WindowStateStore::new(app.handle());
             if let Some(window) = app.get_webview_window("main") {

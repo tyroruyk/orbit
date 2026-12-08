@@ -18,7 +18,9 @@ import {
   Copy,
   Cpu,
   ExternalLink,
+  Play,
   RefreshCw,
+  RotateCcw,
   Search,
   Share2,
   ShieldCheck,
@@ -378,16 +380,22 @@ function ChatGraphMiniMap({ connections }: { connections: string[] }) {
 type ChatMessageItemProps = {
   message: ChatMessage;
   isStreamingLast: boolean;
+  isSending: boolean;
   copied: boolean;
   onCopy: (message: ChatMessage) => void;
+  onRegenerate: (messageId: number) => void;
+  onContinue: (messageId: number) => void;
   onOpenSource: (path: string) => void;
 };
 
 const ChatMessageItem = memo(function ChatMessageItem({
   message,
   isStreamingLast,
+  isSending,
   copied,
   onCopy,
+  onRegenerate,
+  onContinue,
   onOpenSource,
 }: ChatMessageItemProps) {
   const telemetry = formatMessageTelemetry(
@@ -399,6 +407,7 @@ const ChatMessageItem = memo(function ChatMessageItem({
     message.toolCalls?.some((call) => call.status === "running") ?? false;
 
   return (
+    <div className={`chat-message-wrap ${message.role}`}>
     <article className={`chat-message ${message.role}`}>
       <div className={`chat-avatar ${message.role}`} aria-hidden="true">
         {message.role === "user" ? (
@@ -419,16 +428,6 @@ const ChatMessageItem = memo(function ChatMessageItem({
                 ? "Reasoning"
                 : "Streaming"}
             </span>
-          )}
-          {message.role === "assistant" && message.content && (
-            <button
-              className="chat-copy"
-              onClick={() => onCopy(message)}
-              title={copied ? "Copied" : "Copy response"}
-              aria-label={copied ? "Response copied" : "Copy response"}
-            >
-              {copied ? <Check size={14} /> : <Copy size={14} />}
-            </button>
           )}
         </div>
 
@@ -590,6 +589,45 @@ const ChatMessageItem = memo(function ChatMessageItem({
         )}
       </div>
     </article>
+    {message.role === "assistant" &&
+      !isStreamingLast &&
+      (!isSending || Boolean(message.content)) && (
+      <div className="chat-message-actions">
+        {!isSending && (
+          <>
+            {message.meta?.cancelled && (
+              <button
+                className="chat-copy chat-continue-btn"
+                onClick={() => onContinue(message.id)}
+                title="Continue generating"
+                aria-label="Continue generating"
+              >
+                <Play size={14} />
+              </button>
+            )}
+            <button
+              className="chat-copy"
+              onClick={() => onRegenerate(message.id)}
+              title="Regenerate response"
+              aria-label="Regenerate response"
+            >
+              <RotateCcw size={14} />
+            </button>
+          </>
+        )}
+        {message.content && (
+          <button
+            className="chat-copy"
+            onClick={() => onCopy(message)}
+            title={copied ? "Copied" : "Copy response"}
+            aria-label={copied ? "Response copied" : "Copy response"}
+          >
+            {copied ? <Check size={14} /> : <Copy size={14} />}
+          </button>
+        )}
+      </div>
+    )}
+    </div>
   );
 });
 
@@ -803,25 +841,21 @@ export default function ChatPage({
     }
   }
 
-  async function handleSend(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    const question = input.trim();
-    if (!question || !selectedModel || isSending) return;
+  async function runGeneration(
+    nextMessages: ChatMessage[],
+    questionForRetrieval: string,
+    continueTargetId?: number
+  ) {
+    if (!selectedModel) return;
 
     clearScheduledFlush();
     const requestId = ++requestSequence.current;
     activeRequestId.current = requestId;
-    const userMessageId = ++messageSequence.current;
-    const priorUserMessages = messages
+    const priorUserMessages = nextMessages
+      .slice(0, -1)
       .filter((message) => message.role === "user")
       .map((message) => message.content);
-    const nextMessages = [
-      ...messages,
-      { id: userMessageId, role: "user" as const, content: question },
-    ].slice(-20);
     shouldAutoScroll.current = true;
-    setMessages(nextMessages);
-    setInput("");
     setChatError(null);
 
     const selectedKnowledgeBase = knowledgeBases.find(
@@ -829,45 +863,74 @@ export default function ChatPage({
     );
     const knowledgeBaseOverview = Boolean(
       selectedKnowledgeBase &&
-        isKnowledgeBaseOverviewRequest(question, priorUserMessages)
+        !continueTargetId &&
+        isKnowledgeBaseOverviewRequest(questionForRetrieval, priorUserMessages)
     );
-    setActivity(selectedKnowledgeBase ? "retrieving" : "preparing");
-    let assistantMessageId: number | null = null;
+    setActivity(
+      selectedKnowledgeBase && !continueTargetId ? "retrieving" : "preparing"
+    );
+    let assistantMessageId: number | null = continueTargetId ?? null;
+    const existingContinueContent =
+      continueTargetId !== undefined
+        ? nextMessages.find((m) => m.id === continueTargetId)?.content ?? ""
+        : "";
+    const existingContinueThinking =
+      continueTargetId !== undefined
+        ? nextMessages.find((m) => m.id === continueTargetId)?.thinking ?? ""
+        : "";
 
     try {
-      const retrieval: RagRetrievalResult | null = selectedKnowledgeBase
-        ? await invoke<RagRetrievalResult>("retrieve_kb_context", {
-            knowledgeBaseId: selectedKnowledgeBase.id,
-            question,
-            priorUserMessages: priorUserMessages.slice(-2),
-            overviewRequested: knowledgeBaseOverview,
-            embeddingModel,
-            responseMode,
-          })
-        : null;
+      const retrieval: RagRetrievalResult | null =
+        selectedKnowledgeBase && !continueTargetId
+          ? await invoke<RagRetrievalResult>("retrieve_kb_context", {
+              knowledgeBaseId: selectedKnowledgeBase.id,
+              question: questionForRetrieval,
+              priorUserMessages: priorUserMessages.slice(-2),
+              overviewRequested: knowledgeBaseOverview,
+              embeddingModel,
+              responseMode,
+            })
+          : null;
       if (requestSequence.current !== requestId) return;
 
       const sources = retrieval?.sources ?? [];
-      const currentAssistantMessageId = ++messageSequence.current;
+      const currentAssistantMessageId =
+        continueTargetId ?? ++messageSequence.current;
       assistantMessageId = currentAssistantMessageId;
-      setMessages((current) => [
-        ...current,
-        {
-          id: currentAssistantMessageId,
-          role: "assistant",
-          content: "",
-          thinking: "",
-          sources,
-          graphConnections: retrieval?.graphConnections ?? [],
-          meta: retrieval
-            ? {
-                retrievalMode: retrieval.retrievalMode,
-                retrievalMs: retrieval.retrievalMs,
-                embeddingModel: retrieval.embeddingModel,
-              }
-            : undefined,
-        },
-      ]);
+
+      if (continueTargetId !== undefined) {
+        setMessages((current) =>
+          current.map((message) =>
+            message.id === currentAssistantMessageId
+              ? {
+                  ...message,
+                  meta: message.meta
+                    ? { ...message.meta, cancelled: false }
+                    : undefined,
+                }
+              : message
+          )
+        );
+      } else {
+        setMessages((current) => [
+          ...current,
+          {
+            id: currentAssistantMessageId,
+            role: "assistant",
+            content: "",
+            thinking: "",
+            sources,
+            graphConnections: retrieval?.graphConnections ?? [],
+            meta: retrieval
+              ? {
+                  retrievalMode: retrieval.retrievalMode,
+                  retrievalMs: retrieval.retrievalMs,
+                  embeddingModel: retrieval.embeddingModel,
+                }
+              : undefined,
+          },
+        ]);
+      }
       setActivity("streaming");
 
       const flushStreamBuffers = () => {
@@ -913,12 +976,26 @@ export default function ChatPage({
         }
       };
 
+      const apiMessages =
+        continueTargetId !== undefined
+          ? [
+              ...nextMessages
+                .filter((message) => message.content.length > 0)
+                .map(({ role, content }) => ({ role, content })),
+              {
+                role: "user" as const,
+                content:
+                  "Continue from exactly where you left off without repeating what you already wrote.",
+              },
+            ].slice(-20)
+          : nextMessages
+              .filter((message) => message.content.length > 0)
+              .map(({ role, content }) => ({ role, content }));
+
       const response = await invoke<OllamaChatResult>("chat_with_ollama", {
         requestId,
         model: selectedModel,
-        messages: nextMessages
-          .filter((message) => message.content.length > 0)
-          .map(({ role, content }) => ({ role, content })),
+        messages: apiMessages,
         sources,
         manifest: retrieval?.manifest ?? [],
         graphConnections: retrieval?.graphConnections ?? [],
@@ -943,15 +1020,36 @@ export default function ChatPage({
           message.id === currentAssistantMessageId
             ? {
                 ...message,
-                content: response.content,
-                thinking: response.thinking,
+                content:
+                  continueTargetId !== undefined
+                    ? existingContinueContent + response.content
+                    : response.content,
+                thinking:
+                  continueTargetId !== undefined
+                    ? existingContinueThinking + response.thinking
+                    : response.thinking,
                 toolCalls: response.toolCalls,
-                sources: response.sources,
-                graphConnections: retrieval?.graphConnections ?? [],
+                sources:
+                  continueTargetId !== undefined
+                    ? message.sources
+                    : response.sources,
+                graphConnections:
+                  continueTargetId !== undefined
+                    ? message.graphConnections
+                    : retrieval?.graphConnections ?? [],
                 meta: {
-                  retrievalMode: retrieval?.retrievalMode,
-                  retrievalMs: retrieval?.retrievalMs,
-                  embeddingModel: retrieval?.embeddingModel,
+                  retrievalMode:
+                    continueTargetId !== undefined
+                      ? message.meta?.retrievalMode
+                      : retrieval?.retrievalMode,
+                  retrievalMs:
+                    continueTargetId !== undefined
+                      ? message.meta?.retrievalMs
+                      : retrieval?.retrievalMs,
+                  embeddingModel:
+                    continueTargetId !== undefined
+                      ? message.meta?.embeddingModel
+                      : retrieval?.embeddingModel,
                   evalCount: response.evalCount,
                   evalDurationNs: response.evalDurationNs,
                   cancelled: response.cancelled,
@@ -984,6 +1082,49 @@ export default function ChatPage({
       }
     }
   }
+
+  async function handleSend(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const question = input.trim();
+    if (!question || !selectedModel || isSending) return;
+
+    const userMessageId = ++messageSequence.current;
+    const nextMessages = [
+      ...messages,
+      { id: userMessageId, role: "user" as const, content: question },
+    ].slice(-20);
+    setMessages(nextMessages);
+    setInput("");
+    await runGeneration(nextMessages, question);
+  }
+
+  const handleRegenerate = useCallback(
+    async (messageId: number) => {
+      if (!selectedModel || isSending) return;
+      const targetIndex = messages.findIndex((m) => m.id === messageId);
+      if (targetIndex === -1) return;
+      let userIndex = targetIndex - 1;
+      while (userIndex >= 0 && messages[userIndex].role !== "user") {
+        userIndex -= 1;
+      }
+      if (userIndex < 0) return;
+      const nextMessages = messages.slice(0, userIndex + 1).slice(-20);
+      setMessages(nextMessages);
+      await runGeneration(nextMessages, messages[userIndex].content);
+    },
+    [messages, selectedModel, isSending]
+  );
+
+  const handleContinue = useCallback(
+    async (messageId: number) => {
+      if (!selectedModel || isSending) return;
+      const targetIndex = messages.findIndex((m) => m.id === messageId);
+      if (targetIndex === -1) return;
+      const nextMessages = messages.slice(0, targetIndex + 1).slice(-20);
+      await runGeneration(nextMessages, "", messageId);
+    },
+    [messages, selectedModel, isSending]
+  );
 
   const handleCopy = useCallback(async (message: ChatMessage) => {
     try {
@@ -1245,10 +1386,15 @@ export default function ChatPage({
       <div
         className="chat-transcript"
         ref={transcript}
+        onWheel={(event) => {
+          if (event.deltaY < 0) {
+            shouldAutoScroll.current = false;
+          }
+        }}
         onScroll={(event) => {
           const element = event.currentTarget;
           shouldAutoScroll.current =
-            element.scrollHeight - element.scrollTop - element.clientHeight < 120;
+            element.scrollHeight - element.scrollTop - element.clientHeight < 32;
         }}
         aria-label="Conversation"
         aria-live="off"
@@ -1287,8 +1433,11 @@ export default function ChatPage({
               isStreamingLast={
                 activity === "streaming" && index === messages.length - 1
               }
+              isSending={isSending}
               copied={copiedMessageId === message.id}
               onCopy={(target) => void handleCopy(target)}
+              onRegenerate={(id) => void handleRegenerate(id)}
+              onContinue={(id) => void handleContinue(id)}
               onOpenSource={(path) => void handleOpenSource(path)}
             />
           ))

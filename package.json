@@ -1,7 +1,7 @@
 {
   "name": "orbit",
   "private": true,
-  "version": "0.1.4",
+  "version": "0.1.5",
   "author": "Avishek Dutta",
   "type": "module",
   "scripts": {
@@ -15,7 +15,9 @@
     "@tauri-apps/api": "^2",
     "@tauri-apps/plugin-dialog": "^2.9.0",
     "@tauri-apps/plugin-opener": "^2",
+    "@tauri-apps/plugin-process": "^2.4.0",
     "@tauri-apps/plugin-sql": "^2.7.0",
+    "@tauri-apps/plugin-updater": "^2.14.1",
     "katex": "^0.19.1",
     "lucide-react": "^1.88.0",
     "react": "^19.1.0",

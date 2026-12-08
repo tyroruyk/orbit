@@ -29,6 +29,7 @@ import { buildMatchQuery } from "./lib/searchQuery";
 import ChatPage, { type ChatSeed } from "./ChatPage";
 import GraphPage from "./GraphPage";
 import KnowledgeBasePage from "./KnowledgeBasePage";
+import { UpdateBanner, useUpdater } from "./components/UpdateBanner";
 import {
   completeFolderMetadataScan,
   completeScannedFolderScan,
@@ -130,7 +131,41 @@ function getScanNotice(result: ScanResult): string | null {
   return notices.length > 0 ? notices.join(" ") : null;
 }
 
+const FONT_SCALE_STORAGE_KEY = "orbit.fontScale";
+const FONT_SCALE_OPTIONS = [
+  { label: "Small", value: 0.9 },
+  { label: "Default", value: 1 },
+  { label: "Large", value: 1.1 },
+  { label: "Extra Large", value: 1.2 },
+] as const;
+
+function getInitialFontScale(): number {
+  try {
+    const saved = window.localStorage.getItem(FONT_SCALE_STORAGE_KEY);
+    if (saved) {
+      const parsed = Number(saved);
+      if (FONT_SCALE_OPTIONS.some((option) => option.value === parsed)) {
+        return parsed;
+      }
+    }
+  } catch {
+    // Ignore storage access errors and fall back to default scale.
+  }
+  return 1;
+}
+
 function App() {
+  const updater = useUpdater();
+  const [fontScale, setFontScale] = useState<number>(getInitialFontScale);
+
+  useEffect(() => {
+    document.documentElement.style.setProperty("--ui-zoom", String(fontScale));
+    try {
+      window.localStorage.setItem(FONT_SCALE_STORAGE_KEY, String(fontScale));
+    } catch {
+      // Ignore storage write errors.
+    }
+  }, [fontScale]);
   const [page, setPage] = useState<Page>("chat");
   const [chatResetVersion, setChatResetVersion] = useState(0);
   const [pendingChatSeed, setPendingChatSeed] = useState<ChatSeed | null>(null);
@@ -1190,7 +1225,7 @@ function App() {
 
             <div className="sidebar-footer">
               <span>ORBIT</span>
-              <span>v0.1.0 · Preview</span>
+              <span>v0.1.5 · Preview</span>
             </div>
           </div>
         </aside>
@@ -1410,6 +1445,33 @@ function App() {
             <div className="page-heading">
               <h1>Settings</h1>
               <p>Configure your local AI workspace.</p>
+            </div>
+
+            <div className="settings-section">
+              <h3>Appearance</h3>
+              <p>Adjust the interface and reading font size across ORBIT.</p>
+              <div className="setting-row setting-row-align-center">
+                <span>Font size</span>
+                <div
+                  className="font-size-options"
+                  role="group"
+                  aria-label="Font size"
+                >
+                  {FONT_SCALE_OPTIONS.map((option) => (
+                    <button
+                      key={option.value}
+                      type="button"
+                      className={`font-size-option ${
+                        fontScale === option.value ? "active" : ""
+                      }`}
+                      aria-pressed={fontScale === option.value}
+                      onClick={() => setFontScale(option.value)}
+                    >
+                      {option.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
             </div>
 
             <div className="settings-section">
@@ -1653,7 +1715,7 @@ function App() {
               <h3>Application</h3>
               <div className="setting-row">
                 <span>Version</span>
-                <span>0.1.0 Preview</span>
+                <span>v0.1.5</span>
               </div>
             </div>
 
@@ -1686,6 +1748,37 @@ function App() {
                   github.com/tyroruyk/orbit
                 </a>
               </div>
+              <div className="setting-row">
+                <span>Updates</span>
+                <div className="setting-update-controls">
+                  {updater.status === "up-to-date" && (
+                    <span className="setting-update-status">Up to date</span>
+                  )}
+                  {updater.status === "available" && (
+                    <span className="setting-update-status">
+                      v{updater.version} available
+                    </span>
+                  )}
+                  {updater.status === "error" && updater.error && (
+                    <span className="setting-update-status error">
+                      {updater.error}
+                    </span>
+                  )}
+                  <button
+                    type="button"
+                    className="setting-update-btn"
+                    disabled={
+                      updater.status === "checking" ||
+                      updater.status === "downloading"
+                    }
+                    onClick={() => void updater.checkForUpdate(true)}
+                  >
+                    {updater.status === "checking"
+                      ? "Checking..."
+                      : "Check for updates"}
+                  </button>
+                </div>
+              </div>
               {aboutError && (
                 <p className="settings-error" role="alert">
                   {aboutError}
@@ -1695,6 +1788,7 @@ function App() {
           </section>
         )}
       </main>
+      <UpdateBanner updater={updater} />
     </div>
   );
 }
