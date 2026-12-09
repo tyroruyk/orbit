@@ -1,0 +1,288 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ORBIT: private AI for your files and codebase</title>
+<meta name="description" content="ORBIT is an offline-first desktop app that indexes your files, answers questions with local Ollama models, and includes a permission-gated coding agent. No account, no telemetry.">
+<meta property="og:title" content="ORBIT: private AI for your files and codebase">
+<meta property="og:description" content="Search, chat with, and graph your own files. Everything stays on your machine.">
+<meta property="og:image" content="screenshots/2-chat.png">
+<link rel="icon" type="image/svg+xml" href="icon.svg">
+<style>
+:root{color-scheme:dark;--bg:#09090f;--card:#101018;--line:#24243a;--text:#ecebf5;--mute:#9391ab;--violet:#6a58e8;--violet-d:#7b6af0;--soft:#25203b;--ink:#14112a;--tile:#25203b;--light:#c3b8ff;
+--serif:"Iowan Old Style","Palatino Linotype",Palatino,Georgia,serif;--sans:ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,Arial,sans-serif;--mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+*{box-sizing:border-box}html{scroll-behavior:smooth}
+body{margin:0;background:var(--bg);color:var(--text);font:17px/1.65 var(--sans);-webkit-font-smoothing:antialiased}
+a{color:inherit}.note a,.info a{text-decoration-color:#4a4a70}p{margin:0 0 14px}
+:focus-visible{outline:3px solid var(--violet);outline-offset:3px;border-radius:8px}
+.ic{width:22px;height:22px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round;flex:none}
+.wrap{max-width:1120px;margin:0 auto;padding:0 24px}
+h1,h2,h3{font-family:var(--serif);font-weight:500;letter-spacing:-.01em;line-height:1.12;margin:0}
+h1{font-size:clamp(40px,6vw,68px);margin-bottom:22px}
+h2{font-size:clamp(30px,4vw,44px);margin-bottom:14px}
+h3{font-size:21px;margin:14px 0 6px}
+.lead{color:var(--mute);font-size:19px;max-width:60ch}
+section{padding:88px 0}
+code{font-family:var(--mono);font-size:.86em;background:#1c1a2e;color:var(--light);padding:1px 6px;border-radius:6px}
+/* nav */
+nav{display:flex;align-items:center;justify-content:space-between;height:76px}
+.logo{display:flex;align-items:center;gap:12px;text-decoration:none;font-weight:700;letter-spacing:.16em;font-size:18px}
+.logo svg{width:36px;height:36px}
+nav ul{display:flex;align-items:center;gap:6px;list-style:none;margin:0;padding:0;font-size:15px}
+nav ul a{text-decoration:none;color:var(--mute);padding:8px 14px;border-radius:99px}
+nav ul a:hover{background:#181826;color:var(--text)}
+nav ul a.pill{background:var(--violet);color:#fff}nav ul a.pill:hover{background:var(--violet-d)}
+@media(max-width:700px){nav ul li:not(:last-child){display:none}}
+/* buttons */
+.btn{display:inline-flex;align-items:center;gap:12px;min-height:56px;padding:0 26px 0 22px;border-radius:99px;background:var(--violet);color:#fff;text-decoration:none;font-weight:650;font-size:17px;line-height:1.15;box-shadow:0 1px 0 rgba(255,255,255,.25) inset,0 8px 20px -8px rgba(106,88,232,.7);transition:transform .15s,background .15s,box-shadow .15s}
+.btn:hover{background:var(--violet-d);transform:translateY(-2px);box-shadow:0 1px 0 rgba(255,255,255,.25) inset,0 14px 26px -10px rgba(106,88,232,.8)}
+.btn:active{transform:translateY(0)}
+.btn .bt{display:flex;flex-direction:column}.btn small{font-weight:500;font-size:12.5px;opacity:.85}
+.btn.ghost{background:transparent;color:var(--text);border:1px solid #38385a;box-shadow:none;padding:0 24px 0 20px}
+.btn.ghost:hover{background:#181826;border-color:var(--light)}
+/* hero */
+.heroband{position:relative;overflow:hidden;isolation:isolate}
+.heroband::before{content:"";position:absolute;inset:0;z-index:-1;background:radial-gradient(ellipse 34% 52% at 70% 44%,rgba(106,88,232,.28),transparent 100%),radial-gradient(ellipse 26% 40% at 18% 78%,rgba(106,88,232,.14),transparent 100%)}
+.hero{display:grid;grid-template-columns:1.1fr .9fr;gap:40px;align-items:center;padding:36px 0 92px}
+.cta{display:flex;flex-wrap:wrap;gap:14px;margin:30px 0 14px}
+.note{font-size:14.5px;color:var(--mute);max-width:58ch}.note a{color:var(--text)}
+.orbit{position:relative;aspect-ratio:1;width:100%;max-width:430px;margin:0 auto}
+.orbit .core{position:absolute;inset:35%;border-radius:22%;box-shadow:0 0 70px 4px rgba(106,88,232,.38)}
+.orbit .core svg{width:100%;height:100%;display:block}
+.ring{position:absolute;border:1px dashed #34345a;border-radius:50%;inset:var(--i);animation:spin var(--t) linear infinite}
+.ring span{position:absolute;top:0;left:50%;transform:translate(-50%,-50%);background:var(--card);border:1px solid var(--line);border-radius:10px;padding:3px 10px;font:13px var(--mono);animation:spin var(--t) linear infinite reverse;white-space:nowrap;box-shadow:0 4px 12px -6px rgba(0,0,0,.6)}
+.ring span.b{top:auto;bottom:0;transform:translate(-50%,50%)}
+@keyframes spin{to{transform:rotate(360deg)}}
+@media(prefers-reduced-motion:reduce){.ring,.ring span{animation:none}.btn{transition:none}}
+@media(max-width:840px){.hero{grid-template-columns:1fr;padding-bottom:60px}.orbit{max-width:300px}}
+/* trust row */
+.trust{display:grid;grid-template-columns:repeat(auto-fit,minmax(250px,1fr));gap:16px;padding:0;margin:0;list-style:none}
+.trust li{display:flex;gap:14px;align-items:center;line-height:1.35;background:var(--card);border:1px solid var(--line);border-radius:18px;padding:16px 20px;font-weight:600;font-size:16px}
+.trust li div span{color:var(--mute);font-weight:400;display:block;font-size:14.5px}
+.tile{display:inline-grid;place-items:center;width:46px;height:46px;border-radius:13px;background:var(--soft);color:var(--light);flex:none;line-height:0}
+/* cards */
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:20px;margin-top:40px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:24px;padding:28px}
+.card p{color:var(--mute);font-size:16px;margin:0}
+/* screenshots */
+.tabs{display:flex;flex-wrap:wrap;gap:8px;margin:28px 0 18px}
+.tabs button{font:inherit;font-size:15px;font-weight:600;padding:9px 18px;border-radius:99px;border:1px solid #38385a;background:transparent;color:var(--mute);cursor:pointer}
+.tabs button:hover{color:var(--text)}
+.tabs button[aria-selected=true]{background:var(--violet);color:#fff;border-color:var(--violet)}
+.shot{border-radius:22px;overflow:hidden;background:#09090f;border:1px solid var(--line);box-shadow:0 30px 70px -30px rgba(106,88,232,.45);min-height:260px}
+.shot img{display:block;width:100%;height:auto}
+.shot .missing{display:grid;place-items:center;min-height:380px;color:#9a98b4;text-align:center;padding:24px;font-size:15px}
+.shot code{background:#1c1a2e;color:var(--light)}
+.cap{color:var(--mute);font-size:15px;margin-top:14px}
+/* agent */
+.dark{background:var(--ink);border:1px solid #2a2450;color:#ecebf5;border-radius:36px;padding:64px;display:grid;grid-template-columns:1fr 1fr;gap:56px;align-items:center}
+.dark .lead{color:#b3afcc}
+.dark ul{list-style:none;padding:0;margin:26px 0 0;display:grid;gap:16px}
+.dark li{display:flex;gap:14px;color:#b3afcc;font-size:16px}.dark li b{color:#fff;display:block;font-weight:600}
+.dark li .ic{color:var(--light);margin-top:2px}
+pre{margin:0;background:#0d0a1c;border:1px solid #2d2750;border-radius:20px;padding:24px;overflow-x:auto;font:14px/1.8 var(--mono);color:#ecebf5}
+.deny{color:#ff8a8a}.ask{color:#ffd37a}.allow{color:#7fe0a8}.c{color:#8d8ba6}
+.dark .cap{color:#8d8ba6}.dark code{background:#25203b;color:var(--light)}
+@media(max-width:860px){.dark{grid-template-columns:1fr;padding:36px 24px;border-radius:28px}}
+/* downloads */
+.dl{display:grid;grid-template-columns:repeat(auto-fit,minmax(250px,1fr));gap:20px;margin-top:34px}
+.dl>div{background:var(--card);border:1px solid var(--line);border-radius:24px;padding:24px}
+.dl h3{display:flex;align-items:center;gap:12px;margin:0 0 14px;font-size:22px}
+.dl a{display:flex;justify-content:space-between;align-items:center;padding:11px 14px;margin-top:8px;border-radius:12px;background:#0c0c14;border:1px solid var(--line);text-decoration:none;font-size:15px;font-weight:600}
+.dl a:hover{border-color:var(--violet);color:var(--light)}
+.dl a.na{color:#6b6985;pointer-events:none;font-weight:400}
+.info{display:grid;gap:12px;margin-top:28px}
+.info div{background:var(--card);border:1px solid var(--line);border-radius:18px;padding:18px 22px;color:var(--mute);font-size:15.5px}
+.info b{color:var(--text);display:block;margin-bottom:2px}
+footer{padding:40px 0 56px;border-top:1px solid var(--line);color:var(--mute);font-size:15px}
+footer .wrap{display:flex;flex-wrap:wrap;gap:12px 28px;justify-content:space-between}
+</style>
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs><g id="spark"><rect width="1024" height="1024" rx="220" fill="#25203b"/><g transform="translate(512 512) scale(22) translate(-12 -12)" fill="none" stroke="#c3b8ff" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M11.017 2.814a1 1 0 0 1 1.966 0l1.051 5.558a2 2 0 0 0 1.594 1.594l5.558 1.051a1 1 0 0 1 0 1.966l-5.558 1.051a2 2 0 0 0-1.594 1.594l-1.051 5.558a1 1 0 0 1-1.966 0l-1.051-5.558a2 2 0 0 0-1.594-1.594l-5.558-1.051a1 1 0 0 1 0-1.966l5.558-1.051a2 2 0 0 0 1.594-1.594z"/><path d="M20 2v4"/><path d="M22 4h-4"/><circle cx="4" cy="20" r="2"/></g></g><symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></symbol><symbol id="i-message" viewBox="0 0 24 24"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></symbol><symbol id="i-scan" viewBox="0 0 24 24"><path d="M3 7V5a2 2 0 0 1 2-2h2M17 3h2a2 2 0 0 1 2 2v2M21 17v2a2 2 0 0 1-2 2h-2M7 21H5a2 2 0 0 1-2-2v-2M7 12h10"/></symbol><symbol id="i-calc" viewBox="0 0 24 24"><rect x="4" y="2" width="16" height="20" rx="2"/><path d="M8 6h8M16 14v4M16 10h.01M12 10h.01M8 10h.01M12 14h.01M8 14h.01M12 18h.01M8 18h.01"/></symbol><symbol id="i-graph" viewBox="0 0 24 24"><circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><path d="m8.6 13.5 6.8 4M15.4 6.5l-6.8 4"/></symbol><symbol id="i-library" viewBox="0 0 24 24"><path d="m16 6 4 14M12 6v14M8 8v12M4 4v16"/></symbol><symbol id="i-bot" viewBox="0 0 24 24"><path d="M12 8V4H8"/><rect x="4" y="8" width="16" height="12" rx="2"/><path d="M2 14h2M20 14h2M15 13v2M9 13v2"/></symbol><symbol id="i-shield" viewBox="0 0 24 24"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/><path d="m9 12 2 2 4-4"/></symbol><symbol id="i-download" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3"/></symbol><symbol id="i-laptop" viewBox="0 0 24 24"><path d="M20 16V7a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v9m16 0H4m16 0 1.28 2.55a1 1 0 0 1-.9 1.45H3.62a1 1 0 0 1-.9-1.45L4 16"/></symbol><symbol id="i-monitor" viewBox="0 0 24 24"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4"/></symbol><symbol id="i-terminal" viewBox="0 0 24 24"><path d="m4 17 6-6-6-6M12 19h8"/></symbol><symbol id="i-lock" viewBox="0 0 24 24"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></symbol><symbol id="i-check" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="m9 12 2 2 4-4"/></symbol><symbol id="i-ban" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="m4.9 4.9 14.2 14.2"/></symbol><symbol id="i-github" viewBox="0 0 24 24"><path d="M15 22v-4a4.8 4.8 0 0 0-1-3.5c3 0 6-2 6-5.5.08-1.25-.27-2.48-1-3.5.28-1.15.28-2.35 0-3.5 0 0-1 0-3 1.5-2.64-.5-5.36-.5-8 0C6 2 5 2 5 2c-.3 1.15-.3 2.35 0 3.5A5.4 5.4 0 0 0 4 9c0 3.5 3 5.5 6 5.5-.39.49-.68 1.05-.85 1.65-.17.6-.22 1.23-.15 1.85v4M9 18c-4.51 2-5-2-7-2"/></symbol><symbol id="i-arrow" viewBox="0 0 24 24"><path d="M5 12h14M13 6l6 6-6 6"/></symbol></defs></svg>
+
+<div class="heroband">
+ <div class="wrap">
+  <nav aria-label="Main">
+    <a class="logo" href="#top"><svg viewBox="0 0 1024 1024" aria-hidden="true"><use href="#spark"/></svg>ORBIT</a>
+    <ul>
+      <li><a href="#features">Features</a></li>
+      <li><a href="#screens">Screenshots</a></li>
+      <li><a href="#agent">Coding agent</a></li>
+      <li><a href="https://github.com/tyroruyk/orbit">GitHub</a></li>
+      <li><a class="pill" href="#download">Download</a></li>
+    </ul>
+  </nav>
+  <header class="hero" id="top">
+    <div>
+      <h1>Your files and your code, answered by AI that never leaves your machine.</h1>
+      <p class="lead">ORBIT indexes your folders, searches them instantly, and lets local Ollama models answer with citations. A coding agent works only inside the folder you choose. No account, no telemetry, open source.</p>
+      <div class="cta">
+        <a class="btn" id="dl-main" href="https://github.com/tyroruyk/orbit/releases/latest"><svg class="ic" aria-hidden="true"><use href="#i-download"/></svg><span class="bt"><span id="dl-label">Download ORBIT</span><small id="dl-sub">Latest release on GitHub</small></span></a>
+        <a class="btn ghost" href="https://github.com/tyroruyk/orbit"><svg class="ic" aria-hidden="true"><use href="#i-github"/></svg>View on GitHub</a>
+      </div>
+      <p class="note" id="dl-note">Free and MIT licensed. Chat needs <a href="https://ollama.com/">Ollama</a> installed separately. <a href="#download">Other platforms</a></p>
+    </div>
+    <div class="orbit" aria-hidden="true">
+      <div class="core"><svg viewBox="0 0 1024 1024"><use href="#spark"/></svg></div>
+      <div class="ring" style="--i:22%;--t:26s"><span>notes.md</span><span class="b">main.rs</span></div>
+      <div class="ring" style="--i:8%;--t:40s"><span>thesis.pdf</span><span class="b">budget.xlsx</span></div>
+      <div class="ring" style="--i:-4%;--t:58s"><span>scan.png</span><span class="b">slides.pptx</span></div>
+    </div>
+  </header>
+ </div>
+</div>
+
+<div class="wrap">
+  <ul class="trust">
+    <li><span class="tile"><svg class="ic" aria-hidden="true"><use href="#i-shield"/></svg></span><div>No account, no telemetry<span>Index and chats stay local</span></div></li>
+    <li><span class="tile"><svg class="ic" aria-hidden="true"><use href="#i-laptop"/></svg></span><div>Works offline<span>Runs on your own Ollama models</span></div></li>
+    <li><span class="tile"><svg class="ic" aria-hidden="true"><use href="#i-github"/></svg></span><div>Open source<span>MIT licensed, built in Rust</span></div></li>
+  </ul>
+</div>
+
+<section id="features">
+  <div class="wrap">
+    <h2>Search it, ask it, graph it.</h2>
+    <p class="lead">Everything lives in one SQLite file on your computer that you can open, inspect, or delete.</p>
+    <div class="grid"><article class="card"><span class="tile"><svg class="ic" aria-hidden="true"><use href="#i-search"/></svg></span><h3>Instant file search</h3><p>Full-text search across filenames, paths, and the text inside PDF, DOCX, XLSX, PPTX, and RTF. Accent-insensitive, and it works with scripts like বাংলা.</p></article><article class="card"><span class="tile"><svg class="ic" aria-hidden="true"><use href="#i-message"/></svg></span><h3>Chat with citations</h3><p>Pick a Knowledge Base and ask. ORBIT finds passages with hybrid keyword and semantic search, then cites them so you can open the exact file.</p></article><article class="card"><span class="tile"><svg class="ic" aria-hidden="true"><use href="#i-scan"/></svg></span><h3>OCR for scans</h3><p>Scanned PDFs and images inside DOCX and PPTX are read with your system's Tesseract, so they become searchable too.</p></article><article class="card"><span class="tile"><svg class="ic" aria-hidden="true"><use href="#i-calc"/></svg></span><h3>Exact math and units</h3><p>Models hand arithmetic, conversions, and date questions to built-in tools, so 0.1 + 0.2 is exactly 0.3. Every call shows on a card.</p></article><article class="card"><span class="tile"><svg class="ic" aria-hidden="true"><use href="#i-graph"/></svg></span><h3>Knowledge graph</h3><p>See how your files connect through shared topics. Filter by Knowledge Base and inspect the passages behind each link.</p></article><article class="card"><span class="tile"><svg class="ic" aria-hidden="true"><use href="#i-library"/></svg></span><h3>Knowledge Bases</h3><p>Group files for a course, client, or project without moving them. Turn on Strict KB to answer only from those sources.</p></article></div>
+  </div>
+</section>
+
+<section id="screens" style="padding-top:0">
+  <div class="wrap">
+    <h2>See it working.</h2>
+    <div class="tabs" role="tablist" aria-label="Screenshots" id="tabs"></div>
+    <div class="shot" id="shot" role="tabpanel"></div>
+    <p class="cap" id="cap"></p>
+  </div>
+</section>
+
+<section id="agent" style="padding-top:0">
+  <div class="wrap">
+   <div class="dark">
+    <div>
+      <h2>A coding agent on a short leash.</h2>
+      <p class="lead">Point it at a folder. ORBIT parses your code with tree-sitter into a graph of definitions, callers, and callees. No model is involved, so the facts come from your source.</p>
+      <ul><li><svg class="ic" aria-hidden="true"><use href="#i-check"/></svg><span><b>Diff before write</b> You see exactly what changes, and approve it, before anything touches disk.</span></li><li><svg class="ic" aria-hidden="true"><use href="#i-lock"/></svg><span><b>Confined to your workspace</b> Paths that escape it, or that are symlinks, are refused.</span></li><li><svg class="ic" aria-hidden="true"><use href="#i-shield"/></svg><span><b>Deny, then ask, then allow</b> A broad deny rule can never be overridden by a narrower allow.</span></li><li><svg class="ic" aria-hidden="true"><use href="#i-ban"/></svg><span><b>No delete, move, or rename</b> Those tools do not exist, so they cannot be called.</span></li><li><svg class="ic" aria-hidden="true"><use href="#i-bot"/></svg><span><b>Bring any model</b> Local Ollama, or an OpenAI-compatible server you configure.</span></li></ul>
+    </div>
+    <div>
+<pre><span class="c"># Same syntax as Claude Code</span>
+<span class="deny">deny </span> Read(secrets/**)
+<span class="deny">deny </span> Bash(rm *)
+<span class="ask">ask  </span> Edit(src/**)
+<span class="allow">allow</span> Bash(git *)
+<span class="allow">allow</span> Bash(npm run *)
+
+<span class="c"># sudo rm x, env FOO=1 rm x, $(rm) x
+# are all matched as: rm x</span></pre>
+      <p class="cap" style="margin-top:16px">Reads <code>CLAUDE.md</code> or <code>AGENTS.md</code> from your project root. Supports Rust, TypeScript, JavaScript, and Python.</p>
+    </div>
+   </div>
+  </div>
+</section>
+
+<section id="download" style="padding-top:0">
+  <div class="wrap">
+    <h2>Download ORBIT</h2>
+    <p class="lead" id="dl-ver">Fetching the latest version…</p>
+    <div class="dl">
+      <div><h3><span class="tile"><svg class="ic" aria-hidden="true"><use href="#i-laptop"/></svg></span>macOS</h3><a id="mac-arm" class="na" href="#">Apple Silicon (.dmg)<svg class="ic" aria-hidden="true"><use href="#i-arrow"/></svg></a><a id="mac-x64" class="na" href="#">Intel (.dmg)<svg class="ic" aria-hidden="true"><use href="#i-arrow"/></svg></a></div>
+      <div><h3><span class="tile"><svg class="ic" aria-hidden="true"><use href="#i-monitor"/></svg></span>Windows</h3><a id="win-exe" class="na" href="#">Installer (.exe)<svg class="ic" aria-hidden="true"><use href="#i-arrow"/></svg></a><a id="win-msi" class="na" href="#">MSI package<svg class="ic" aria-hidden="true"><use href="#i-arrow"/></svg></a></div>
+      <div><h3><span class="tile"><svg class="ic" aria-hidden="true"><use href="#i-terminal"/></svg></span>Linux</h3><a id="lin-app" class="na" href="#">AppImage<svg class="ic" aria-hidden="true"><use href="#i-arrow"/></svg></a><a id="lin-deb" class="na" href="#">.deb<svg class="ic" aria-hidden="true"><use href="#i-arrow"/></svg></a><a id="lin-rpm" class="na" href="#">.rpm<svg class="ic" aria-hidden="true"><use href="#i-arrow"/></svg></a></div>
+    </div>
+    <div class="info">
+      <div><b>Installers are unsigned</b>macOS may say the app can't be verified: right-click, then Open. Windows SmartScreen may warn: More info, then Run anyway.</div>
+      <div><b>For chat</b>Install <a href="https://ollama.com/">Ollama</a> and pull a model, for example <code>ollama pull qwen3</code>. Optional: <code>ollama pull nomic-embed-text</code> for semantic retrieval.</div>
+      <div><b>For OCR</b>Install Tesseract, plus Poppler for scanned PDFs. macOS: <code>brew install tesseract poppler</code>. Ubuntu: <code>sudo apt install tesseract-ocr poppler-utils</code>.</div>
+      <div><b>Early development</b>ORBIT is v0.1.x. Chat history lasts for the current session only, and in-app file previews are not available yet.</div>
+    </div>
+  </div>
+</section>
+
+<footer>
+  <div class="wrap">
+    <span>ORBIT is MIT licensed. Created by Avishek Dutta.</span>
+    <span><a href="https://github.com/tyroruyk/orbit">GitHub</a> · <a href="https://github.com/tyroruyk/orbit/issues">Report an issue</a> · <a href="https://tyroruyk.github.io/">Website</a></span>
+  </div>
+</footer>
+<script>
+(function(){
+  var REPO="tyroruyk/orbit", RELEASES="https://github.com/"+REPO+"/releases/latest";
+
+  /* ---- screenshots (edit file names/captions here) ---- */
+  var shots=[
+    {t:"File Search",f:"screenshots/1-search.png",c:"Ranked results across filenames, paths, and document text."},
+    {t:"Chat",f:"screenshots/2-chat.png",c:"The chat view: pick a local model, a Knowledge Base, response depth, Tools, and Think."},
+    {t:"Knowledge Graph",f:"screenshots/3-graph.png",c:"Files and concepts connected by shared topics."},
+    {t:"Coding Agent",f:"screenshots/4-agent.png",c:"The agent proposes a change and waits for your approval of the diff."},
+    {t:"Privacy settings",f:"screenshots/5-settings.png",c:"Storage management and the privacy badge showing what, if anything, is external."}
+  ];
+  var tabs=document.getElementById("tabs"),shot=document.getElementById("shot"),cap=document.getElementById("cap");
+  function show(i){
+    [].forEach.call(tabs.children,function(b,j){b.setAttribute("aria-selected",j===i)});
+    var s=shots[i],img=new Image();
+    img.alt=s.t+" screenshot";img.loading="lazy";
+    img.onerror=function(){shot.innerHTML='<div class="missing">Screenshot coming soon:<br><code>'+s.f+'</code></div>'};
+    img.src=s.f;shot.innerHTML="";shot.appendChild(img);cap.textContent=s.c;
+  }
+  shots.forEach(function(s,i){
+    var b=document.createElement("button");b.type="button";b.setAttribute("role","tab");b.textContent=s.t;
+    b.onclick=function(){show(i)};tabs.appendChild(b);
+  });
+  show(0);
+
+  /* ---- OS detection ---- */
+  var ua=navigator.userAgent||"",plat=(navigator.userAgentData&&navigator.userAgentData.platform)||navigator.platform||"";
+  var os=/Win/i.test(plat+ua)?"windows":/Mac|iPhone|iPad/i.test(plat)||/Macintosh/.test(ua)?"mac":/Linux|X11|CrOS/i.test(plat+ua)&&!/Android/.test(ua)?"linux":"other";
+  var mobile=/Android|iPhone|iPad|iPod/i.test(ua);
+  var arch="arm"; /* default for Mac; refined below where the browser allows */
+  var archReady=Promise.resolve();
+  if(os==="mac"&&navigator.userAgentData&&navigator.userAgentData.getHighEntropyValues){
+    archReady=navigator.userAgentData.getHighEntropyValues(["architecture"]).then(function(v){
+      if(v.architecture==="x86")arch="x64";
+    }).catch(function(){});
+  }
+
+  /* ---- latest release ---- */
+  var lbl=document.getElementById("dl-label"),main=document.getElementById("dl-main"),sub=document.getElementById("dl-sub"),note=document.getElementById("dl-note"),ver=document.getElementById("dl-ver");
+  function pick(assets,re){for(var i=0;i<assets.length;i++){if(re.test(assets[i].name))return assets[i].browser_download_url}return null}
+  function setLink(id,url){var a=document.getElementById(id);if(url){a.href=url;a.classList.remove("na")}else{a.textContent+=" (not available)"}}
+
+  Promise.all([fetch("https://api.github.com/repos/"+REPO+"/releases/latest").then(function(r){if(!r.ok)throw 0;return r.json()}),archReady])
+  .then(function(res){
+    var rel=res[0],a=(rel.assets||[]).filter(function(x){return !/\.(sig|json|txt)$/i.test(x.name)});
+    var u={
+      macArm:pick(a,/(aarch64|arm64).*\.dmg$/i),
+      macX64:pick(a,/(x64|x86_64|intel).*\.dmg$/i),
+      winExe:pick(a,/\.exe$/i),
+      winMsi:pick(a,/\.msi$/i),
+      linApp:pick(a,/\.AppImage$/i),
+      linDeb:pick(a,/\.deb$/i),
+      linRpm:pick(a,/\.rpm$/i)
+    };
+    setLink("mac-arm",u.macArm);setLink("mac-x64",u.macX64);setLink("win-exe",u.winExe);setLink("win-msi",u.winMsi);
+    setLink("lin-app",u.linApp);setLink("lin-deb",u.linDeb);setLink("lin-rpm",u.linRpm);
+    var v=(rel.tag_name||"").replace(/^v/,"");
+    ver.textContent="Latest version: "+(rel.tag_name||"")+(rel.published_at?" · released "+new Date(rel.published_at).toLocaleDateString(undefined,{year:"numeric",month:"short",day:"numeric"}):"");
+    var url=null,label=null;
+    if(mobile){label="ORBIT is a desktop app";sub.textContent="Open this page on a Mac, Windows, or Linux computer";url=RELEASES}
+    else if(os==="mac"){url=arch==="x64"?(u.macX64||u.macArm):(u.macArm||u.macX64);label="Download for macOS";sub.textContent=(arch==="x64"?"Intel":"Apple Silicon")+" · v"+v;
+      note.innerHTML='Not sure which Mac? Apple menu, About This Mac: "Apple M…" means Apple Silicon. Also get the <a href="'+(arch==="x64"?u.macArm:u.macX64)+'">'+(arch==="x64"?"Apple Silicon":"Intel")+' build</a>. Unsigned: right-click, then Open the first time.'}
+    else if(os==="windows"){url=u.winExe||u.winMsi;label="Download for Windows";sub.textContent="Installer · v"+v;
+      note.innerHTML='Unsigned: if SmartScreen warns, choose More info, then Run anyway. <a href="#download">Other platforms</a>'}
+    else if(os==="linux"){url=u.linApp||u.linDeb||u.linRpm;label="Download for Linux";sub.textContent="AppImage · v"+v;
+      note.innerHTML='Also available as <a href="#download">.deb and .rpm</a>.'}
+    if(url&&label){main.href=url;lbl.textContent=label}
+    else{main.href="#download";lbl.textContent="Download ORBIT";sub.textContent="Choose your platform · v"+v}
+  })
+  .catch(function(){
+    ver.innerHTML='Could not load release info. Get installers from <a href="'+RELEASES+'">GitHub Releases</a>.';
+    sub.textContent="Opens GitHub Releases";
+    document.querySelectorAll(".dl a.na").forEach(function(a){a.href=RELEASES;a.classList.remove("na")});
+  });
+})();
+</script>
+</body>
+</html>
