@@ -75,6 +75,7 @@ pub async fn agent_chat(
     messages: Vec<AgentMessage>,
     workspace: String,
     enable_tools: Option<bool>,
+    enable_thinking: Option<bool>,
     command_mode: Option<CommandMode>,
     on_event: Channel<AgentEvent>,
 ) -> Result<agent::AgentChatResponse, String> {
@@ -88,6 +89,7 @@ pub async fn agent_chat(
         .unwrap_or(None);
 
     let enable_tools = enable_tools.unwrap_or(true);
+    let enable_thinking = enable_thinking.unwrap_or(true);
     let command_mode = command_mode.unwrap_or_default();
     let provider = provider.unwrap_or_else(|| "ollama".to_string());
 
@@ -140,6 +142,7 @@ pub async fn agent_chat(
             &provider,
             &inner_messages,
             enable_tools,
+            enable_thinking,
             command_mode,
             project_memory.as_deref(),
             &permissions,
@@ -162,9 +165,14 @@ pub async fn agent_chat(
 
     let result = joined.map_err(|error| format!("The agent turn ended unexpectedly: {error}"))?;
 
-    // Persist the turn so the session survives a restart.
+    // Persist the turn so the session survives a restart. Skip persisting an
+    // empty cancelled assistant message so stopping early does not leave ghost
+    // entries in the stored transcript.
     if let Ok(response) = &result
         && !session_id.trim().is_empty()
+        && (!response.cancelled
+            || !response.content.trim().is_empty()
+            || !response.tool_calls.is_empty())
     {
         let tool_calls = if response.tool_calls.is_empty() {
             None
@@ -330,6 +338,86 @@ pub async fn rename_agent_session(
     sessions::rename_session(&pool, session_id.trim(), &sessions::derive_title(&title)).await
 }
 
+/// Generate a concise session title from the first user message using the
+/// active model/provider, persist it, and return the generated title.
+#[tauri::command]
+pub async fn generate_agent_session_title(
+    state: tauri::State<'_, AgentState>,
+    instances: tauri::State<'_, DbInstances>,
+    session_id: String,
+    model: String,
+    provider: Option<String>,
+    prompt: String,
+) -> Result<String, String> {
+    let session_id = session_id.trim().to_string();
+    let model = model.trim().to_string();
+    let prompt = prompt.trim().to_string();
+    if session_id.is_empty() || model.is_empty() || prompt.is_empty() {
+        return Err("Missing session_id, model, or prompt.".into());
+    }
+
+    let pool = pool_for(&instances).await?;
+    refresh_external_provider(&pool, &state).await;
+
+    let provider_id = provider.unwrap_or_else(|| "ollama".to_string());
+    let backend = state.provider_for_id(&provider_id);
+
+    let clipped_prompt: String = prompt.chars().take(500).collect();
+    let request = crate::providers::ChatRequest {
+        model,
+        messages: vec![
+            serde_json::json!({
+                "role": "system",
+                "content": "Generate a concise 3 to 6 word title for this coding session based on the user's first message. Reply with ONLY the title — no quotes, no markdown, no trailing period."
+            }),
+            serde_json::json!({
+                "role": "user",
+                "content": clipped_prompt
+            }),
+        ],
+        tools: Vec::new(),
+        think: Some(false),
+        num_ctx: 2048,
+        temperature: 0.3,
+        keep_alive: "15m",
+    };
+
+    let mut raw = String::new();
+    let mut sink = crate::providers::CallbackSink(|chunk: crate::providers::StreamChunk| {
+        if let crate::providers::StreamChunk::Content(text) = chunk {
+            raw.push_str(&text);
+        }
+    });
+
+    backend.chat_stream(request, &mut sink).await?;
+
+    // Strip any <think>...</think> block if a model emitted one inline.
+    let mut raw = raw.trim().to_string();
+    if let (Some(start), Some(end)) = (raw.find("<think>"), raw.find("</think>"))
+        && end > start
+    {
+        raw.replace_range(start..end + "</think>".len(), "");
+    }
+
+    let cleaned = raw
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("")
+        .trim_matches(|c: char| c == '"' || c == '\'' || c == '`' || c == '*')
+        .trim_end_matches('.')
+        .trim();
+
+    let title = if cleaned.is_empty() {
+        sessions::derive_title(&prompt)
+    } else {
+        sessions::derive_title(cleaned)
+    };
+
+    sessions::rename_session(&pool, &session_id, &title).await?;
+    Ok(title)
+}
+
 /// Update the workspace or model for a session.
 #[tauri::command]
 pub async fn update_agent_session(
@@ -367,7 +455,7 @@ pub async fn append_agent_message(
     role: String,
     content: String,
     tool_calls: Option<Value>,
-) -> Result<(), String> {
+) -> Result<i64, String> {
     let pool = pool_for(&instances).await?;
     if !matches!(role.as_str(), "user" | "assistant" | "system") {
         return Err("Unsupported message role.".into());

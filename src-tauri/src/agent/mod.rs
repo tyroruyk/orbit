@@ -413,6 +413,7 @@ pub async fn run_agent_turn(
     provider_id: &str,
     messages: &[AgentMessage],
     enable_tools: bool,
+    enable_thinking: bool,
     command_mode: CommandMode,
     project_memory: Option<&str>,
     permissions: &PermissionSet,
@@ -466,6 +467,7 @@ pub async fn run_agent_turn(
         graph,
         model: &model,
         provider,
+        enable_thinking,
         command_mode,
         permissions,
         agents: &agents,
@@ -556,6 +558,8 @@ struct LoopContext<'a> {
     request_id: u64,
     /// The session id this turn belongs to, used for "Allow for session" approvals.
     session_id: String,
+    /// Whether step-by-step thinking/reasoning is enabled for this turn.
+    enable_thinking: bool,
     /// A namespace for the tool call ids this loop generates.
     ///
     /// A tool call id identifies an approval, so two loops that generate the
@@ -627,7 +631,7 @@ async fn run_loop_inner<'a>(
                 Vec::new()
             },
             think: if capabilities.supports_thinking {
-                Some(true)
+                Some(context.enable_thinking)
             } else {
                 None
             },
@@ -1127,6 +1131,7 @@ async fn run_delegate(
         model: context.model,
         // The subagent talks to the same backend as its parent.
         provider: Arc::clone(&context.provider),
+        enable_thinking: context.enable_thinking,
         // A subagent inherits the parent's gate. It does not get a wider one:
         // a deny rule that blocks the caller blocks the callee too, and the
         // same approval mode applies.

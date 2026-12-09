@@ -6,6 +6,38 @@ All notable changes and features in **ORBIT** are documented in this file.
 
 ---
 
+## v0.1.6
+
+### Highlights
+- **Workspace-Confined Coding Agent**: Ask questions, edit files, and run commands inside a chosen project folder with streaming tool calls, diff approval before writes, and persistent local sessions.
+- **Tree-Sitter Code Knowledge Graph**: Automatically parses your codebase into symbols and relationships (`extracted` and `inferred` edges) with zero model cost, powering accurate code navigation and citations.
+- **External OpenAI-Compatible API Providers (Coding Agent only)**: Optionally connect the Coding Agent to external OpenAI-compatible endpoints (in addition to local Ollama) with provider management in Settings.
+- **Permission Rules, Project Instructions & Subagents**: Fine-grained `deny`/`ask`/`allow` rules (compatible with Claude Code syntax), automatic `CLAUDE.md`/`AGENTS.md` project instructions, and isolated subagents (`explore`, `plan`, plus custom `.orbit/agents/`).
+- **UI & Experience Refinements**: Custom themed select dropdowns across Chat, Agent, Graph, and Settings, plus improved top-bar Ollama readiness indicator and coding agent UI polish.
+
+---
+
+### Features in Detail
+
+#### Coding Agent & Code Knowledge Graph
+- **Tree-Sitter Code Graph**: Parses source files locally into symbols, definitions, callers, callees, and cross-file references, distinguishing directly `extracted` edges from `inferred` edges.
+- **Workspace-Confined Tools**: Read files, list directories, search text, query the code graph, edit files, and run shell commands—strictly confined to the selected workspace root with symlink-escape protection.
+- **Diff Approval**: Displays unified line-by-line diffs before any file modification is written to disk, re-verifying the path chain immediately prior to writing.
+- **Permission System**: Evaluates `deny` → `ask` → `allow` rules with `.gitignore`-style path matching and shell wrapper/substitution inspection (`sudo`, `env`, `timeout`, command substitutions).
+- **Project Instructions & Memory**: Automatically loads `CLAUDE.md` or `AGENTS.md` from the workspace root and supports persistent per-project memory stored locally in SQLite.
+- **Subagents**: Delegates broad searches and multi-file investigations to isolated subagents (`explore`, `plan`, and custom `.orbit/agents/` definitions) under the same permission rules.
+- **Persistent Agent Sessions**: Saves agent conversations, messages, and tool traces locally in SQLite so sessions survive app restarts.
+
+#### External OpenAI-Compatible Providers (Coding Agent Only)
+- **Provider Management**: Add, edit, test, and remove custom OpenAI-compatible API providers (base URL, API key, model selection) from Settings—used exclusively by the Coding Agent.
+- **Unified Provider Abstraction**: Seamlessly switch the Coding Agent between local Ollama models and configured external providers while keeping local AI Chat on Ollama.
+
+#### UI & Quality of Life
+- **Custom Select Component**: Replaced native OS dropdowns with a consistent, themed `CustomSelect` across Chat, Coding Agent, Knowledge Graph, and Settings.
+- **Live Ollama Readiness Indicator**: Refined top-bar model readiness status and Chat page integration.
+
+---
+
 ## v0.1.5
 
 ### Highlights

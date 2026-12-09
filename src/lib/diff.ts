@@ -88,6 +88,7 @@ export type FileEditSummary = {
   removed: number;
   isRunning: boolean;
   hasError: boolean;
+  hunks: { removed: string[]; added: string[] }[];
 };
 
 function countLines(text: string): number {
@@ -111,6 +112,10 @@ export function collectFileEdits(traces: ToolTraceLike[]): FileEditSummary[] {
 
     let added = 0;
     let removed = 0;
+    let hunk: { removed: string[]; added: string[] } = {
+      removed: [],
+      added: [],
+    };
 
     if (trace.name === "edit_file") {
       const oldStr =
@@ -123,12 +128,20 @@ export function collectFileEdits(traces: ToolTraceLike[]): FileEditSummary[] {
           : "";
       removed = countLines(oldStr);
       added = countLines(newStr);
+      hunk = {
+        removed: oldStr ? oldStr.split("\n") : [],
+        added: newStr ? newStr.split("\n") : [],
+      };
     } else {
       const content =
         typeof trace.arguments?.content === "string"
           ? trace.arguments.content
           : "";
       added = countLines(content);
+      hunk = {
+        removed: [],
+        added: content ? content.split("\n") : [],
+      };
     }
 
     const existing = byPath.get(path);
@@ -137,6 +150,9 @@ export function collectFileEdits(traces: ToolTraceLike[]): FileEditSummary[] {
       existing.removed += removed;
       existing.isRunning = existing.isRunning || trace.status === "running";
       existing.hasError = existing.hasError || trace.status === "error";
+      if (hunk.removed.length > 0 || hunk.added.length > 0) {
+        existing.hunks.push(hunk);
+      }
     } else {
       byPath.set(path, {
         path,
@@ -144,6 +160,8 @@ export function collectFileEdits(traces: ToolTraceLike[]): FileEditSummary[] {
         removed,
         isRunning: trace.status === "running",
         hasError: trace.status === "error",
+        hunks:
+          hunk.removed.length > 0 || hunk.added.length > 0 ? [hunk] : [],
       });
     }
   }

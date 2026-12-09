@@ -19,6 +19,7 @@ import {
   Share2,
   Trash2,
   Bot,
+  ShieldCheck,
 } from "lucide-react";
 import "./App.css";
 import { open } from "@tauri-apps/plugin-dialog";
@@ -34,7 +35,7 @@ import AgentPage from "./AgentPage";
 import { UpdateBanner, useUpdater } from "./components/UpdateBanner";
 import ExternalApiSettings from "./components/ExternalApiSettings";
 import {
-  getExternalProvider,
+  listExternalProviders,
   type ExternalProviderConfig,
 } from "./lib/externalProvider";
 import {
@@ -226,8 +227,9 @@ function App() {
   const [storageNotice, setStorageNotice] = useState<string | null>(null);
   const [storageError, setStorageError] = useState<string | null>(null);
   const [isConfirmingResetIndex, setIsConfirmingResetIndex] = useState(false);
-  const [externalProviderConfig, setExternalProviderConfig] =
-    useState<ExternalProviderConfig | null>(null);
+  const [externalProviders, setExternalProviders] = useState<
+    ExternalProviderConfig[]
+  >([]);
   const [modelListNonce, setModelListNonce] = useState(0);
   const knowledgeBasePickerRequest = useRef(0);
   const isScanningRef = useRef(false);
@@ -495,19 +497,20 @@ function App() {
     void refreshStorageStats();
   }, [page, refreshStorageStats]);
 
-  // The privacy badge reflects whether an external API is configured, so the
-  // config is read once here rather than only when the settings page opens.
+  // The privacy badge reflects whether any external API providers are
+  // configured, so the list is read once here rather than only when the
+  // settings page opens.
   useEffect(() => {
     let cancelled = false;
 
-    void getExternalProvider()
-      .then((config) => {
-        if (!cancelled) setExternalProviderConfig(config);
+    void listExternalProviders()
+      .then((providers) => {
+        if (!cancelled) setExternalProviders(providers);
       })
       .catch(() => {
         // A missing config is not an error worth showing; the badge simply
         // stays on "Disabled".
-        if (!cancelled) setExternalProviderConfig(null);
+        if (!cancelled) setExternalProviders([]);
       });
 
     return () => {
@@ -1237,6 +1240,31 @@ function App() {
           </nav>
 
           <div className="sidebar-bottom">
+            <div className="sidebar-local-banner">
+              <div className="sidebar-local-banner-header">
+                <ShieldCheck size={13} />
+                <span>Local-first</span>
+              </div>
+              <p className="sidebar-local-banner-text">
+                Files &amp; chat stay on-device.{" "}
+                {externalProviders.length > 0
+                  ? "Cloud AI enabled for Coding Agent only."
+                  : "Optional cloud AI for Coding Agent only."}
+              </p>
+              <button
+                type="button"
+                className="sidebar-local-banner-action"
+                onClick={() => setPage("settings")}
+              >
+                <span>
+                  {externalProviders.length > 0
+                    ? "Manage cloud providers"
+                    : "Add cloud provider"}
+                </span>
+                <ChevronRight size={12} />
+              </button>
+            </div>
+
             <button
               className={`nav-item ${
                 page === "settings" ? "active" : ""
@@ -1249,7 +1277,7 @@ function App() {
 
             <div className="sidebar-footer">
               <span>ORBIT</span>
-              <span>v0.1.5 · Preview</span>
+              <span>v0.1.6 · Preview</span>
             </div>
           </div>
         </aside>
@@ -1739,8 +1767,8 @@ function App() {
             <div className="settings-section">
               <h3>External AI · OpenAI-compatible (Coding Agent only)</h3>
               <ExternalApiSettings
-                onChanged={(config) => {
-                  setExternalProviderConfig(config);
+                onChanged={(providers) => {
+                  setExternalProviders(providers);
                   // The agent's model list depends on which providers are
                   // available, so it has to be rebuilt when one changes.
                   setModelListNonce((nonce) => nonce + 1);
@@ -1750,12 +1778,22 @@ function App() {
 
             <div className="settings-section">
               <h3>Privacy</h3>
-              <p>ORBIT is designed for local processing.</p>
+              <p>
+                {externalProviders.length > 0
+                  ? "Files, search, and chat stay local on your machine. External AI is configured for the Coding Agent only and is used only when you select an external model."
+                  : "ORBIT is designed for local-first processing. Files, search, and chat stay on your machine; cloud AI is only available if you configure a provider for the Coding Agent."}
+              </p>
               <div className="setting-row">
-                <span>Cloud AI</span>
-                {externalProviderConfig?.baseUrl?.trim() ? (
+                <span>Files, Search &amp; Chat</span>
+                <span className="setting-badge">Local only</span>
+              </div>
+              <div className="setting-row">
+                <span>Cloud AI (Coding Agent)</span>
+                {externalProviders.length > 0 ? (
                   <span className="setting-badge setting-badge-active">
-                    External API connected
+                    {externalProviders.length === 1
+                      ? `Enabled · ${externalProviders[0].providerId}`
+                      : `Enabled · ${externalProviders.length} providers`}
                   </span>
                 ) : (
                   <span className="setting-badge">Disabled</span>
@@ -1767,7 +1805,7 @@ function App() {
               <h3>Application</h3>
               <div className="setting-row">
                 <span>Version</span>
-                <span>v0.1.5</span>
+                <span>v0.1.6</span>
               </div>
             </div>
 

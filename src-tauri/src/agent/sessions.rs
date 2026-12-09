@@ -138,12 +138,12 @@ pub async fn insert_message(
     role: &str,
     content: &str,
     tool_calls: Option<&Value>,
-) -> Result<(), String> {
+) -> Result<i64, String> {
     let serialized = tool_calls
         .map(|value| value.to_string())
         .unwrap_or_default();
 
-    sqlx::query(
+    let result = sqlx::query(
         "INSERT INTO agent_messages (session_id, role, content, tool_calls) \
          VALUES ($1, $2, $3, $4)",
     )
@@ -161,7 +161,7 @@ pub async fn insert_message(
         .await
         .map_err(|error| error.to_string())?;
 
-    Ok(())
+    Ok(result.last_insert_rowid())
 }
 
 /// Delete every message in a session from `from_id` onwards.

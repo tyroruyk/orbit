@@ -33,6 +33,7 @@ import { Channel, invoke } from "@tauri-apps/api/core";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import ReactMarkdown from "react-markdown";
 import rehypeKatex from "rehype-katex";
+import CustomSelect from "./components/CustomSelect";
 import remarkGfm from "remark-gfm";
 import remarkMath from "remark-math";
 import "katex/dist/katex.min.css";
@@ -1164,61 +1165,57 @@ export default function ChatPage({
     <section className="chat-workspace" hidden={!active}>
       <header className="chat-toolbar">
         <div className="chat-toolbar-controls">
-          <label className="chat-select">
-            <span className="sr-only">Local AI model</span>
-            <select
-              aria-label="Local AI model"
-              disabled={models.length === 0 || isLoadingModels}
-              onChange={(event) => setSelectedModel(event.target.value)}
-              value={selectedModel}
-            >
-              {models.length === 0 ? (
-                <option value="">
-                  {isLoadingModels ? "Loading models..." : "No local models"}
-                </option>
-              ) : (
-                models.map((model) => (
-                  <option key={model} value={model}>
-                    {model}
-                  </option>
-                ))
-              )}
-            </select>
-          </label>
+          <CustomSelect
+            ariaLabel="Local AI model"
+            value={selectedModel}
+            options={models.map((model) => ({ value: model, label: model }))}
+            onChange={setSelectedModel}
+            disabled={models.length === 0 || isLoadingModels}
+            placeholder={
+              isLoadingModels ? "Loading models..." : "No local models"
+            }
+            emptyLabel={
+              isLoadingModels ? "Loading models..." : "No local models"
+            }
+            icon={<Bot size={14} />}
+            buttonClassName="chat-dropdown-button"
+            menuClassName="chat-dropdown-menu"
+          />
 
-          <label className="chat-select chat-knowledge-select">
-            <span className="sr-only">Knowledge base context</span>
-            <select
-              aria-label="Knowledge base context"
-              disabled={isLoadingKnowledgeBases}
-              onChange={(event) => setSelectedKnowledgeBaseId(event.target.value)}
-              value={selectedKnowledgeBaseId}
-            >
-              <option value="">General chat · no sources</option>
-              {knowledgeBases.map((base) => (
-                <option key={base.id} value={base.id}>
-                  {base.name} · {base.fileCount} source
-                  {base.fileCount === 1 ? "" : "s"}
-                </option>
-              ))}
-            </select>
-          </label>
+          <CustomSelect
+            ariaLabel="Knowledge base context"
+            value={selectedKnowledgeBaseId}
+            options={[
+              { value: "", label: "General chat · no sources" },
+              ...knowledgeBases.map((base) => ({
+                value: base.id,
+                label: `${base.name} · ${base.fileCount} source${
+                  base.fileCount === 1 ? "" : "s"
+                }`,
+              })),
+            ]}
+            onChange={setSelectedKnowledgeBaseId}
+            disabled={isLoadingKnowledgeBases}
+            placeholder="General chat · no sources"
+            icon={<BookOpen size={14} />}
+            buttonClassName="chat-dropdown-button"
+            menuClassName="chat-dropdown-menu"
+          />
 
-          <label className="chat-mode-select" title="Speed vs context depth">
-            <Zap size={12} />
-            <span className="sr-only">Response mode</span>
-            <select
-              aria-label="Response mode"
-              value={responseMode}
-              onChange={(event) =>
-                setResponseMode(event.target.value as ResponseMode)
-              }
-            >
-              <option value="fast">Fast</option>
-              <option value="balanced">Balanced</option>
-              <option value="deep">Deep</option>
-            </select>
-          </label>
+          <CustomSelect
+            ariaLabel="Response mode"
+            value={responseMode}
+            options={[
+              { value: "fast", label: "Fast" },
+              { value: "balanced", label: "Balanced" },
+              { value: "deep", label: "Deep" },
+            ]}
+            onChange={(next) => setResponseMode(next as ResponseMode)}
+            title="Speed vs context depth"
+            icon={<Zap size={13} />}
+            buttonClassName="chat-mode-dropdown-button"
+            menuClassName="chat-mode-dropdown-menu"
+          />
 
           <button
             type="button"

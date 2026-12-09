@@ -11,6 +11,7 @@ import { open } from "@tauri-apps/plugin-dialog";
 import {
   ArrowDown,
   Bot,
+  Brain,
   Check,
   ChevronDown,
   ChevronRight,
@@ -33,7 +34,6 @@ import {
   Terminal,
   Trash2,
   Undo2,
-  UserRound,
   Wrench,
   X,
   Zap,
@@ -235,6 +235,7 @@ export default function AgentPage({
   const [messages, setMessages] = useState<AgentTranscriptMessage[]>([]);
   const [input, setInput] = useState("");
   const [models, setModels] = useState<AgentModel[]>([]);
+  const [isLoadingModels, setIsLoadingModels] = useState(true);
   const [selectedModel, setSelectedModel] = useState("");
   // The provider the selected model belongs to. It is sent with the turn so
   // the backend knows which backend to talk to.
@@ -262,6 +263,8 @@ export default function AgentPage({
   });
   const [workspaceMenuOpen, setWorkspaceMenuOpen] = useState(false);
   const workspaceMenuRef = useRef<HTMLDivElement | null>(null);
+  const [modelMenuOpen, setModelMenuOpen] = useState(false);
+  const modelMenuRef = useRef<HTMLDivElement | null>(null);
   const [workspaceInfo, setWorkspaceInfo] = useState<AgentWorkspaceInfo | null>(
     null
   );
@@ -269,7 +272,19 @@ export default function AgentPage({
     null
   );
   const [isRunning, setIsRunning] = useState(false);
+  const [runningSessionId, setRunningSessionId] = useState<string | null>(null);
+  const inFlightAssistantRef = useRef<{
+    sessionId: string;
+    message: AgentTranscriptMessage;
+  } | null>(null);
   const [commandMode, setCommandMode] = useState<CommandMode>("autopilot");
+  const [enableThinking, setEnableThinking] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem("orbit:agent-thinking") === "true";
+    } catch {
+      return false;
+    }
+  });
   const [permissions, setPermissions] = useState<PermissionSet>(emptyPermissions());
   const [permissionDraft, setPermissionDraft] = useState<PermissionSet>(
     emptyPermissions()
@@ -290,6 +305,18 @@ export default function AgentPage({
   const [streamingMessageId, setStreamingMessageId] = useState<string | null>(
     null
   );
+  const [stoppedMessageIds, setStoppedMessageIds] = useState<Set<string>>(
+    () => new Set()
+  );
+  const [expandedWork, setExpandedWork] = useState<Set<string>>(
+    () => new Set()
+  );
+  const [expandedFileDiff, setExpandedFileDiff] = useState<string | null>(null);
+  const [messageDurations, setMessageDurations] = useState<
+    Record<string, number>
+  >({});
+  const [liveElapsedSeconds, setLiveElapsedSeconds] = useState(0);
+  const turnStartedAtRef = useRef<number | null>(null);
   const [isLoadingSessions, setIsLoadingSessions] = useState(false);
   const [isBuildingGraph, setIsBuildingGraph] = useState(false);
   const [expandedTools, setExpandedTools] = useState<Set<string>>(new Set());
@@ -370,6 +397,7 @@ export default function AgentPage({
   useEffect(() => {
     if (!active) return;
     let cancelled = false;
+    setIsLoadingModels(true);
 
     void listAgentModels()
       .then((available) => {
@@ -386,12 +414,71 @@ export default function AgentPage({
           return first?.id ?? "";
         });
       })
-      .catch(() => undefined);
+      .catch(() => undefined)
+      .finally(() => {
+        if (!cancelled) setIsLoadingModels(false);
+      });
 
     return () => {
       cancelled = true;
     };
   }, [active, modelListNonce]);
+
+  const lastSyncedSessionModelRef = useRef<string | null>(null);
+
+  // Sync the model picker to the active session's model (using the most
+  // frequently used model in the session if multiple were used, falling back
+  // to the session's stored model). Runs once per session once models load so
+  // manual picks within the same session are preserved.
+  useEffect(() => {
+    if (!activeSession || models.length === 0) return;
+    if (lastSyncedSessionModelRef.current === activeSession.id) return;
+
+    const counts = new Map<string, { provider: string; model: string; count: number }>();
+    for (const msg of messages) {
+      if (msg.role !== "assistant") continue;
+      const info = messageModels[msg.id];
+      if (!info?.model) continue;
+      const key = `${info.provider}::${info.model}`;
+      const existing = counts.get(key);
+      if (existing) {
+        existing.count += 1;
+      } else {
+        counts.set(key, { provider: info.provider, model: info.model, count: 1 });
+      }
+    }
+
+    let preferredModel = activeSession.model;
+    let preferredProvider = "";
+    let bestCount = 0;
+    for (const entry of counts.values()) {
+      if (entry.count > bestCount) {
+        bestCount = entry.count;
+        preferredModel = entry.model;
+        preferredProvider = entry.provider;
+      }
+    }
+
+    if (!preferredModel) {
+      lastSyncedSessionModelRef.current = activeSession.id;
+      return;
+    }
+
+    const match =
+      (preferredProvider
+        ? models.find(
+            (entry) =>
+              entry.provider === preferredProvider &&
+              entry.id === preferredModel
+          )
+        : undefined) ?? models.find((entry) => entry.id === preferredModel);
+
+    if (match) {
+      setSelectedModel(match.id);
+      setSelectedProvider(match.provider);
+      lastSyncedSessionModelRef.current = activeSession.id;
+    }
+  }, [activeSession, messageModels, messages, models]);
 
   // Close the workspace dropdown when clicking outside.
   useEffect(() => {
@@ -407,6 +494,30 @@ export default function AgentPage({
     document.addEventListener("mousedown", handlePointerDown);
     return () => document.removeEventListener("mousedown", handlePointerDown);
   }, [workspaceMenuOpen]);
+
+  // Close the model dropdown when clicking outside or pressing Escape.
+  useEffect(() => {
+    if (!modelMenuOpen) return;
+    const handlePointerDown = (event: MouseEvent) => {
+      if (
+        modelMenuRef.current &&
+        !modelMenuRef.current.contains(event.target as Node)
+      ) {
+        setModelMenuOpen(false);
+      }
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setModelMenuOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", handlePointerDown);
+    document.addEventListener("keydown", handleKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", handlePointerDown);
+      document.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [modelMenuOpen]);
 
   // Discover workspaces from existing sessions so they appear in the dropdown.
   useEffect(() => {
@@ -629,10 +740,19 @@ export default function AgentPage({
         // in-flight content on the floor.
         setMessages((current) => {
           // Only keep in-flight messages when they belong to this session.
-          const inFlight =
+          const inFlightFromState =
             streamingSessionId.current === activeSessionId
               ? current.filter((message) => !message.persisted)
               : [];
+          const trackedInFlight =
+            inFlightAssistantRef.current?.sessionId === activeSessionId
+              ? inFlightAssistantRef.current.message
+              : null;
+          const inFlight =
+            trackedInFlight &&
+            !inFlightFromState.some((m) => m.id === trackedInFlight.id)
+              ? [...inFlightFromState, trackedInFlight]
+              : inFlightFromState;
           const loaded: AgentTranscriptMessage[] = stored.map((message) => ({
             id: `stored_${message.id}`,
             role:
@@ -993,9 +1113,43 @@ export default function AgentPage({
     [isRunning, revertedFiles, workspace]
   );
 
+  // Tick elapsed seconds while a turn is running so the work header updates live.
+  useEffect(() => {
+    if (!isRunning) {
+      setLiveElapsedSeconds(0);
+      return;
+    }
+    const startedAt = turnStartedAtRef.current ?? Date.now();
+    setLiveElapsedSeconds(Math.max(0, Math.floor((Date.now() - startedAt) / 1000)));
+    const interval = window.setInterval(() => {
+      setLiveElapsedSeconds(Math.max(0, Math.floor((Date.now() - startedAt) / 1000)));
+    }, 1000);
+    return () => window.clearInterval(interval);
+  }, [isRunning]);
+
   const stopTurn = useCallback(async () => {
     requestSequence.current += 1;
+    if (streamingMessageId) {
+      if (turnStartedAtRef.current !== null) {
+        const secs = Math.max(
+          1,
+          Math.round((Date.now() - turnStartedAtRef.current) / 1000)
+        );
+        setMessageDurations((current) => ({
+          ...current,
+          [streamingMessageId]: secs,
+        }));
+      }
+      setStoppedMessageIds((current) => {
+        const next = new Set(current);
+        next.add(streamingMessageId);
+        return next;
+      });
+    }
+    turnStartedAtRef.current = null;
+    inFlightAssistantRef.current = null;
     setIsRunning(false);
+    setRunningSessionId(null);
     setStreamingMessageId(null);
     streamingSessionId.current = null;
     setPendingApprovals((current) => {
@@ -1013,7 +1167,7 @@ export default function AgentPage({
     } catch {
       // The turn may already have finished; nothing to do.
     }
-  }, []);
+  }, [streamingMessageId]);
 
   // Allow pressing Escape to stop an active agent turn when no modal is open.
   useEffect(() => {
@@ -1049,6 +1203,11 @@ export default function AgentPage({
       // The first message creates the session, so the transcript has somewhere
       // to live from the start.
       let sessionId = activeSessionId;
+      let isNewSessionFirstMessage =
+        !sessionId ||
+        (activeSession?.id === sessionId &&
+          activeSession.title === "New session" &&
+          history.length === 0);
       if (!sessionId) {
         try {
           const session = await invoke<AgentSessionSummary>(
@@ -1096,19 +1255,39 @@ export default function AgentPage({
       setError(null);
       setNotice(null);
       setIsRunning(true);
+      setRunningSessionId(sessionId);
+      inFlightAssistantRef.current = { sessionId, message: assistantMessage };
+      turnStartedAtRef.current = Date.now();
       setStreamingMessageId(assistantMessageId);
       setFailedMessageId(null);
 
-      if (
-        activeSession &&
-        activeSession.id === sessionId &&
-        activeSession.title === "New session" &&
-        history.length === 0
-      ) {
-        void invoke("rename_agent_session", {
-          sessionId,
-          title: text,
-        }).catch(() => undefined);
+      if (isNewSessionFirstMessage) {
+        const targetSessionId = sessionId;
+        void invoke<string>("generate_agent_session_title", {
+          sessionId: targetSessionId,
+          model: selectedModel,
+          provider: selectedProvider,
+          prompt: text,
+        })
+          .then((generatedTitle) => {
+            if (!generatedTitle) return;
+            setSessions((current) =>
+              current.map((session) =>
+                session.id === targetSessionId
+                  ? { ...session, title: generatedTitle }
+                  : session
+              )
+            );
+          })
+          .catch(() => {
+            // Fall back to the raw prompt title if generation fails.
+            if (activeSession?.title === "New session") {
+              void invoke("rename_agent_session", {
+                sessionId: targetSessionId,
+                title: text,
+              }).catch(() => undefined);
+            }
+          });
       }
 
       const sequence = ++requestSequence.current;
@@ -1126,17 +1305,17 @@ export default function AgentPage({
       // it is no longer in flight. Without it, sending the first message of a
       // new session shows the message once from the reload and once from
       // the local copy.
-      void invoke("append_agent_message", {
+      void invoke<number>("append_agent_message", {
         sessionId,
         role: "user",
         content: text,
         toolCalls: null,
       })
-        .then(() => {
+        .then((storedId) => {
           setMessages((current) =>
             current.map((message) =>
               message.id === userMessageId
-                ? { ...message, persisted: true }
+                ? { ...message, id: `stored_${storedId}`, persisted: true }
                 : message
             )
           );
@@ -1156,6 +1335,22 @@ export default function AgentPage({
         pendingContent.current = "";
         pendingThinking.current = "";
         pendingToolUpdates.current = [];
+
+        if (inFlightAssistantRef.current?.message.id === assistantMessageId) {
+          const [updated] = appendStreamedText(
+            [inFlightAssistantRef.current.message],
+            assistantMessageId,
+            contentChunk,
+            thinkingChunk,
+            toolUpdates
+          );
+          if (updated) {
+            inFlightAssistantRef.current = {
+              sessionId: inFlightAssistantRef.current.sessionId,
+              message: updated,
+            };
+          }
+        }
 
         // Merge by id, not by position: the transcript can be reloaded from
         // the database mid-turn, and a positional target would write the
@@ -1228,6 +1423,7 @@ export default function AgentPage({
           messages: [...requestMessages, { role: "user", content: text }],
           workspace,
           enableTools: true,
+          enableThinking,
           commandMode,
           onEvent: channel,
         });
@@ -1265,7 +1461,20 @@ export default function AgentPage({
         setFailedMessageId(assistantMessageId);
       } finally {
         if (requestSequence.current === sequence) {
+          if (turnStartedAtRef.current !== null) {
+            const secs = Math.max(
+              1,
+              Math.round((Date.now() - turnStartedAtRef.current) / 1000)
+            );
+            setMessageDurations((current) => ({
+              ...current,
+              [assistantMessageId]: secs,
+            }));
+          }
+          turnStartedAtRef.current = null;
+          inFlightAssistantRef.current = null;
           setIsRunning(false);
+          setRunningSessionId(null);
           setStreamingMessageId(null);
           setPendingApprovals([]);
           streamingSessionId.current = null;
@@ -1276,6 +1485,7 @@ export default function AgentPage({
       activeSession,
       activeSessionId,
       commandMode,
+      enableThinking,
       refreshSessions,
       selectedModel,
       selectedProvider,
@@ -1827,12 +2037,20 @@ export default function AgentPage({
                         }}
                       >
                         <span className="agent-session-title">
+                          {runningSessionId === session.id && (
+                            <Loader2
+                              size={11}
+                              className="is-spinning"
+                              style={{ marginRight: 5, verticalAlign: -1 }}
+                            />
+                          )}
                           {session.title}
                         </span>
-                        <span className="agent-session-meta">
-                          {workspaceLabel(session.workspace)}
-                          {session.model ? ` · ${session.model}` : ""}
-                        </span>
+                        {session.model && (
+                          <span className="agent-session-meta">
+                            {session.model}
+                          </span>
+                        )}
                       </button>
                       <div className="agent-session-actions">
                         <button
@@ -1863,41 +2081,109 @@ export default function AgentPage({
 
       <div className="agent-main">
         <header className="agent-toolbar">
-          <div className="agent-model-picker">
-            <Bot size={15} />
-            <select
-              value={
-                selectedModel ? `${selectedProvider}::${selectedModel}` : ""
+          {selectedModel && selectedProvider && (
+            <span
+              className={`agent-provider-badge ${
+                selectedProvider === "ollama" ? "is-local" : "is-external"
+              }`}
+              title={
+                selectedProvider === "ollama"
+                  ? "Local provider: Ollama"
+                  : `External provider: ${selectedProvider}`
               }
-              onChange={(event) => {
-                const raw = event.target.value;
-                const sep = raw.indexOf("::");
-                if (sep !== -1) {
-                  setSelectedProvider(raw.slice(0, sep));
-                  setSelectedModel(raw.slice(sep + 2));
-                } else {
-                  setSelectedModel(raw);
-                }
-              }}
             >
-              {modelGroups.length === 0 ? (
-                <option value="">No models available</option>
-              ) : (
-                modelGroups.map((group) => (
-                  <optgroup key={group.provider} label={group.label}>
-                    {group.models.map((model) => (
-                      <option
-                        key={`${model.provider}::${model.id}`}
-                        value={`${model.provider}::${model.id}`}
-                      >
-                        {model.label}
-                      </option>
-                    ))}
-                  </optgroup>
-                ))
-              )}
-            </select>
-            <ChevronDown size={13} className="agent-select-chevron" />
+              {selectedProvider === "ollama" ? "Ollama" : selectedProvider}
+            </span>
+          )}
+          <div className="agent-model-picker" ref={modelMenuRef}>
+            {(() => {
+              const activeModelOption = modelGroups
+                .flatMap((group) => group.models)
+                .find(
+                  (model) =>
+                    model.provider === selectedProvider &&
+                    model.id === selectedModel
+                );
+              const selectedModelLabel =
+                activeModelOption?.label ??
+                (selectedModel ||
+                  (isLoadingModels ? "Finding models..." : "No models available"));
+              return (
+                <>
+                  <button
+                    type="button"
+                    className="agent-model-button"
+                    onClick={() => setModelMenuOpen((openState) => !openState)}
+                    aria-expanded={modelMenuOpen}
+                    aria-haspopup="listbox"
+                    title={selectedModelLabel}
+                  >
+                    <Bot size={15} />
+                    <span className="agent-model-name">
+                      {selectedModelLabel}
+                    </span>
+                    <ChevronDown
+                      size={13}
+                      className={`agent-model-chevron ${
+                        modelMenuOpen ? "is-open" : ""
+                      }`}
+                    />
+                  </button>
+
+                  {modelMenuOpen && (
+                    <div className="agent-model-menu" role="listbox">
+                      {modelGroups.length === 0 ? (
+                        <div className="agent-workspace-menu-empty">
+                          {isLoadingModels
+                            ? "Finding models..."
+                            : "No models available"}
+                        </div>
+                      ) : (
+                        <div className="agent-model-menu-list">
+                          {modelGroups.map((group) => (
+                            <div
+                              key={group.provider}
+                              className="agent-model-group"
+                            >
+                              <div className="agent-model-group-label">
+                                {group.label}
+                              </div>
+                              {group.models.map((model) => {
+                                const isSelected =
+                                  model.provider === selectedProvider &&
+                                  model.id === selectedModel;
+                                return (
+                                  <button
+                                    key={`${model.provider}::${model.id}`}
+                                    type="button"
+                                    role="option"
+                                    aria-selected={isSelected}
+                                    className={`agent-model-option ${
+                                      isSelected ? "is-selected" : ""
+                                    }`}
+                                    onClick={() => {
+                                      setSelectedProvider(model.provider);
+                                      setSelectedModel(model.id);
+                                      setModelMenuOpen(false);
+                                    }}
+                                    title={model.label}
+                                  >
+                                    <span className="agent-model-option-label">
+                                      {model.label}
+                                    </span>
+                                    {isSelected && <Check size={13} />}
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </>
+              );
+            })()}
           </div>
 
           <div
@@ -1931,6 +2217,31 @@ export default function AgentPage({
 
           <button
             type="button"
+            className={`agent-thinking-button ${enableThinking ? "active" : ""}`}
+            aria-pressed={enableThinking}
+            onClick={() =>
+              setEnableThinking((current) => {
+                const next = !current;
+                try {
+                  localStorage.setItem("orbit:agent-thinking", String(next));
+                } catch {
+                  // Ignore storage errors.
+                }
+                return next;
+              })
+            }
+            title={
+              enableThinking
+                ? "Thinking is on (click for faster responses)"
+                : "Thinking is off (click to enable step-by-step reasoning)"
+            }
+          >
+            <Brain size={13} />
+            <span>Thinking</span>
+          </button>
+
+          <button
+            type="button"
             className="agent-toolbar-settings"
             onClick={() => setSettingsOpen(true)}
             title="Agent settings — mode, permission rules, and project instructions"
@@ -1941,13 +2252,6 @@ export default function AgentPage({
               <span className="agent-mode-count">{countRules(permissions)}</span>
             )}
           </button>
-
-          {activeSession && (
-            <span className="agent-toolbar-session" title={activeSession.workspace}>
-              <FileCode2 size={13} />
-              {workspaceLabel(activeSession.workspace)}
-            </span>
-          )}
         </header>
 
         {(error || notice) && (
@@ -2051,100 +2355,132 @@ export default function AgentPage({
                   ? `${providerDisplayName(messageModelInfo.provider)} / ${messageModelInfo.model}`
                   : messageModelInfo.model
                 : null;
-              const isWaitingForOutput =
-                isStreamingMessage &&
-                !message.content &&
-                !message.thinking &&
-                (!message.toolCalls || message.toolCalls.length === 0);
+              const isWorkOpen = expandedWork.has(message.id);
+              const hasWork =
+                Boolean(message.thinking) ||
+                Boolean(message.toolCalls && message.toolCalls.length > 0);
+              const fallbackToolSecs =
+                message.toolCalls && message.toolCalls.length > 0
+                  ? Math.max(
+                      1,
+                      Math.round(
+                        message.toolCalls.reduce(
+                          (sum, trace) => sum + (trace.durationMs ?? 0),
+                          0
+                        ) / 1000
+                      )
+                    )
+                  : 0;
+              const workedSeconds =
+                messageDurations[message.id] ?? fallbackToolSecs;
+              const workLabel = isStreamingMessage
+                ? liveElapsedSeconds > 0
+                  ? `Working for ${liveElapsedSeconds}s`
+                  : "Working..."
+                : workedSeconds > 0
+                ? `Worked for ${workedSeconds}s`
+                : "Worked";
 
               return (
                 <div
                   key={message.id}
                   className={`agent-message agent-message-${message.role}`}
                 >
-                  <div className="agent-message-role">
-                    {message.role === "user" ? (
-                      <UserRound size={14} />
-                    ) : (
-                      <Bot size={14} />
-                    )}
-                    <span>{message.role === "user" ? "You" : "Agent"}</span>
-                    {statusLabel && (
-                      <span className="agent-status-pill">
-                        <Loader2 size={11} className="is-spinning" />
-                        <span>{statusLabel}</span>
-                      </span>
-                    )}
-                  </div>
+                  {message.role === "assistant" &&
+                    (hasWork || isStreamingMessage) && (
+                      <div className="agent-work-wrap">
+                        <button
+                          type="button"
+                          className="agent-work-toggle"
+                          aria-expanded={isWorkOpen}
+                          onClick={() =>
+                            setExpandedWork((current) => {
+                              const next = new Set(current);
+                              if (next.has(message.id)) {
+                                next.delete(message.id);
+                              } else {
+                                next.add(message.id);
+                              }
+                              return next;
+                            })
+                          }
+                        >
+                          <span>{workLabel}</span>
+                          {isWorkOpen ? (
+                            <ChevronDown size={13} />
+                          ) : (
+                            <ChevronRight size={13} />
+                          )}
+                        </button>
 
-                  {isWaitingForOutput && (
-                    <div className="agent-streaming-placeholder">
-                      <Loader2 size={13} className="is-spinning" />
-                      <span>Thinking…</span>
-                    </div>
-                  )}
+                        {isWorkOpen && (
+                          <div className="agent-work-panel">
+                            {message.thinking && (
+                              <div
+                                className={`agent-thinking ${
+                                  isStreamingMessage && !message.content
+                                    ? "agent-thinking-live"
+                                    : ""
+                                }`}
+                              >
+                                <button
+                                  className="agent-thinking-toggle"
+                                  onClick={() =>
+                                    toggleThinking(
+                                      message.id,
+                                      isStreamingMessage
+                                    )
+                                  }
+                                >
+                                  {isThinkingOpen ? (
+                                    <ChevronDown size={13} />
+                                  ) : (
+                                    <ChevronRight size={13} />
+                                  )}
+                                  <span>Reasoning</span>
+                                </button>
+                                {isThinkingOpen && (
+                                  <pre className="agent-thinking-body">
+                                    {message.thinking}
+                                  </pre>
+                                )}
+                              </div>
+                            )}
 
-                  {message.thinking && (
-                    <div
-                      className={`agent-thinking ${
-                        isStreamingMessage && !message.content
-                          ? "agent-thinking-live"
-                          : ""
-                      }`}
-                    >
-                      <button
-                        className="agent-thinking-toggle"
-                        onClick={() =>
-                          toggleThinking(message.id, isStreamingMessage)
-                        }
-                      >
-                        {isThinkingOpen ? (
-                          <ChevronDown size={13} />
-                        ) : (
-                          <ChevronRight size={13} />
-                        )}
-                        {isStreamingMessage && !message.content && (
-                          <Loader2 size={11} className="is-spinning" />
-                        )}
-                        <span>
-                          {isStreamingMessage && !message.content
-                            ? "Thinking…"
-                            : "Reasoning"}
-                        </span>
-                      </button>
-                      {isThinkingOpen && (
-                        <pre className="agent-thinking-body">
-                          {message.thinking}
-                        </pre>
-                      )}
-                    </div>
-                  )}
-
-                {message.toolCalls && message.toolCalls.length > 0 && (
-                  <div className="agent-tools-sandbox">
-                    <button
-                      type="button"
-                      className="agent-tools-sandbox-header"
-                      onClick={() => toggleToolSandbox(message.id)}
-                      aria-expanded={isToolSandboxOpen}
-                    >
-                      {isToolSandboxOpen ? (
-                        <ChevronDown size={12} />
-                      ) : (
-                        <ChevronRight size={12} />
-                      )}
-                      <Wrench size={12} />
-                      <span>
-                        Tool activity ({message.toolCalls.length}{" "}
-                        {message.toolCalls.length === 1 ? "call" : "calls"})
-                      </span>
-                      {message.toolCalls.some(
-                        (trace) => trace.status === "running"
-                      ) && (
-                        <span className="agent-tools-sandbox-live">
-                          <Loader2 size={11} className="is-spinning" />
-                          <span>Running…</span>
-                        </span>
+                            {message.toolCalls &&
+                              message.toolCalls.length > 0 && (
+                                <div className="agent-tools-sandbox">
+                                  <button
+                                    type="button"
+                                    className="agent-tools-sandbox-header"
+                                    onClick={() =>
+                                      toggleToolSandbox(message.id)
+                                    }
+                                    aria-expanded={isToolSandboxOpen}
+                                  >
+                                    {isToolSandboxOpen ? (
+                                      <ChevronDown size={12} />
+                                    ) : (
+                                      <ChevronRight size={12} />
+                                    )}
+                                    <Wrench size={12} />
+                                    <span>
+                                      Tool activity ({message.toolCalls.length}{" "}
+                                      {message.toolCalls.length === 1
+                                        ? "call"
+                                        : "calls"}
+                                      )
+                                    </span>
+                                    {message.toolCalls.some(
+                                      (trace) => trace.status === "running"
+                                    ) && (
+                                      <span className="agent-tools-sandbox-live">
+                                        <Loader2
+                                          size={11}
+                                          className="is-spinning"
+                                        />
+                                        <span>Running…</span>
+                                      </span>
                       )}
                     </button>
                     {isToolSandboxOpen && (
@@ -2265,6 +2601,10 @@ export default function AgentPage({
                     )}
                   </div>
                 )}
+                          </div>
+                        )}
+                      </div>
+                    )}
 
                 {fileEdits.length > 0 && (
                   <div className="agent-edited-files-wrap">
@@ -2306,16 +2646,33 @@ export default function AgentPage({
                       )}
                     <div className="agent-edited-files">
                       {fileEdits.map((edit) => {
-                        const isReverted = revertedFiles.has(
-                          `${message.id}:${edit.path}`
-                        );
+                        const fileKey = `${message.id}:${edit.path}`;
+                        const isReverted = revertedFiles.has(fileKey);
+                        const isDiffOpen = expandedFileDiff === fileKey;
                         return (
                           <div
                             key={edit.path}
-                            className={`agent-edited-file ${
+                            role="button"
+                            tabIndex={0}
+                            className={`agent-edited-file is-clickable ${
                               edit.hasError ? "is-error" : ""
-                            } ${isReverted ? "is-reverted" : ""}`}
-                            title={edit.path}
+                            } ${isReverted ? "is-reverted" : ""} ${
+                              isDiffOpen ? "is-selected" : ""
+                            }`}
+                            onClick={() =>
+                              setExpandedFileDiff((current) =>
+                                current === fileKey ? null : fileKey
+                              )
+                            }
+                            onKeyDown={(event) => {
+                              if (event.key === "Enter" || event.key === " ") {
+                                event.preventDefault();
+                                setExpandedFileDiff((current) =>
+                                  current === fileKey ? null : fileKey
+                                );
+                              }
+                            }}
+                            title={`Click to view changes in ${edit.path}`}
                           >
                             {edit.isRunning ? (
                               <Loader2 size={12} className="is-spinning" />
@@ -2347,12 +2704,13 @@ export default function AgentPage({
                                   <button
                                     type="button"
                                     className="agent-edited-file-undo"
-                                    onClick={() =>
+                                    onClick={(event) => {
+                                      event.stopPropagation();
                                       void revertMessageFiles(
                                         message,
                                         edit.path
-                                      )
-                                    }
+                                      );
+                                    }}
                                     title={`Revert ${edit.path}`}
                                     aria-label={`Revert ${edit.path}`}
                                   >
@@ -2365,8 +2723,80 @@ export default function AgentPage({
                         );
                       })}
                     </div>
+                    {(() => {
+                      const openEdit = fileEdits.find(
+                        (edit) =>
+                          expandedFileDiff === `${message.id}:${edit.path}`
+                      );
+                      if (!openEdit) return null;
+                      return (
+                        <div className="agent-edited-diff-box">
+                          <div className="agent-edited-diff-header">
+                            <span className="agent-edited-diff-path">
+                              {openEdit.path}
+                            </span>
+                            <button
+                              type="button"
+                              className="agent-edited-diff-close"
+                              onClick={() => setExpandedFileDiff(null)}
+                              aria-label="Close diff"
+                            >
+                              <X size={12} />
+                            </button>
+                          </div>
+                          <div className="agent-edited-diff-body">
+                            {openEdit.hunks.length === 0 ? (
+                              <div className="agent-edited-diff-empty">
+                                No diff details recorded for this edit.
+                              </div>
+                            ) : (
+                              openEdit.hunks.map((hunk, hunkIdx) => (
+                                <div
+                                  key={hunkIdx}
+                                  className="agent-edited-diff-hunk"
+                                >
+                                  {hunk.removed.map((line, lineIdx) => (
+                                    <div
+                                      key={`r-${lineIdx}`}
+                                      className="agent-edited-diff-line is-del"
+                                    >
+                                      <span className="agent-edited-diff-sign">
+                                        −
+                                      </span>
+                                      <span>{line}</span>
+                                    </div>
+                                  ))}
+                                  {hunk.added.map((line, lineIdx) => (
+                                    <div
+                                      key={`a-${lineIdx}`}
+                                      className="agent-edited-diff-line is-add"
+                                    >
+                                      <span className="agent-edited-diff-sign">
+                                        +
+                                      </span>
+                                      <span>{line}</span>
+                                    </div>
+                                  ))}
+                                </div>
+                              ))
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })()}
                   </div>
                 )}
+
+                {isStreamingMessage &&
+                  !message.content &&
+                  !message.thinking &&
+                  (!message.toolCalls || message.toolCalls.length === 0) && (
+                    <div className="agent-typing-dots" aria-label="Thinking">
+                      <span />
+                      <span />
+                      <span />
+                    </div>
+                  )}
 
                 {message.content && (
                   <div className="agent-message-content">
@@ -2378,6 +2808,12 @@ export default function AgentPage({
                       {message.content}
                     </ReactMarkdown>
                   </div>
+                )}
+
+                {!isStreamingMessage && stoppedMessageIds.has(message.id) && (
+                  <p className="agent-stopped-notice">
+                    {message.content ? "Stopped." : "Generation stopped."}
+                  </p>
                 )}
 
                 {(message.content ||

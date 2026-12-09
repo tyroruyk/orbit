@@ -2514,6 +2514,7 @@ pub fn run() {
             agent::commands::get_agent_session,
             agent::commands::create_agent_session,
             agent::commands::rename_agent_session,
+            agent::commands::generate_agent_session_title,
             agent::commands::update_agent_session,
             agent::commands::delete_agent_session,
             agent::commands::delete_agent_messages_from,

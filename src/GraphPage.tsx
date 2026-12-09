@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import {
+  BookOpen,
+  Bot,
   ExternalLink,
   FileText,
   MessageSquare,
@@ -11,6 +13,7 @@ import {
   Tag,
   X,
 } from "lucide-react";
+import CustomSelect from "./components/CustomSelect";
 import GraphCanvas, {
   type GraphCanvasHandle,
   type GraphData,
@@ -236,25 +239,25 @@ export default function GraphPage({
     <section className="graph-workspace" hidden={!active}>
       <header className="graph-toolbar">
         <div className="graph-toolbar-row">
-          <label className="chat-select graph-scope-select">
-            <span className="sr-only">Graph scope</span>
-            <select
-              aria-label="Graph scope"
-              value={selectedScopeId}
-              onChange={(event) => {
-                setSelectedNodeKey(null);
-                setSelectedScopeId(event.target.value);
-              }}
-            >
-              {knowledgeBases.map((base) => (
-                <option key={base.id} value={base.id}>
-                  {base.name} · {base.fileCount} source
-                  {base.fileCount === 1 ? "" : "s"}
-                </option>
-              ))}
-              <option value="__all__">All indexed files</option>
-            </select>
-          </label>
+          <CustomSelect
+            ariaLabel="Graph scope"
+            value={selectedScopeId}
+            options={[
+              ...knowledgeBases.map((base) => ({
+                value: base.id,
+                label: `${base.name} · ${base.fileCount} source${
+                  base.fileCount === 1 ? "" : "s"
+                }`,
+              })),
+              { value: "__all__", label: "All indexed files" },
+            ]}
+            onChange={(nextScopeId) => {
+              setSelectedNodeKey(null);
+              setSelectedScopeId(nextScopeId);
+            }}
+            placeholder="All indexed files"
+            icon={<BookOpen size={14} />}
+          />
 
           <div className="graph-search-input">
             <Search size={13} />
@@ -313,25 +316,17 @@ export default function GraphPage({
             <span>{isEnriching ? "Extracting..." : "Enrich with AI"}</span>
           </button>
 
-          {models.length > 0 && (
-            <label
-              className="chat-mode-select"
-              title="Model for AI graph enrichment"
-            >
-              <span className="sr-only">Enrichment model</span>
-              <select
-                aria-label="Enrichment model"
-                value={selectedModel}
-                onChange={(event) => setSelectedModel(event.target.value)}
-              >
-                {models.map((m) => (
-                  <option key={m} value={m}>
-                    {m}
-                  </option>
-                ))}
-              </select>
-            </label>
-          )}
+          <CustomSelect
+            ariaLabel="Enrichment model"
+            value={selectedModel}
+            options={models.map((m) => ({ value: m, label: m }))}
+            onChange={setSelectedModel}
+            disabled={models.length === 0}
+            placeholder="No local models"
+            emptyLabel="No local models"
+            title="Model for AI graph enrichment"
+            icon={<Bot size={14} />}
+          />
 
           <button
             className="icon-button chat-refresh"

@@ -6,10 +6,11 @@
  
 <p>
 ORBIT is an offline-first desktop application for indexing, searching, and<br>
-asking questions about files on your computer. The index and chat data stay<br>
-local. ORBIT has no account and no telemetry; AI features connect to the<br>
-Ollama service running on your machine, or — if you choose — to an external<br>
-OpenAI-compatible API you configure yourself.
+asking questions about files on your computer, with a built-in workspace-confined<br>
+coding agent. The index and chat data stay local. ORBIT has no account and no<br>
+telemetry; AI features connect to the Ollama service running on your machine,<br>
+or — if you choose — to an external OpenAI-compatible API you configure yourself<br>
+(for the Coding Agent only).
 </p>
  
 <p>
@@ -20,7 +21,7 @@ Created by Avishek Dutta ·
  
 </div>
  
-> **Status: early development (v0.1.5).** ORBIT currently includes local file
+> **Status: early development (v0.1.6).** ORBIT currently includes local file
 > indexing and search, curated knowledge bases, Ollama chat with retrieval, a
 > local knowledge graph, and a workspace-confined coding agent. See
 > [Current limitations](#current-limitations) for features that are not

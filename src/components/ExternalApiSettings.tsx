@@ -12,8 +12,8 @@ import {
 } from "../lib/externalProvider";
 
 type ExternalApiSettingsProps = {
-  /** Called when the stored providers change, so the rest of the app can refresh. */
-  onChanged?: (config: ExternalProviderConfig | null) => void;
+  /** Called when the stored providers are loaded or changed, so the rest of the app can refresh. */
+  onChanged?: (providers: ExternalProviderConfig[]) => void;
 };
 
 /**
@@ -41,6 +41,7 @@ export default function ExternalApiSettings({
   const loadProviders = useCallback(async () => {
     const loaded = await listExternalProviders();
     setProviders(loaded);
+    return loaded;
   }, []);
 
   useEffect(() => {
@@ -51,6 +52,7 @@ export default function ExternalApiSettings({
         const loaded = await listExternalProviders();
         if (cancelled) return;
         setProviders(loaded);
+        onChanged?.(loaded);
       } catch (loadError) {
         if (cancelled) return;
         setError(
@@ -105,10 +107,10 @@ export default function ExternalApiSettings({
         apiKey: apiKey.trim().length > 0 ? apiKey : null,
       });
 
-      await loadProviders();
+      const updated = await loadProviders();
       setNotice(`Provider "${saved.providerId}" saved.`);
       resetForm();
-      onChanged?.(saved);
+      onChanged?.(updated);
     } catch (saveError) {
       setError(
         saveError instanceof Error ? saveError.message : String(saveError)
@@ -154,12 +156,12 @@ export default function ExternalApiSettings({
 
       try {
         await deleteExternalProvider(providerId);
-        await loadProviders();
+        const updated = await loadProviders();
         if (editingId === providerId) {
           resetForm();
         }
         setNotice(`Provider "${providerId}" removed.`);
-        onChanged?.(null);
+        onChanged?.(updated);
       } catch (deleteError) {
         setError(
           deleteError instanceof Error
