@@ -153,8 +153,7 @@ pub struct AgentState {
     /// The local Ollama provider.
     pub provider: Arc<OllamaProvider>,
     /// External OpenAI-compatible providers, keyed by their lowercase provider name.
-    pub external_providers:
-        Arc<Mutex<std::collections::BTreeMap<String, Arc<OpenAiProvider>>>>,
+    pub external_providers: Arc<Mutex<std::collections::BTreeMap<String, Arc<OpenAiProvider>>>>,
     /// The turns that are currently running, keyed by the request id the
     /// frontend sent.
     ///

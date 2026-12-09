@@ -128,23 +128,22 @@ async fn lists_the_models_the_server_offers() {
         "200 OK",
     );
 
-    let provider = OpenAiProvider::with_base_url(
-        &format!("http://127.0.0.1:{}/v1", server.port),
-        "sk-test",
-    );
+    let provider =
+        OpenAiProvider::with_base_url(&format!("http://127.0.0.1:{}/v1", server.port), "sk-test");
 
     let models = provider.list_models().await.expect("models");
-    assert_eq!(models, vec!["gpt-4o".to_string(), "gpt-4o-mini".to_string()]);
+    assert_eq!(
+        models,
+        vec!["gpt-4o".to_string(), "gpt-4o-mini".to_string()]
+    );
 }
 
 #[tokio::test]
 async fn sends_the_model_the_messages_and_the_tools() {
     let server = start_server("data: [DONE]\n\n".to_string(), "200 OK");
 
-    let provider = OpenAiProvider::with_base_url(
-        &format!("http://127.0.0.1:{}/v1", server.port),
-        "sk-test",
-    );
+    let provider =
+        OpenAiProvider::with_base_url(&format!("http://127.0.0.1:{}/v1", server.port), "sk-test");
 
     let request = ChatRequest {
         model: "gpt-4o".into(),
@@ -169,7 +168,10 @@ async fn sends_the_model_the_messages_and_the_tools() {
 
     // The key goes out as a bearer token.
     let request_line = server.headers.recv().expect("headers");
-    assert!(request_line.contains("/v1/chat/completions"), "{request_line}");
+    assert!(
+        request_line.contains("/v1/chat/completions"),
+        "{request_line}"
+    );
 }
 
 #[tokio::test]
@@ -180,10 +182,8 @@ async fn sends_the_tool_call_in_the_shape_this_api_requires() {
     // content, and a tool result is addressed by its call id.
     let server = start_server("data: [DONE]\n\n".to_string(), "200 OK");
 
-    let provider = OpenAiProvider::with_base_url(
-        &format!("http://127.0.0.1:{}/v1", server.port),
-        "sk-test",
-    );
+    let provider =
+        OpenAiProvider::with_base_url(&format!("http://127.0.0.1:{}/v1", server.port), "sk-test");
 
     let request = ChatRequest {
         model: "gpt-4o".into(),
@@ -246,10 +246,8 @@ async fn drops_the_field_this_api_does_not_know() {
     // This API does not know it, so it must not be sent.
     let server = start_server("data: [DONE]\n\n".to_string(), "200 OK");
 
-    let provider = OpenAiProvider::with_base_url(
-        &format!("http://127.0.0.1:{}/v1", server.port),
-        "sk-test",
-    );
+    let provider =
+        OpenAiProvider::with_base_url(&format!("http://127.0.0.1:{}/v1", server.port), "sk-test");
 
     let request = ChatRequest {
         model: "gpt-4o".into(),
@@ -313,10 +311,8 @@ async fn assembles_a_tool_call_that_arrives_in_pieces() {
 
     let server = start_server(body, "200 OK");
 
-    let provider = OpenAiProvider::with_base_url(
-        &format!("http://127.0.0.1:{}/v1", server.port),
-        "sk-test",
-    );
+    let provider =
+        OpenAiProvider::with_base_url(&format!("http://127.0.0.1:{}/v1", server.port), "sk-test");
 
     let mut sink = CollectingSink { chunks: Vec::new() };
     provider
@@ -342,10 +338,8 @@ async fn reads_reasoning_content_as_thinking() {
 
     let server = start_server(body.to_string(), "200 OK");
 
-    let provider = OpenAiProvider::with_base_url(
-        &format!("http://127.0.0.1:{}/v1", server.port),
-        "sk-test",
-    );
+    let provider =
+        OpenAiProvider::with_base_url(&format!("http://127.0.0.1:{}/v1", server.port), "sk-test");
 
     let mut sink = CollectingSink { chunks: Vec::new() };
     provider
@@ -369,10 +363,8 @@ async fn a_rejected_key_reports_the_servers_own_message() {
     let body = json!({ "error": { "message": "Invalid API key" } }).to_string();
     let server = start_server(body, "401 Unauthorized");
 
-    let provider = OpenAiProvider::with_base_url(
-        &format!("http://127.0.0.1:{}/v1", server.port),
-        "sk-wrong",
-    );
+    let provider =
+        OpenAiProvider::with_base_url(&format!("http://127.0.0.1:{}/v1", server.port), "sk-wrong");
 
     let error = provider.list_models().await.expect_err("rejected");
     assert!(error.contains("Invalid API key"), "{error}");
@@ -380,15 +372,10 @@ async fn a_rejected_key_reports_the_servers_own_message() {
 
 #[tokio::test]
 async fn a_trailing_slash_in_the_base_url_does_not_double_up() {
-    let server = start_server(
-        json!({ "data": [] }).to_string(),
-        "200 OK",
-    );
+    let server = start_server(json!({ "data": [] }).to_string(), "200 OK");
 
-    let provider = OpenAiProvider::with_base_url(
-        &format!("http://127.0.0.1:{}/v1/", server.port),
-        "sk-test",
-    );
+    let provider =
+        OpenAiProvider::with_base_url(&format!("http://127.0.0.1:{}/v1/", server.port), "sk-test");
 
     provider.list_models().await.expect("models");
 

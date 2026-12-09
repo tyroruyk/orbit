@@ -223,10 +223,7 @@ where
 /// A model backend.
 pub trait Provider: Send + Sync {
     /// Detect what a given model supports.
-    fn capabilities<'a>(
-        &'a self,
-        model: &'a str,
-    ) -> BoxFuture<'a, ModelCapabilities>;
+    fn capabilities<'a>(&'a self, model: &'a str) -> BoxFuture<'a, ModelCapabilities>;
 
     /// Stream a chat completion, invoking `on_chunk` as each chunk arrives.
     ///
@@ -364,8 +361,13 @@ mod tests {
     #[test]
     fn an_ordinary_message_passes_through_unchanged() {
         let message = json!({ "role": "user", "content": "hello" });
-        assert_eq!(to_openai_messages(std::slice::from_ref(&message)), vec![message.clone()]);
-        assert_eq!(to_ollama_messages(&[message]), vec![json!({ "role": "user", "content": "hello" })]);
+        assert_eq!(
+            to_openai_messages(std::slice::from_ref(&message)),
+            vec![message.clone()]
+        );
+        assert_eq!(
+            to_ollama_messages(&[message]),
+            vec![json!({ "role": "user", "content": "hello" })]
+        );
     }
 }
-

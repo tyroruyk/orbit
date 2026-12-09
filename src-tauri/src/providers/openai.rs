@@ -20,7 +20,9 @@ use std::time::Duration;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{BoxFuture, ChatRequest, ChunkSink, ModelCapabilities, Provider, StreamChunk, ToolCall};
+use super::{
+    BoxFuture, ChatRequest, ChunkSink, ModelCapabilities, Provider, StreamChunk, ToolCall,
+};
 
 /// The default OpenAI endpoint.
 pub const DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
@@ -56,7 +58,9 @@ impl OpenAiProvider {
 
     /// A request builder with the authorization header already set.
     fn request(&self, method: reqwest::Method, path: &str) -> reqwest::RequestBuilder {
-        let request = self.client.request(method, format!("{}{path}", self.base_url));
+        let request = self
+            .client
+            .request(method, format!("{}{path}", self.base_url));
         if self.api_key.is_empty() {
             request
         } else {
@@ -210,7 +214,9 @@ impl OpenAiStreamChunk {
     ///
     /// A chunk with no choices carries nothing to act on, so it is skipped.
     fn delta(&self) -> Option<&OpenAiDelta> {
-        self.choices.first().and_then(|choice| choice.delta.as_ref())
+        self.choices
+            .first()
+            .and_then(|choice| choice.delta.as_ref())
     }
 }
 
@@ -310,103 +316,106 @@ impl Provider for OpenAiProvider {
         on_chunk: &'a mut dyn ChunkSink,
     ) -> BoxFuture<'a, Result<(), String>> {
         Box::pin(async move {
-        let mut payload = json!({
-            "model": request.model,
-            // The conversation is rendered into this API's own shape: the tool
-            // arguments go out as JSON text, an assistant turn that asks for
-            // tools has a null content, and a tool result is addressed by its
-            // call id.
-            "messages": super::to_openai_messages(&request.messages),
-            "stream": true,
-            "temperature": request.temperature,
-        });
+            let mut payload = json!({
+                "model": request.model,
+                // The conversation is rendered into this API's own shape: the tool
+                // arguments go out as JSON text, an assistant turn that asks for
+                // tools has a null content, and a tool result is addressed by its
+                // call id.
+                "messages": super::to_openai_messages(&request.messages),
+                "stream": true,
+                "temperature": request.temperature,
+            });
 
-        if !request.tools.is_empty()
-            && let Some(object) = payload.as_object_mut()
-        {
-            object.insert("tools".into(), Value::Array(request.tools));
-        }
+            if !request.tools.is_empty()
+                && let Some(object) = payload.as_object_mut()
+            {
+                object.insert("tools".into(), Value::Array(request.tools));
+            }
 
-        let mut response = self
-            .request(reqwest::Method::POST, "/chat/completions")
-            .json(&payload)
-            .send()
-            .await
-            .map_err(|error| format!("Could not reach {url}: {error}", url = self.base_url))?;
+            let mut response = self
+                .request(reqwest::Method::POST, "/chat/completions")
+                .json(&payload)
+                .send()
+                .await
+                .map_err(|error| format!("Could not reach {url}: {error}", url = self.base_url))?;
 
-        let status = response.status();
-        if !status.is_success() {
-            let body = response.text().await.unwrap_or_default();
-            return Err(describe_http_error(status, &body));
-        }
+            let status = response.status();
+            if !status.is_success() {
+                let body = response.text().await.unwrap_or_default();
+                return Err(describe_http_error(status, &body));
+            }
 
-        let mut pending = String::new();
-        let mut tool_calls = ToolCallAccumulator::default();
+            let mut pending = String::new();
+            let mut tool_calls = ToolCallAccumulator::default();
 
-        while let Some(bytes) = response
-            .chunk()
-            .await
-            .map_err(|error| format!("Could not read the streaming response: {error}"))?
-        {
-            pending.push_str(&String::from_utf8_lossy(&bytes));
+            while let Some(bytes) = response
+                .chunk()
+                .await
+                .map_err(|error| format!("Could not read the streaming response: {error}"))?
+            {
+                pending.push_str(&String::from_utf8_lossy(&bytes));
 
-            // SSE events are separated by a blank line.
-            while let Some(split) = pending.find("\n\n") {
-                let event: String = pending.drain(..=split).collect();
-                let trimmed = event.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-
-                // A chunk may hold several `data:` lines; each is its own
-                // event payload.
-                for line in trimmed.lines() {
-                    let Some(payload) = line.strip_prefix("data:") else {
-                        continue;
-                    };
-                    let payload = payload.trim();
-                    if payload.is_empty() || payload == "[DONE]" {
+                // SSE events are separated by a blank line.
+                while let Some(split) = pending.find("\n\n") {
+                    let event: String = pending.drain(..=split).collect();
+                    let trimmed = event.trim();
+                    if trimmed.is_empty() {
                         continue;
                     }
 
-                    let Ok(parsed) = serde_json::from_str::<OpenAiStreamChunk>(payload) else {
-                        continue;
-                    };
+                    // A chunk may hold several `data:` lines; each is its own
+                    // event payload.
+                    for line in trimmed.lines() {
+                        let Some(payload) = line.strip_prefix("data:") else {
+                            continue;
+                        };
+                        let payload = payload.trim();
+                        if payload.is_empty() || payload == "[DONE]" {
+                            continue;
+                        }
 
-                    if let Some(error) = parsed.error {
-                        return Err(format!("The server reported an error: {error}"));
-                    }
+                        let Ok(parsed) = serde_json::from_str::<OpenAiStreamChunk>(payload) else {
+                            continue;
+                        };
 
-                    let Some(delta) = parsed.delta() else {
-                        continue;
-                    };
+                        if let Some(error) = parsed.error {
+                            return Err(format!("The server reported an error: {error}"));
+                        }
 
-                    if let Some(thinking) = delta.reasoning_content.as_ref().or(delta.reasoning.as_ref())
-                        && !thinking.is_empty()
-                    {
-                        on_chunk.push(StreamChunk::Thinking(thinking.clone()));
-                    }
+                        let Some(delta) = parsed.delta() else {
+                            continue;
+                        };
 
-                    if let Some(content) = delta.content.as_ref()
-                        && !content.is_empty()
-                    {
-                        on_chunk.push(StreamChunk::Content(content.clone()));
-                    }
+                        if let Some(thinking) = delta
+                            .reasoning_content
+                            .as_ref()
+                            .or(delta.reasoning.as_ref())
+                            && !thinking.is_empty()
+                        {
+                            on_chunk.push(StreamChunk::Thinking(thinking.clone()));
+                        }
 
-                    for call in &delta.tool_calls {
-                        tool_calls.push(call.clone());
+                        if let Some(content) = delta.content.as_ref()
+                            && !content.is_empty()
+                        {
+                            on_chunk.push(StreamChunk::Content(content.clone()));
+                        }
+
+                        for call in &delta.tool_calls {
+                            tool_calls.push(call.clone());
+                        }
                     }
                 }
             }
-        }
 
-        // The tool calls are only complete once the stream ends, so they are
-        // emitted here rather than as they arrive.
-        for call in tool_calls.into_calls() {
-            on_chunk.push(StreamChunk::ToolCall(call));
-        }
+            // The tool calls are only complete once the stream ends, so they are
+            // emitted here rather than as they arrive.
+            for call in tool_calls.into_calls() {
+                on_chunk.push(StreamChunk::ToolCall(call));
+            }
 
-        Ok(())
+            Ok(())
         })
     }
 }
@@ -436,10 +445,8 @@ mod tests {
     fn reads_the_delta_from_the_first_choice() {
         // The OpenAI wire format nests the delta under `choices`, and getting
         // this wrong silently drops every chunk of a stream.
-        let chunk: OpenAiStreamChunk = serde_json::from_str(
-            r#"{"choices":[{"delta":{"content":"Hello"}}]}"#,
-        )
-        .expect("chunk");
+        let chunk: OpenAiStreamChunk =
+            serde_json::from_str(r#"{"choices":[{"delta":{"content":"Hello"}}]}"#).expect("chunk");
 
         let delta = chunk.delta().expect("delta");
         assert_eq!(delta.content.as_deref(), Some("Hello"));
@@ -447,8 +454,7 @@ mod tests {
 
     #[test]
     fn a_chunk_without_choices_carries_no_delta() {
-        let chunk: OpenAiStreamChunk =
-            serde_json::from_str(r#"{"choices":[]}"#).expect("chunk");
+        let chunk: OpenAiStreamChunk = serde_json::from_str(r#"{"choices":[]}"#).expect("chunk");
         assert!(chunk.delta().is_none());
     }
 
@@ -559,19 +565,13 @@ mod tests {
     #[test]
     fn prefers_the_error_message_from_a_json_body() {
         let body = r#"{"error":{"message":"Invalid API key"}}"#;
-        let message = describe_http_error(
-            reqwest::StatusCode::UNAUTHORIZED,
-            body,
-        );
+        let message = describe_http_error(reqwest::StatusCode::UNAUTHORIZED, body);
         assert!(message.contains("Invalid API key"), "{message}");
     }
 
     #[test]
     fn falls_back_to_the_raw_body() {
-        let message = describe_http_error(
-            reqwest::StatusCode::BAD_REQUEST,
-            "something went wrong",
-        );
+        let message = describe_http_error(reqwest::StatusCode::BAD_REQUEST, "something went wrong");
         assert!(message.contains("something went wrong"), "{message}");
     }
 }

@@ -15,7 +15,9 @@ use std::time::Duration;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{BoxFuture, ChatRequest, ChunkSink, ModelCapabilities, Provider, StreamChunk, ToolCall};
+use super::{
+    BoxFuture, ChatRequest, ChunkSink, ModelCapabilities, Provider, StreamChunk, ToolCall,
+};
 
 /// The default local Ollama endpoint.
 pub const DEFAULT_BASE_URL: &str = "http://127.0.0.1:11434";
@@ -172,109 +174,110 @@ impl Provider for OllamaProvider {
         on_chunk: &'a mut dyn ChunkSink,
     ) -> BoxFuture<'a, Result<(), String>> {
         Box::pin(async move {
-        let mut payload = json!({
-            "model": request.model,
-            // The conversation is rendered into this API's own shape: the tool
-            // arguments stay an object and a tool result is addressed by the
-            // name of the tool that produced it.
-            "messages": super::to_ollama_messages(&request.messages),
-            "stream": true,
-            "keep_alive": request.keep_alive,
-            "options": {
-                "num_ctx": request.num_ctx,
-                "temperature": request.temperature,
-            },
-        });
-
-        if !request.tools.is_empty()
-            && let Some(object) = payload.as_object_mut()
-        {
-            object.insert("tools".into(), Value::Array(request.tools));
-        }
-
-        if let Some(think) = request.think
-            && let Some(object) = payload.as_object_mut()
-        {
-            object.insert("think".into(), Value::Bool(think));
-        }
-
-        let mut response = self
-            .client
-            .post(format!("{}/api/chat", self.base_url))
-            .json(&payload)
-            .send()
-            .await
-            .map_err(|error| format!("Could not reach Ollama: {error}"))?;
-
-        if !response.status().is_success() {
-            let status = response.status();
-            let body = response.text().await.unwrap_or_default();
-            let trimmed = body.trim();
-            return Err(if trimmed.is_empty() {
-                format!("Ollama returned {status}.")
-            } else {
-                format!("Ollama returned {status}: {trimmed}")
+            let mut payload = json!({
+                "model": request.model,
+                // The conversation is rendered into this API's own shape: the tool
+                // arguments stay an object and a tool result is addressed by the
+                // name of the tool that produced it.
+                "messages": super::to_ollama_messages(&request.messages),
+                "stream": true,
+                "keep_alive": request.keep_alive,
+                "options": {
+                    "num_ctx": request.num_ctx,
+                    "temperature": request.temperature,
+                },
             });
-        }
 
-        let mut pending: Vec<u8> = Vec::new();
+            if !request.tools.is_empty()
+                && let Some(object) = payload.as_object_mut()
+            {
+                object.insert("tools".into(), Value::Array(request.tools));
+            }
 
-        while let Some(bytes) = response
-            .chunk()
-            .await
-            .map_err(|error| format!("Could not read Ollama's streaming response: {error}"))?
-        {
-            pending.extend_from_slice(&bytes);
+            if let Some(think) = request.think
+                && let Some(object) = payload.as_object_mut()
+            {
+                object.insert("think".into(), Value::Bool(think));
+            }
 
-            while let Some(newline) = pending.iter().position(|byte| *byte == b'\n') {
-                let line = pending[..newline].to_vec();
-                pending.drain(..=newline);
-                let trimmed = String::from_utf8_lossy(&line).trim().to_string();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                let Ok(parsed) = serde_json::from_str::<OllamaStreamChunk>(trimmed.as_str()) else {
-                    continue;
-                };
-                if let Some(error) = parsed.error {
-                    return Err(format!("Ollama reported an error: {error}"));
-                }
-                if let Some(message) = parsed.message {
-                    if !message.thinking.is_empty() {
-                        on_chunk.push(StreamChunk::Thinking(message.thinking));
+            let mut response = self
+                .client
+                .post(format!("{}/api/chat", self.base_url))
+                .json(&payload)
+                .send()
+                .await
+                .map_err(|error| format!("Could not reach Ollama: {error}"))?;
+
+            if !response.status().is_success() {
+                let status = response.status();
+                let body = response.text().await.unwrap_or_default();
+                let trimmed = body.trim();
+                return Err(if trimmed.is_empty() {
+                    format!("Ollama returned {status}.")
+                } else {
+                    format!("Ollama returned {status}: {trimmed}")
+                });
+            }
+
+            let mut pending: Vec<u8> = Vec::new();
+
+            while let Some(bytes) = response
+                .chunk()
+                .await
+                .map_err(|error| format!("Could not read Ollama's streaming response: {error}"))?
+            {
+                pending.extend_from_slice(&bytes);
+
+                while let Some(newline) = pending.iter().position(|byte| *byte == b'\n') {
+                    let line = pending[..newline].to_vec();
+                    pending.drain(..=newline);
+                    let trimmed = String::from_utf8_lossy(&line).trim().to_string();
+                    if trimmed.is_empty() {
+                        continue;
                     }
-                    if !message.content.is_empty() {
-                        on_chunk.push(StreamChunk::Content(message.content));
+                    let Ok(parsed) = serde_json::from_str::<OllamaStreamChunk>(trimmed.as_str())
+                    else {
+                        continue;
+                    };
+                    if let Some(error) = parsed.error {
+                        return Err(format!("Ollama reported an error: {error}"));
                     }
-                    for call in message.tool_calls {
-                        on_chunk.push(StreamChunk::ToolCall(ToolCall {
-                            id: call.id,
-                            name: call.function.name,
-                            arguments: normalize_arguments(call.function.arguments),
-                        }));
+                    if let Some(message) = parsed.message {
+                        if !message.thinking.is_empty() {
+                            on_chunk.push(StreamChunk::Thinking(message.thinking));
+                        }
+                        if !message.content.is_empty() {
+                            on_chunk.push(StreamChunk::Content(message.content));
+                        }
+                        for call in message.tool_calls {
+                            on_chunk.push(StreamChunk::ToolCall(ToolCall {
+                                id: call.id,
+                                name: call.function.name,
+                                arguments: normalize_arguments(call.function.arguments),
+                            }));
+                        }
                     }
-                }
-                if parsed.done {
-                    return Ok(());
+                    if parsed.done {
+                        return Ok(());
+                    }
                 }
             }
-        }
 
-        // A final chunk without a trailing newline.
-        let tail = String::from_utf8_lossy(&pending).trim().to_string();
-        if !tail.is_empty()
-            && let Ok(parsed) = serde_json::from_str::<OllamaStreamChunk>(&tail)
-            && let Some(message) = parsed.message
-        {
-            if !message.thinking.is_empty() {
-                on_chunk.push(StreamChunk::Thinking(message.thinking));
+            // A final chunk without a trailing newline.
+            let tail = String::from_utf8_lossy(&pending).trim().to_string();
+            if !tail.is_empty()
+                && let Ok(parsed) = serde_json::from_str::<OllamaStreamChunk>(&tail)
+                && let Some(message) = parsed.message
+            {
+                if !message.thinking.is_empty() {
+                    on_chunk.push(StreamChunk::Thinking(message.thinking));
+                }
+                if !message.content.is_empty() {
+                    on_chunk.push(StreamChunk::Content(message.content));
+                }
             }
-            if !message.content.is_empty() {
-                on_chunk.push(StreamChunk::Content(message.content));
-            }
-        }
 
-        Ok(())
+            Ok(())
         })
     }
 }

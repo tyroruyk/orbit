@@ -760,7 +760,9 @@ pub async fn set_external_provider(
     model: Option<String>,
 ) -> Result<PublicExternalProviderConfig, String> {
     let pool = pool_for(&instances).await?;
-    let existing = providers::load_external_provider(&pool).await.unwrap_or_default();
+    let existing = providers::load_external_provider(&pool)
+        .await
+        .unwrap_or_default();
 
     let key = match api_key {
         Some(value) if value.trim().is_empty() => String::new(),
@@ -821,11 +823,7 @@ pub fn sort_agent_models(models: &mut [AgentModel]) {
             .cmp(&right_local)
             .reverse()
             .then_with(|| left.provider.cmp(&right.provider))
-            .then_with(|| {
-                left.label
-                    .to_lowercase()
-                    .cmp(&right.label.to_lowercase())
-            })
+            .then_with(|| left.label.to_lowercase().cmp(&right.label.to_lowercase()))
     });
 }
 
@@ -913,7 +911,11 @@ pub async fn test_external_provider(
     api_key: Option<String>,
 ) -> Result<Vec<String>, String> {
     let pool = pool_for(&instances).await?;
-    let stored = match provider_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    let stored = match provider_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         Some(id) => providers::load_external_provider_by_id(&pool, id)
             .await
             .unwrap_or(None)

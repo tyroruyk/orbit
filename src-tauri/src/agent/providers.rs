@@ -231,10 +231,7 @@ pub async fn upsert_external_provider(
 }
 
 /// Delete a named external provider.
-pub async fn delete_external_provider(
-    pool: &SqlitePool,
-    provider_id: &str,
-) -> Result<(), String> {
+pub async fn delete_external_provider(pool: &SqlitePool, provider_id: &str) -> Result<(), String> {
     ensure_external_provider_schema(pool).await?;
     let trimmed = provider_id.trim();
     sqlx::query("DELETE FROM agent_external_providers WHERE provider_id = $1")
@@ -256,10 +253,12 @@ pub async fn delete_external_provider(
 pub async fn load_external_provider(pool: &SqlitePool) -> Result<ExternalProviderConfig, String> {
     ensure_external_provider_schema(pool).await?;
 
-    let row = sqlx::query("SELECT base_url, api_key, model FROM agent_external_provider WHERE id = 1 LIMIT 1")
-        .fetch_optional(pool)
-        .await
-        .map_err(|error| error.to_string())?;
+    let row = sqlx::query(
+        "SELECT base_url, api_key, model FROM agent_external_provider WHERE id = 1 LIMIT 1",
+    )
+    .fetch_optional(pool)
+    .await
+    .map_err(|error| error.to_string())?;
 
     Ok(match row {
         Some(row) => ExternalProviderConfig {
@@ -329,7 +328,9 @@ mod tests {
 
     async fn test_pool() -> SqlitePool {
         let pool = SqlitePool::connect("sqlite::memory:").await.expect("pool");
-        ensure_external_provider_schema(&pool).await.expect("schema");
+        ensure_external_provider_schema(&pool)
+            .await
+            .expect("schema");
         pool
     }
 
