@@ -972,6 +972,15 @@ export async function getKnowledgeBaseIdsForFile(
   return rows.map((row) => row.knowledge_base_id);
 }
 
+/** Returns all file paths currently included in any knowledge base. */
+export async function getAllKnowledgeBaseFilePaths(): Promise<string[]> {
+  const db = await initializeDatabase();
+  const rows = await db.select<Array<{ file_path: string }>>(
+    "SELECT DISTINCT file_path FROM knowledge_base_files"
+  );
+  return rows.map((row) => row.file_path);
+}
+
 export async function searchKnowledgeBaseContext(
   knowledgeBaseId: string,
   raw: string,

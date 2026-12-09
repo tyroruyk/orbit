@@ -1998,13 +1998,35 @@ fn scan_folders(folders: Vec<String>) -> Result<ScanResult, String> {
     scan_folders_inner(folders, false)
 }
 
+#[derive(Clone)]
+enum ContentExtractionMode {
+    None,
+    All,
+    Selected(HashSet<String>),
+}
+
+impl ContentExtractionMode {
+    fn should_extract(&self, path: &str) -> bool {
+        match self {
+            Self::None => false,
+            Self::All => true,
+            Self::Selected(paths) => paths.contains(path),
+        }
+    }
+}
+
 #[tauri::command]
 fn scan_folders_stream(
     folders: Vec<String>,
     extract_content: bool,
     on_batch: Channel<ScanBatch>,
 ) -> Result<ScanSummary, String> {
-    scan_folders_batched(folders, false, &[], extract_content, |batch| {
+    let mode = if extract_content {
+        ContentExtractionMode::All
+    } else {
+        ContentExtractionMode::None
+    };
+    scan_folders_batched(folders, false, &[], &mode, |batch| {
         on_batch.send(batch).map_err(|error| error.to_string())
     })
 }
@@ -2075,17 +2097,30 @@ async fn scan_selected_files(
         return Err("One or more selected files are no longer in the local index.".into());
     }
 
-    scan_indexed_files_batched(files, Vec::new(), Vec::new(), false, true, 16, |batch| {
-        on_batch.send(batch).map_err(|error| error.to_string())
-    })
+    scan_indexed_files_batched(
+        files,
+        Vec::new(),
+        Vec::new(),
+        false,
+        &ContentExtractionMode::All,
+        16,
+        |batch| on_batch.send(batch).map_err(|error| error.to_string()),
+    )
 }
 
 #[tauri::command]
 fn refresh_folders(
     folders: Vec<String>,
     pending_folders: Vec<String>,
+    extract_content_paths: Option<Vec<String>>,
 ) -> Result<ScanResult, String> {
-    scan_folders_inner_excluding(folders, true, &pending_folders)
+    let mode = match extract_content_paths {
+        Some(paths) if !paths.is_empty() => {
+            ContentExtractionMode::Selected(paths.into_iter().collect())
+        }
+        _ => ContentExtractionMode::None,
+    };
+    scan_folders_inner_excluding(folders, true, &pending_folders, &mode)
 }
 
 #[cfg(test)]
@@ -2093,13 +2128,14 @@ fn scan_folders_inner(
     folders: Vec<String>,
     skip_missing_roots: bool,
 ) -> Result<ScanResult, String> {
-    scan_folders_inner_excluding(folders, skip_missing_roots, &[])
+    scan_folders_inner_excluding(folders, skip_missing_roots, &[], &ContentExtractionMode::All)
 }
 
 fn scan_folders_inner_excluding(
     folders: Vec<String>,
     skip_missing_roots: bool,
     excluded_folders: &[String],
+    extraction_mode: &ContentExtractionMode,
 ) -> Result<ScanResult, String> {
     let mut files = Vec::new();
     let mut contents = Vec::new();
@@ -2107,7 +2143,7 @@ fn scan_folders_inner_excluding(
         folders,
         skip_missing_roots,
         excluded_folders,
-        true,
+        extraction_mode,
         |mut batch| {
             files.append(&mut batch.files);
             contents.append(&mut batch.contents);
@@ -2136,7 +2172,7 @@ fn scan_folders_batched(
     folders: Vec<String>,
     skip_missing_roots: bool,
     excluded_folders: &[String],
-    extract_content: bool,
+    extraction_mode: &ContentExtractionMode,
     emit_batch: impl FnMut(ScanBatch) -> Result<(), String>,
 ) -> Result<ScanSummary, String> {
     const MAX_FILES: usize = 10_000;
@@ -2254,7 +2290,7 @@ fn scan_folders_batched(
         valid_folders,
         skipped,
         truncated,
-        extract_content,
+        extraction_mode,
         128,
         emit_batch,
     )
@@ -2265,7 +2301,7 @@ fn scan_indexed_files_batched(
     folders: Vec<String>,
     skipped: Vec<String>,
     truncated: bool,
-    extract_content: bool,
+    extraction_mode: &ContentExtractionMode,
     batch_file_limit: usize,
     mut emit_batch: impl FnMut(ScanBatch) -> Result<(), String>,
 ) -> Result<ScanSummary, String> {
@@ -2285,9 +2321,10 @@ fn scan_indexed_files_batched(
     let mut batch_content_bytes = 0;
 
     for (file_index, file) in files.into_iter().enumerate() {
-        if extract_content && remaining_content_bytes == 0 {
+        let should_extract = extraction_mode.should_extract(&file.path);
+        if should_extract && remaining_content_bytes == 0 {
             content_limit_reached = true;
-        } else if extract_content {
+        } else if should_extract {
             let extracted =
                 match extract_file(&PathBuf::from(&file.path), &file.extension, file.size) {
                     Ok(Some(extracted)) => extracted,
@@ -2797,7 +2834,7 @@ mod tests {
             vec![root.to_string_lossy().to_string()],
             false,
             &[],
-            false,
+            &ContentExtractionMode::None,
             |batch| {
                 batch_sizes.push(batch.files.len());
                 assert!(batch.files.len() <= 128);
@@ -2821,7 +2858,7 @@ mod tests {
             vec![root.to_string_lossy().to_string()],
             false,
             &[],
-            false,
+            &ContentExtractionMode::None,
             |batch| {
                 scanned_files.extend(batch.files);
                 assert!(batch.contents.is_empty());
@@ -2854,7 +2891,7 @@ mod tests {
             Vec::new(),
             Vec::new(),
             false,
-            true,
+            &ContentExtractionMode::All,
             16,
             |batch| {
                 batches.push(batch);
@@ -2962,10 +2999,42 @@ mod tests {
             vec![root.to_string_lossy().to_string()],
             true,
             &[pending.to_string_lossy().to_string()],
+            &ContentExtractionMode::All,
         )
         .unwrap();
 
         assert_eq!(names(&result), vec!["kept.txt"]);
+    }
+
+    #[test]
+    fn refresh_folders_extracts_only_selected_knowledge_base_files() {
+        let root = fixture("refresh-selected-only");
+        let kb_file = root.join("in-kb.txt");
+        let search_only_file = root.join("search-only.txt");
+        fs::write(&kb_file, "knowledge base text").unwrap();
+        fs::write(&search_only_file, "file search metadata only").unwrap();
+
+        let kb_path = kb_file.to_string_lossy().to_string();
+        let result = refresh_folders(
+            vec![root.to_string_lossy().to_string()],
+            vec![],
+            Some(vec![kb_path.clone()]),
+        )
+        .unwrap();
+
+        assert_eq!(names(&result), vec!["in-kb.txt", "search-only.txt"]);
+        assert_eq!(result.contents.len(), 1);
+        assert_eq!(result.contents[0].path, kb_path);
+        assert_eq!(result.contents[0].content, "knowledge base text");
+
+        let metadata_only = refresh_folders(
+            vec![root.to_string_lossy().to_string()],
+            vec![],
+            Some(vec![]),
+        )
+        .unwrap();
+        assert_eq!(names(&metadata_only), vec!["in-kb.txt", "search-only.txt"]);
+        assert!(metadata_only.contents.is_empty());
     }
 
     #[test]

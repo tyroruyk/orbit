@@ -46,6 +46,7 @@ import {
   clearEmbeddingCache,
   clearGraphCache,
   compactStorage,
+  getAllKnowledgeBaseFilePaths,
   getIndexedFolders,
   getKnowledgeBaseIdsForFile,
   getKnowledgeBases,
@@ -288,9 +289,11 @@ function App() {
           .map((folder) => folder.path);
         if (foldersToScan.length === 0) break;
 
+        const extractContentPaths = await getAllKnowledgeBaseFilePaths();
         const result = await invoke<ScanResult>("refresh_folders", {
           folders: foldersToScan,
           pendingFolders: [...pendingFolders],
+          extractContentPaths,
         });
         const retainedPendingFolders = allFolders
           .filter((folder) => pendingFolders.has(folder.path))
@@ -1009,9 +1012,11 @@ function App() {
         return;
       }
 
+      const extractContentPaths = await getAllKnowledgeBaseFilePaths();
       const result = await invoke<ScanResult>("refresh_folders", {
         folders: foldersToScan,
         pendingFolders: [...pendingFolders],
+        extractContentPaths,
       });
 
       const retainedPendingFolders = nextFolderPaths.filter((path) =>
