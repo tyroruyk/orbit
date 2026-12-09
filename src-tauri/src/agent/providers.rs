@@ -349,6 +349,7 @@ mod tests {
             base_url: "https://api.openai.com/v1".into(),
             api_key: "sk-test".into(),
             model: "gpt-4o".into(),
+            ..Default::default()
         };
         save_external_provider(&pool, &config).await.expect("save");
 
@@ -367,6 +368,7 @@ mod tests {
                 base_url: "https://one.example/v1".into(),
                 api_key: "sk-one".into(),
                 model: "a".into(),
+                ..Default::default()
             },
         )
         .await
@@ -378,6 +380,7 @@ mod tests {
                 base_url: "https://two.example/v1".into(),
                 api_key: "sk-two".into(),
                 model: "b".into(),
+                ..Default::default()
             },
         )
         .await
@@ -397,6 +400,7 @@ mod tests {
                 base_url: "https://api.openai.com/v1".into(),
                 api_key: "sk-test".into(),
                 model: "gpt-4o".into(),
+                ..Default::default()
             },
         )
         .await
@@ -420,6 +424,7 @@ mod tests {
                 base_url: "https://api.openai.com/v1/".into(),
                 api_key: "sk-test".into(),
                 model: "gpt-4o".into(),
+                ..Default::default()
             },
         )
         .await
@@ -435,6 +440,7 @@ mod tests {
             base_url: "https://api.openai.com/v1".into(),
             api_key: "sk-secret".into(),
             model: "gpt-4o".into(),
+            ..Default::default()
         };
 
         let public = PublicExternalProviderConfig::from(&config);
@@ -455,6 +461,7 @@ mod tests {
                 base_url: "https://api.openai.com/v1".into(),
                 api_key: "sk-test".into(),
                 model: "gpt-4o".into(),
+                ..Default::default()
             },
         )
         .await

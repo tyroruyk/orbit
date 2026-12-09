@@ -1008,11 +1008,11 @@ mod tests {
     }
 
     /// A model in the dropdown, for the sorting tests.
-    fn model(id: &str, provider: ProviderId) -> AgentModel {
+    fn model(id: &str, provider: &str) -> AgentModel {
         AgentModel {
             label: id.to_string(),
             id: id.to_string(),
-            provider: provider.id().to_string(),
+            provider: provider.to_string(),
         }
     }
 
@@ -1021,10 +1021,10 @@ mod tests {
         // The local service is the one that is always there, so a model the
         // user pulled belongs at the top of the list.
         let mut models = vec![
-            model("gpt-4o", ProviderId::External),
-            model("llama3", ProviderId::Ollama),
-            model("qwen2.5", ProviderId::External),
-            model("mistral", ProviderId::Ollama),
+            model("gpt-4o", "external"),
+            model("llama3", "ollama"),
+            model("qwen2.5", "external"),
+            model("mistral", "ollama"),
         ];
 
         sort_agent_models(&mut models);
@@ -1038,9 +1038,9 @@ mod tests {
         // The list is refreshed often, and an unsorted list would shuffle
         // every time.
         let mut models = vec![
-            model("qwen2.5", ProviderId::Ollama),
-            model("llama3", ProviderId::Ollama),
-            model("gemma3", ProviderId::Ollama),
+            model("qwen2.5", "ollama"),
+            model("llama3", "ollama"),
+            model("gemma3", "ollama"),
         ];
 
         sort_agent_models(&mut models);
@@ -1053,10 +1053,7 @@ mod tests {
     fn the_sorting_ignores_the_case_of_the_model_names() {
         // A model named `Zebra` and one named `apple` are ordered by their
         // names as a person would read them, not by their bytes.
-        let mut models = vec![
-            model("apple", ProviderId::Ollama),
-            model("Zebra", ProviderId::Ollama),
-        ];
+        let mut models = vec![model("apple", "ollama"), model("Zebra", "ollama")];
 
         sort_agent_models(&mut models);
 

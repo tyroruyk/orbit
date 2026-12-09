@@ -1204,26 +1204,6 @@ mod tests {
     }
 
     #[test]
-    fn a_provider_id_is_read_from_the_name_the_frontend_uses() {
-        // The frontend sends the provider id from the model list, so the wire
-        // format and `ProviderId::id` have to agree.
-        let parsed: ProviderId = serde_json::from_str("\"external\"").expect("external");
-        assert_eq!(parsed, ProviderId::External);
-        assert_eq!(parsed.id(), "external");
-
-        let parsed: ProviderId = serde_json::from_str("\"ollama\"").expect("ollama");
-        assert_eq!(parsed, ProviderId::Ollama);
-        assert_eq!(parsed.id(), "ollama");
-    }
-
-    #[test]
-    fn an_absent_provider_falls_back_to_the_local_service() {
-        // A frontend that predates the external provider sends nothing, and
-        // the turn must still run.
-        assert_eq!(ProviderId::default(), ProviderId::Ollama);
-    }
-
-    #[test]
     fn autopilot_runs_a_command_without_asking() {
         let set = PermissionSet::default();
         assert!(matches!(
