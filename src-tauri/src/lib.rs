@@ -14,8 +14,11 @@ use tauri::{AppHandle, Emitter, Manager, RunEvent, State, WindowEvent, ipc::Chan
 use tauri_plugin_opener::OpenerExt;
 use tauri_plugin_sql::{DbInstances, DbPool};
 
+mod agent;
+pub mod code_graph;
 mod extraction;
 mod graph;
+pub mod providers;
 mod rag;
 mod tools;
 mod window_state;
@@ -1578,6 +1581,12 @@ fn is_allowed_index_statement(statement: &IndexSqlStatement) -> bool {
         | "DELETE FROM kg_scope_state"
         | "DELETE FROM pending_folder_scans"
         | "INSERT INTO file_chunks_fts (file_chunks_fts) VALUES ('rebuild')"
+        | "CREATE TABLE IF NOT EXISTS agent_sessions ( id TEXT PRIMARY KEY, title TEXT NOT NULL DEFAULT 'New session', workspace TEXT NOT NULL, model TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP )"
+        | "CREATE TABLE IF NOT EXISTS agent_messages ( id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, role TEXT NOT NULL, content TEXT NOT NULL DEFAULT '', tool_calls TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP )"
+        | "CREATE INDEX IF NOT EXISTS idx_agent_messages_session ON agent_messages (session_id, id)"
+        | "CREATE TABLE IF NOT EXISTS agent_project_memory ( workspace TEXT PRIMARY KEY, content TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP )"
+        | "CREATE TABLE IF NOT EXISTS agent_permissions ( workspace TEXT PRIMARY KEY, allow TEXT NOT NULL DEFAULT '', ask TEXT NOT NULL DEFAULT '', deny TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP )"
+        | "CREATE TABLE IF NOT EXISTS agent_external_provider ( id INTEGER PRIMARY KEY CHECK (id = 1), base_url TEXT NOT NULL DEFAULT '', api_key TEXT NOT NULL DEFAULT '', model TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP )"
         | "DELETE FROM folders"
         | "DELETE FROM files" => no_values,
         "INSERT INTO index_meta (key, value) VALUES ('schema_version', $1) ON CONFLICT(key) DO UPDATE SET value = excluded.value" => {
@@ -2438,6 +2447,7 @@ pub fn run() {
     let app = tauri::Builder::default()
         .manage(IndexWatcherState::default())
         .manage(OllamaState::new())
+        .manage(agent::AgentState::default())
         .plugin(tauri_plugin_sql::Builder::default().build())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
@@ -2494,7 +2504,37 @@ pub fn run() {
             cancel_ollama_chat,
             chat_with_ollama,
             get_storage_stats,
-            compact_storage
+            compact_storage,
+            agent::commands::build_agent_graph,
+            agent::commands::agent_chat,
+            agent::commands::resolve_agent_approval,
+            agent::commands::resolve_agent_command_approval,
+            agent::commands::cancel_agent_chat,
+            agent::commands::list_agent_sessions,
+            agent::commands::get_agent_session,
+            agent::commands::create_agent_session,
+            agent::commands::rename_agent_session,
+            agent::commands::update_agent_session,
+            agent::commands::delete_agent_session,
+            agent::commands::delete_agent_messages_from,
+            agent::commands::restore_agent_files,
+            agent::commands::append_agent_message,
+            agent::commands::summarize_agent_workspace,
+            agent::commands::get_agent_project_memory,
+            agent::commands::set_agent_project_memory,
+            agent::commands::get_agent_permissions,
+            agent::commands::list_agent_subagents,
+            agent::commands::set_agent_permissions,
+            agent::commands::get_external_provider,
+            agent::commands::set_external_provider,
+            agent::commands::clear_external_provider,
+            agent::commands::list_external_providers,
+            agent::commands::upsert_external_provider,
+            agent::commands::delete_external_provider,
+            agent::commands::test_external_provider,
+            agent::commands::list_external_provider_models,
+            agent::commands::list_agent_models,
+            agent::commands::agent_message_to_json
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application");

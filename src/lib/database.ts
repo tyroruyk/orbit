@@ -301,6 +301,71 @@ export function initializeDatabase(): Promise<Database> {
               "CREATE INDEX IF NOT EXISTS idx_chunk_embeddings_model ON chunk_embeddings (model)",
             values: [],
           },
+          {
+            query: `
+              CREATE TABLE IF NOT EXISTS agent_sessions (
+                id TEXT PRIMARY KEY,
+                title TEXT NOT NULL DEFAULT 'New session',
+                workspace TEXT NOT NULL,
+                model TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+              )
+            `,
+            values: [],
+          },
+          {
+            query: `
+              CREATE TABLE IF NOT EXISTS agent_messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id TEXT NOT NULL,
+                role TEXT NOT NULL,
+                content TEXT NOT NULL DEFAULT '',
+                tool_calls TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+              )
+            `,
+            values: [],
+          },
+          {
+            query:
+              "CREATE INDEX IF NOT EXISTS idx_agent_messages_session ON agent_messages (session_id, id)",
+            values: [],
+          },
+          {
+            query: `
+              CREATE TABLE IF NOT EXISTS agent_project_memory (
+                workspace TEXT PRIMARY KEY,
+                content TEXT NOT NULL DEFAULT '',
+                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+              )
+            `,
+            values: [],
+          },
+          {
+            query: `
+              CREATE TABLE IF NOT EXISTS agent_permissions (
+                workspace TEXT PRIMARY KEY,
+                allow TEXT NOT NULL DEFAULT '',
+                ask TEXT NOT NULL DEFAULT '',
+                deny TEXT NOT NULL DEFAULT '',
+                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+              )
+            `,
+            values: [],
+          },
+          {
+            query: `
+              CREATE TABLE IF NOT EXISTS agent_external_provider (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                base_url TEXT NOT NULL DEFAULT '',
+                api_key TEXT NOT NULL DEFAULT '',
+                model TEXT NOT NULL DEFAULT '',
+                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+              )
+            `,
+            values: [],
+          },
         ],
         true
       );

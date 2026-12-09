@@ -7,8 +7,9 @@
 <p>
 ORBIT is an offline-first desktop application for indexing, searching, and<br>
 asking questions about files on your computer. The index and chat data stay<br>
-local. ORBIT has no account, telemetry, or cloud AI integration;<br>
-AI features connect to the Ollama service running on your machine.
+local. ORBIT has no account and no telemetry; AI features connect to the<br>
+Ollama service running on your machine, or — if you choose — to an external<br>
+OpenAI-compatible API you configure yourself.
 </p>
  
 <p>
@@ -156,6 +157,27 @@ appear as compact, expandable details alongside each response. Responses also
 show throughput and retrieval timing. Conversations are kept for the current
 app session only.
 
+### Connect an external OpenAI-compatible API
+
+The coding agent can run against any server that speaks the OpenAI
+chat-completions API — OpenAI itself, but also LM Studio, vLLM, llama.cpp's
+server, Together, Groq, and others. Open **Settings → External AI ·
+OpenAI-compatible**, enter the base URL (include the `/v1` path if your server
+serves it there) and an API key if it needs one, then use **Test connection** to
+check it before saving.
+
+Once saved, both providers appear together in the agent's model dropdown, each
+entry labelled with the provider that serves it, so a turn can run against
+either one. A provider that cannot be reached is skipped rather than breaking
+the list, so a local model stays selectable while an external server is down.
+
+The API key is stored in the local SQLite database and is never sent back to
+the frontend — the settings form only learns whether a key is set, so it can
+show a masked field and replace or clear the key without ever holding the
+value. Nothing is sent to an external API until you set a base URL and run a
+turn against one of its models; the Privacy badge in Settings shows which
+state you are in.
+
 ### Manage your index and storage
 
 Indexed folders appear as a collapsed directory tree. Expand folders to browse
@@ -187,6 +209,72 @@ their relationships and supporting passages, or optionally use a local Ollama
 model to enrich the graph with semantic relationships. Scroll to zoom, drag the
 canvas to pan, and drag nodes to arrange the view.
 
+### Ask a coding agent about your codebase
+
+Open **Coding Agent**, pick a workspace folder, and ORBIT builds a **code
+knowledge graph** from your source by parsing it with tree-sitter. No model is
+involved in building the graph, so it costs nothing and its facts come from
+your code rather than from guesswork.
+
+The agent then answers questions with tools, streaming each step as it happens:
+
+- **Read files** inside your workspace, list directories, and search for text
+- **Query the graph** for definitions, callers, callees, and how two symbols
+  connect
+- **Cite paths and line numbers** so you can verify what it says
+
+Every relationship in the graph is labelled with where it came from:
+**extracted** edges were read directly from your source, **inferred** edges were
+derived by resolving names across files. The agent is told to treat inferred
+edges as strong hints rather than certainties, and the UI shows both counts.
+
+The agent can also **change files and run commands**, but never without your say-so.
+Before a change is written, ORBIT shows you a diff of exactly what will change
+and waits for approval. Filesystem access is confined to the workspace folder
+you chose: paths that try to escape it, or that are symlinks, are refused — a
+write can never be diverted through a link pointing outside the workspace.
+
+Four systems give the agent its capabilities:
+
+- **Project instructions.** Write the conventions your project follows once, and
+  the agent works to them every session. ORBIT reads `CLAUDE.md` or `AGENTS.md`
+  from your project root automatically, and never writes to your repository.
+- **Permission rules.** Allow, ask, and deny rules decide what runs without
+  interrupting you. They are checked **deny, then ask, then allow**, so a broad
+  deny can never be overridden by a narrower allow. The syntax is the same as
+  Claude Code's, so a rule set works unchanged:
+
+  ```
+  Bash(git *)
+  Bash(npm run *)
+  Read(secrets/**)
+  Edit(src/**)
+  ```
+
+  Path patterns are matched segment by segment, the way `.gitignore` does:
+  `src/*.rs` matches `src/main.rs` but not `src/deep/nested.rs`. A deny rule
+  also catches the program behind a wrapper — `sudo rm x`, `timeout 30 rm x`,
+  `env FOO=bar rm x`, and `env -u FOO rm x` are all matched as `rm x` — and
+  behind shell syntax: `''rm'' x`, `{ rm x; }`, and `$(rm) x` are matched
+  as `rm x` too. Each wrapper knows its own options, so `sudo -E` (a flag)
+  does not hide the command, and neither does `env -u FOO` (an option with a
+  value). A command inside a substitution is matched as a command of its own,
+  so `echo $(rm -rf /)` is caught.
+
+- **Diff approval.** Every file change shows the removed and added lines
+  before anything touches the disk. The path is checked again immediately
+  before the write, all the way up the directory chain, so a file or folder
+  swapped for a link during your review cannot redirect the write outside the
+  workspace.
+- **Subagents.** Broad searches and multi-file investigations run in a
+  subagent's own context. Only its final report comes back, so a two-hundred
+  file investigation does not fill your conversation. `explore` and `plan` ship
+  built in; add your own in `.orbit/agents/`. A subagent's `tools:` list is an
+  allowlist — omit it and the agent gets no tools at all — and it runs under
+  the same permission rules as the agent that called it.
+
+Sessions are saved locally, so a conversation survives closing the app.
+
 ---
 
 ## Using ORBIT
@@ -213,6 +301,10 @@ canvas to pan, and drag nodes to arrange the view.
    and inspect file/concept connections. Settings → Storage Management shows
    local database and cache usage and provides cache cleanup and database
    maintenance actions.
+6. **Ask the coding agent.** Open Coding Agent, choose the folder that holds
+   the code you care about, and ORBIT indexes its symbols and relationships.
+   Ask a question and expand the tool cards to see exactly which files were
+   read and which graph facts the answer rests on.
 
 Assistant math supports standard LaTeX delimiters: `$a^2+b^2=c^2$` for inline
 expressions and `$$\sum_{i=1}^{n} i$$` for display equations.
@@ -226,10 +318,14 @@ These features are either not available yet or have the constraints noted:
 | Feature | Status |
 |---|---|
 | In-app Ollama model download/management | ❌ Models are installed through Ollama |
-| Persistent chat history | ❌ Chats last for the current app session |
+| External API key storage | 🔵 The key is kept in the local SQLite database, not the OS keychain |
+| Persistent chat history | ❌ Chats last for the current app session (agent sessions are persisted separately) |
 | In-app file preview | ❌ Not started |
 | Semantic search in File Search | 🔵 Hybrid semantic search works in KB Chat when an Ollama embedding model is installed; File Search uses FTS5 |
 | Settings & window state that persist | 🔵 Window size, position, and maximized state persist across restarts (`window-state.json`), and Settings includes Storage Management; chat/UI toggles reset per session |
+| Agent file editing | 🔵 The agent can write and edit files with a diff approval per action, and run commands under allow/ask/deny rules; it cannot delete, move, or rename files |
+| Agent subagents | 🔵 `explore` and `plan` ship built in; custom agents live in `.orbit/agents/*.md` |
+| Agent languages | 🔵 Rust, TypeScript/TSX, JavaScript, and Python are parsed; other files are ignored |
 
 ---
 
@@ -244,6 +340,7 @@ These features are either not available yet or have the constraints noted:
 | Local AI | Ollama through a loopback-only Rust HTTP client |
 | Storage | SQLite **3.54.1**, bundled and statically linked |
 | Search | SQLite FTS5 (built into the bundled SQLite) |
+| Code parsing | tree-sitter (Rust, TypeScript/TSX, JavaScript, Python) |
 | PDF/Office parsers and OCR | pdf-extract, zip, roxmltree, system Tesseract + Poppler |
 
 No database server or Docker; the app makes no cloud AI requests.
@@ -390,6 +487,12 @@ chunk_embeddings     (chunk_id INTEGER, model TEXT, dims INTEGER, vector BLOB)
 index_meta           (key TEXT PRIMARY KEY, value TEXT NOT NULL)
 knowledge_bases      (id TEXT PRIMARY KEY, name TEXT UNIQUE, created_at TEXT)
 knowledge_base_files (knowledge_base_id TEXT, file_path TEXT, PRIMARY KEY (...))
+code_nodes           (node_key TEXT PRIMARY KEY, scope_id TEXT, kind TEXT, label TEXT, file_path TEXT, ...)
+code_edges           (scope_id TEXT, source_key TEXT, target_key TEXT, relation TEXT, provenance TEXT, ...)
+code_file_state      (scope_id TEXT, file_path TEXT, fingerprint TEXT, PRIMARY KEY (...))
+code_scope_state     (scope_id TEXT PRIMARY KEY, fingerprint TEXT)
+agent_sessions       (id TEXT PRIMARY KEY, title TEXT, workspace TEXT, model TEXT, created_at TEXT, updated_at TEXT)
+agent_messages       (id INTEGER PRIMARY KEY, session_id TEXT, role TEXT, content TEXT, tool_calls TEXT)
 ```
 
 `files_fts` and `file_chunks_fts` are **external-content** FTS5 tables
@@ -397,7 +500,7 @@ knowledge_base_files (knowledge_base_id TEXT, file_path TEXT, PRIMARY KEY (...))
 index and read indexed text from their backing tables, so they are rebuilt when
 those tables change.
 
-### Three deliberate engineering decisions
+### Four deliberate engineering decisions
 
 These each fix a real bug that was reproduced, not a hypothetical:
 
@@ -420,6 +523,15 @@ file and lets reads proceed during a write, verified to survive across pooled
 connections. `busy_timeout` is **per-connection** and therefore cannot be relied on
 through a connection pool, which is why the write queue above is the real fix.
 
+**4. The agent's blast radius is bounded by construction.** The coding agent
+never receives a path it can act on directly: every path a model supplies is
+resolved by `Workspace`, which canonicalizes it, rejects `..` syntactically,
+refuses symlinks *before* canonicalizing (canonicalizing first would resolve
+the link away and make the check a no-op), and verifies containment in the
+workspace root. Tools are dispatched only if their name is on a fixed registry,
+so an unknown tool cannot be reached by name. There is no write, delete, or
+shell tool at all.
+
 ---
 
 ## Project structure
@@ -429,12 +541,14 @@ orbit/
 ├── src/                      # React frontend
 │   ├── App.tsx               # UI shell, navigation, index/search, Storage Management
 │   ├── ChatPage.tsx          # Local Ollama chat, KB RAG, Markdown/LaTeX, streaming & thinking
+│   ├── AgentPage.tsx         # Coding agent: workspace, sessions, streamed tool transcript
 │   ├── KnowledgeBasePage.tsx # Local knowledge-base collections and sources
 │   ├── GraphPage.tsx         # Interactive knowledge graph and node inspector
 │   ├── App.css               # dark theme
 │   ├── components/
 │   │   └── GraphCanvas.tsx   # Canvas-based force graph, zoom and pan
 │   └── lib/
+│       ├── agentSessions.ts  # agent tool grouping, request building, title derivation (+ tests)
 │       ├── chatIntent.ts     # overview/summary intent detection (+ tests)
 │       ├── database.ts       # SQLite data layer, schema v3, write queue, storage cleanup
 │       ├── fileTree.ts       # nested folder tree builder (+ tests)
@@ -448,6 +562,9 @@ orbit/
     ├── src/rag.rs            # structure-aware chunking, BM25 + vector RRF hybrid RAG
     ├── src/extraction.rs     # local document text extraction + OCR + tests
     ├── src/graph.rs          # local concept graph + optional Ollama enrichment
+    ├── src/code_graph/       # tree-sitter code knowledge graph: extraction, assembly, queries
+    ├── src/agent/            # coding agent: workspace confinement, tools, permissions, memory, subagents
+    ├── src/providers/        # Provider trait and the Ollama implementation
     ├── capabilities/         # Tauri 2 permissions
     └── tauri.conf.json
 ```
@@ -461,6 +578,8 @@ The `database.ts` module also retains `saveFolders`, `saveFiles`, and
 10 MiB per source file, 256 KiB of text per file, and 4 MiB per scan; spreadsheets
 are limited to 50,000 cells; search terms are capped at 8 per query; the folder tree
 renders up to 300 expanded file rows and search shows up to 300 ranked results.
+The agent reads at most 400 lines or 20,000 characters per file, runs at most 10
+tool rounds per turn, and is confined to the workspace folder you chose.
 
 ---
 
@@ -472,19 +591,25 @@ renders up to 300 expanded file rows and search shows up to 300 ranked results.
 | **2 · Local AI** | Ollama chat, model selection, streaming; saved history remains | 🔵 Core chat available |
 | **3 · File intelligence** | Folder selection, indexing, full-text search, document extraction/OCR, file watching, **previews** | 🔵 Previews pending |
 | **4 · AI knowledge base** | Knowledge-base-first Q&A, chunked BM25 + optional Ollama vector hybrid RAG, Strict KB mode | 🔵 Hybrid KB RAG available |
-| **5 · Productivity** | Summarisation, writing/code assistant | ⬜ Not started |
-| **6 · Public release** | Packaging for macOS/Windows/Linux, docs, releases | ⬜ Not started |
+| **5 · Coding agent** | Read-only agent over a workspace, backed by a deterministic code knowledge graph | 🔵 Explorer available |
+| **6 · Productivity** | Summarisation, writing/code assistant | ⬜ Not started |
+| **7 · Public release** | Packaging for macOS/Windows/Linux, docs, releases | ⬜ Not started |
 
-**Next up:** persistent chat history, in-app file previews, and semantic search in File Search.
+**Next up:** in-app file previews, semantic search in File Search, and
+write-capable agent tools with per-action approval.
 
 ---
 
 ## Design principles
 
-1. **Local by default.** ORBIT makes no cloud requests; chat connects only to
-   the local Ollama service at loopback.
-2. **Your files stay yours.** File contents are never uploaded; the index is a local
-   SQLite file you can inspect or delete.
+1. **Local by default.** ORBIT makes no cloud requests of its own; chat connects
+   only to the local Ollama service at loopback. An external API is something
+   you point ORBIT at explicitly, and it stays optional.
+2. **Your files stay yours.** File contents are never uploaded by ORBIT; the
+   index is a local SQLite file you can inspect or delete.
+3. **Boring, dependable technology.** SQLite and Rust rather than a stack of services.
+4. **Degrade gracefully.** A locked folder, a corrupt file, a huge directory: the app
+   skips it and tells you, rather than failing wholesale.
 3. **Boring, dependable technology.** SQLite and Rust rather than a stack of services.
 4. **Degrade gracefully.** A locked folder, a corrupt file, a huge directory: the app
    skips it and tells you, rather than failing wholesale.

@@ -18,6 +18,7 @@ import {
   RefreshCw,
   Share2,
   Trash2,
+  Bot,
 } from "lucide-react";
 import "./App.css";
 import { open } from "@tauri-apps/plugin-dialog";
@@ -29,7 +30,13 @@ import { buildMatchQuery } from "./lib/searchQuery";
 import ChatPage, { type ChatSeed } from "./ChatPage";
 import GraphPage from "./GraphPage";
 import KnowledgeBasePage from "./KnowledgeBasePage";
+import AgentPage from "./AgentPage";
 import { UpdateBanner, useUpdater } from "./components/UpdateBanner";
+import ExternalApiSettings from "./components/ExternalApiSettings";
+import {
+  getExternalProvider,
+  type ExternalProviderConfig,
+} from "./lib/externalProvider";
 import {
   completeFolderMetadataScan,
   completeScannedFolderScan,
@@ -59,7 +66,7 @@ import {
 import { buildFolderTree, type FolderTreeNode } from "./lib/fileTree";
 import { scanAndPersistFolders } from "./lib/folderScan";
 
-type Page = "chat" | "search" | "library" | "graph" | "settings";
+type Page = "chat" | "agent" | "search" | "library" | "graph" | "settings";
 type FilePickerOrigin = "tree" | "results";
 
 /** How many indexed files to render when no search is active. */
@@ -70,6 +77,7 @@ const SEARCH_RESULT_LIMIT = 300;
 
 const navigation = [
   { id: "chat" as Page, label: "AI Chat", icon: MessageSquare },
+  { id: "agent" as Page, label: "Coding Agent", icon: Bot },
   { id: "search" as Page, label: "File Search", icon: Search },
   { id: "library" as Page, label: "Knowledge Base", icon: Library },
   { id: "graph" as Page, label: "Knowledge Graph", icon: Share2 },
@@ -218,6 +226,9 @@ function App() {
   const [storageNotice, setStorageNotice] = useState<string | null>(null);
   const [storageError, setStorageError] = useState<string | null>(null);
   const [isConfirmingResetIndex, setIsConfirmingResetIndex] = useState(false);
+  const [externalProviderConfig, setExternalProviderConfig] =
+    useState<ExternalProviderConfig | null>(null);
+  const [modelListNonce, setModelListNonce] = useState(0);
   const knowledgeBasePickerRequest = useRef(0);
   const isScanningRef = useRef(false);
   const watcherRefreshInProgress = useRef(false);
@@ -327,6 +338,7 @@ function App() {
 
   const pageTitles: Record<Page, string> = {
     chat: "AI Chat",
+    agent: "Coding Agent",
     search: "File Search",
     library: "Knowledge Base",
     graph: "Knowledge Graph",
@@ -482,6 +494,26 @@ function App() {
     setStorageNotice(null);
     void refreshStorageStats();
   }, [page, refreshStorageStats]);
+
+  // The privacy badge reflects whether an external API is configured, so the
+  // config is read once here rather than only when the settings page opens.
+  useEffect(() => {
+    let cancelled = false;
+
+    void getExternalProvider()
+      .then((config) => {
+        if (!cancelled) setExternalProviderConfig(config);
+      })
+      .catch(() => {
+        // A missing config is not an error worth showing; the badge simply
+        // stays on "Disabled".
+        if (!cancelled) setExternalProviderConfig(null);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   useEffect(() => {
     if (page === "search") return;
@@ -1170,7 +1202,6 @@ function App() {
               <Sparkles size={19} />
             </div>
             <span>ORBIT</span>
-            <span className="brand-version">LOCAL AI</span>
           </div>
 
           <button
@@ -1206,14 +1237,6 @@ function App() {
           </nav>
 
           <div className="sidebar-bottom">
-            <div className="local-status">
-              <span className="status-dot" />
-              <div>
-                <strong>Local environment</strong>
-                <small>Private · On-device</small>
-              </div>
-            </div>
-
             <button
               className={`nav-item ${
                 page === "settings" ? "active" : ""
@@ -1278,6 +1301,11 @@ function App() {
             });
             setPage("chat");
           }}
+        />
+
+        <AgentPage
+          active={page === "agent"}
+          modelListNonce={modelListNonce}
         />
 
         {page === "search" && (
@@ -1450,7 +1478,7 @@ function App() {
           <section className="page-content">
             <div className="page-heading">
               <h1>Settings</h1>
-              <p>Configure your local AI workspace.</p>
+              <p>Configure your AI workspace.</p>
             </div>
 
             <div className="settings-section">
@@ -1709,11 +1737,29 @@ function App() {
             </div>
 
             <div className="settings-section">
+              <h3>External AI · OpenAI-compatible (Coding Agent only)</h3>
+              <ExternalApiSettings
+                onChanged={(config) => {
+                  setExternalProviderConfig(config);
+                  // The agent's model list depends on which providers are
+                  // available, so it has to be rebuilt when one changes.
+                  setModelListNonce((nonce) => nonce + 1);
+                }}
+              />
+            </div>
+
+            <div className="settings-section">
               <h3>Privacy</h3>
               <p>ORBIT is designed for local processing.</p>
               <div className="setting-row">
                 <span>Cloud AI</span>
-                <span className="setting-badge">Disabled</span>
+                {externalProviderConfig?.baseUrl?.trim() ? (
+                  <span className="setting-badge setting-badge-active">
+                    External API connected
+                  </span>
+                ) : (
+                  <span className="setting-badge">Disabled</span>
+                )}
               </div>
             </div>
 
