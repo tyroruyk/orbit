@@ -78,16 +78,21 @@ src/
   AgentPage.tsx               Coding agent: workspace picker, session list, memory, permissions, streamed tool transcript
   KnowledgeBasePage.tsx       Collection management and embedded graph
   GraphPage.tsx               Graph explorer, filtering, enrichment, node inspection
-  components/GraphCanvas.tsx  Canvas rendering, force layout, pan/zoom, selection
-  lib/database.ts             SQLite schema, migrations, queries, serialized write API
-  lib/searchQuery.ts          Safe bounded FTS5 query builder
-  lib/chatIntent.ts           Knowledge-base overview intent detection
-  lib/agentSessions.ts        Pure agent helpers: tool grouping, request building, title derivation
-  lib/agentMemory.ts          Pure helpers for the project-instructions panel
-  lib/permissions.ts          Pure helpers for the permission rule editor
-  lib/diff.ts                 Pure helpers for the write-approval card
-  lib/subagents.ts            Pure helpers for subagent definitions and display
-  lib/fileTree.ts             Indexed paths to a display tree
+  components/GraphCanvas.tsx          Canvas rendering, force layout, pan/zoom, selection
+  components/AgentCodeBlock.tsx       Syntax-highlighted code blocks in agent transcripts
+  components/AgentSettingsDialog.tsx  Workspace memory, permissions, and subagents modal
+  components/DiffView.tsx             Line-diff renderer for write-approval cards
+  components/ExternalApiSettings.tsx  External OpenAI-compatible API settings panel
+  lib/database.ts                     SQLite schema, migrations, queries, serialized write API
+  lib/searchQuery.ts                  Safe bounded FTS5 query builder
+  lib/chatIntent.ts                   Knowledge-base overview intent detection
+  lib/agentSessions.ts                Pure agent helpers: tool grouping, request building, title derivation
+  lib/agentMemory.ts                  Pure helpers for the project-instructions panel
+  lib/permissions.ts                  Pure helpers for the permission rule editor
+  lib/diff.ts                         Pure helpers for the write-approval card
+  lib/subagents.ts                    Pure helpers for subagent definitions and display
+  lib/externalProvider.ts             Pure helpers for external OpenAI-compatible provider settings
+  lib/fileTree.ts                     Indexed paths to a display tree
 src-tauri/
   src/main.rs                 Native executable entry point
   src/lib.rs                  Tauri commands, scanner, watcher, Ollama tool loop, storage
@@ -104,9 +109,10 @@ src-tauri/
   src/agent/memory.rs         Project instructions and permission storage
   src/agent/subagents.rs      Subagent definitions and frontmatter parsing
   src/agent/diff.rs           Line diffs for the write-approval preview
+  src/agent/providers.rs      External OpenAI-compatible provider config storage
   src/agent/sessions.rs       Agent session and message persistence
   src/agent/commands.rs       Agent Tauri commands
-  src/providers/              Model backend abstraction and the Ollama implementation
+  src/providers/              Model backend abstraction (`ollama.rs`, `openai.rs`)
   src/window_state.rs         Window geometry, monitor-bounds validation, and close/quit persistence
   capabilities/default.json  Webview plugin/command permissions
   tauri.conf.json             Build integration, window, bundle configuration
@@ -188,7 +194,8 @@ Specialized backend logic is separated into:
   transcripts, and `commands.rs` exposes them over IPC.
 - `providers/`: the model backend abstraction. The `Provider` trait normalizes
   streaming across backends; `ollama.rs` implements it against the local Ollama
-  service.
+  service and `openai.rs` implements it against any OpenAI-compatible
+  chat-completions API.
 
 ## 5. Persistence model
 
@@ -233,6 +240,7 @@ ensure their own tables exist when those features run.
 | `agent_messages` | Agent transcript messages with role, content, and serialized tool calls |
 | `agent_project_memory` | Per-workspace project instructions the agent follows |
 | `agent_permissions` | Per-workspace allow, ask, and deny rules |
+| `agent_external_provider` | Optional external OpenAI-compatible API base URL, key, and model |
 
 The `files_fts` and `file_chunks_fts` tables are external-content indexes.
 Their backing content lives in `files` and `file_chunks`; update code explicitly
@@ -529,10 +537,11 @@ unconditionally.
 
 ## 9b. Coding agent
 
-The coding agent works in a codebase the user points it at. It runs locally and
-uses a local model. It can read, search, query a code knowledge graph, run shell
-commands, and change files — with the file changes gated by permission rules and
-a per-action approval that shows a diff.
+The coding agent works in a codebase the user points it at. It runs locally
+against Ollama by default, or against an optional external OpenAI-compatible API
+configured in Settings. It can read, search, query a code knowledge graph, run
+shell commands, and change files — with the file changes gated by permission
+rules and a per-action approval that shows a diff.
 
 Four systems give it the capabilities a coding agent needs without giving it
 free rein:

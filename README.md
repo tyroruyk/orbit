@@ -20,10 +20,11 @@ Created by Avishek Dutta ·
  
 </div>
  
-> **Status: early development (v0.1.0).** ORBIT currently includes local file
-> indexing and search, curated knowledge bases, Ollama chat with retrieval, and
-> a local knowledge graph. See [Current limitations](#current-limitations) for
-> features that are not available yet.
+> **Status: early development (v0.1.5).** ORBIT currently includes local file
+> indexing and search, curated knowledge bases, Ollama chat with retrieval, a
+> local knowledge graph, and a workspace-confined coding agent. See
+> [Current limitations](#current-limitations) for features that are not
+> available yet.
 
 ---
 
@@ -491,8 +492,11 @@ code_nodes           (node_key TEXT PRIMARY KEY, scope_id TEXT, kind TEXT, label
 code_edges           (scope_id TEXT, source_key TEXT, target_key TEXT, relation TEXT, provenance TEXT, ...)
 code_file_state      (scope_id TEXT, file_path TEXT, fingerprint TEXT, PRIMARY KEY (...))
 code_scope_state     (scope_id TEXT PRIMARY KEY, fingerprint TEXT)
-agent_sessions       (id TEXT PRIMARY KEY, title TEXT, workspace TEXT, model TEXT, created_at TEXT, updated_at TEXT)
-agent_messages       (id INTEGER PRIMARY KEY, session_id TEXT, role TEXT, content TEXT, tool_calls TEXT)
+agent_sessions          (id TEXT PRIMARY KEY, title TEXT, workspace TEXT, model TEXT, created_at TEXT, updated_at TEXT)
+agent_messages          (id INTEGER PRIMARY KEY, session_id TEXT, role TEXT, content TEXT, tool_calls TEXT)
+agent_project_memory    (workspace TEXT PRIMARY KEY, content TEXT, updated_at TEXT)
+agent_permissions       (workspace TEXT PRIMARY KEY, rules_json TEXT, updated_at TEXT)
+agent_external_provider (id INTEGER PRIMARY KEY, base_url TEXT, api_key TEXT, model TEXT, updated_at TEXT)
 ```
 
 `files_fts` and `file_chunks_fts` are **external-content** FTS5 tables
@@ -529,8 +533,9 @@ resolved by `Workspace`, which canonicalizes it, rejects `..` syntactically,
 refuses symlinks *before* canonicalizing (canonicalizing first would resolve
 the link away and make the check a no-op), and verifies containment in the
 workspace root. Tools are dispatched only if their name is on a fixed registry,
-so an unknown tool cannot be reached by name. There is no write, delete, or
-shell tool at all.
+so an unknown tool cannot be reached by name. File writes and shell commands are
+gated by allow/ask/deny permission rules and per-action diff approval, and there
+is no delete, move, or rename tool.
 
 ---
 
@@ -546,13 +551,22 @@ orbit/
 │   ├── GraphPage.tsx         # Interactive knowledge graph and node inspector
 │   ├── App.css               # dark theme
 │   ├── components/
-│   │   └── GraphCanvas.tsx   # Canvas-based force graph, zoom and pan
+│   │   ├── GraphCanvas.tsx          # Canvas-based force graph, zoom and pan
+│   │   ├── AgentCodeBlock.tsx       # Syntax-highlighted code blocks in agent transcripts
+│   │   ├── AgentSettingsDialog.tsx  # Workspace memory, permissions, and subagents modal
+│   │   ├── DiffView.tsx             # Line-diff renderer for write-approval cards
+│   │   └── ExternalApiSettings.tsx  # External OpenAI-compatible API settings panel
 │   └── lib/
-│       ├── agentSessions.ts  # agent tool grouping, request building, title derivation (+ tests)
-│       ├── chatIntent.ts     # overview/summary intent detection (+ tests)
-│       ├── database.ts       # SQLite data layer, schema v3, write queue, storage cleanup
-│       ├── fileTree.ts       # nested folder tree builder (+ tests)
-│       └── searchQuery.ts    # pure FTS5 query builder (+ tests)
+│       ├── agentSessions.ts         # agent tool grouping, request building, title derivation (+ tests)
+│       ├── agentMemory.ts           # project-instructions panel helpers (+ tests)
+│       ├── permissions.ts           # permission rule editor helpers (+ tests)
+│       ├── diff.ts                  # write-approval diff helpers (+ tests)
+│       ├── subagents.ts             # subagent definition and display helpers (+ tests)
+│       ├── externalProvider.ts      # external OpenAI-compatible provider helpers (+ tests)
+│       ├── chatIntent.ts            # overview/summary intent detection (+ tests)
+│       ├── database.ts              # SQLite data layer, schema v3, write queue, storage cleanup
+│       ├── fileTree.ts              # nested folder tree builder (+ tests)
+│       └── searchQuery.ts           # pure FTS5 query builder (+ tests)
 ├── public/
 │   └── orbit-explainer-with-audio.mp4   # demo video
 └── src-tauri/                # Rust backend
@@ -564,7 +578,7 @@ orbit/
     ├── src/graph.rs          # local concept graph + optional Ollama enrichment
     ├── src/code_graph/       # tree-sitter code knowledge graph: extraction, assembly, queries
     ├── src/agent/            # coding agent: workspace confinement, tools, permissions, memory, subagents
-    ├── src/providers/        # Provider trait and the Ollama implementation
+    ├── src/providers/        # Provider trait and Ollama + OpenAI-compatible implementations
     ├── capabilities/         # Tauri 2 permissions
     └── tauri.conf.json
 ```
@@ -591,12 +605,11 @@ tool rounds per turn, and is confined to the workspace folder you chose.
 | **2 · Local AI** | Ollama chat, model selection, streaming; saved history remains | 🔵 Core chat available |
 | **3 · File intelligence** | Folder selection, indexing, full-text search, document extraction/OCR, file watching, **previews** | 🔵 Previews pending |
 | **4 · AI knowledge base** | Knowledge-base-first Q&A, chunked BM25 + optional Ollama vector hybrid RAG, Strict KB mode | 🔵 Hybrid KB RAG available |
-| **5 · Coding agent** | Read-only agent over a workspace, backed by a deterministic code knowledge graph | 🔵 Explorer available |
+| **5 · Coding agent** | Workspace-confined coding agent backed by a deterministic code graph, diff-approved edits, shell commands, permissions, memory, subagents, and external OpenAI-compatible providers | 🔵 Available |
 | **6 · Productivity** | Summarisation, writing/code assistant | ⬜ Not started |
 | **7 · Public release** | Packaging for macOS/Windows/Linux, docs, releases | ⬜ Not started |
 
-**Next up:** in-app file previews, semantic search in File Search, and
-write-capable agent tools with per-action approval.
+**Next up:** in-app file previews and semantic search in File Search.
 
 ---
 
@@ -607,9 +620,6 @@ write-capable agent tools with per-action approval.
    you point ORBIT at explicitly, and it stays optional.
 2. **Your files stay yours.** File contents are never uploaded by ORBIT; the
    index is a local SQLite file you can inspect or delete.
-3. **Boring, dependable technology.** SQLite and Rust rather than a stack of services.
-4. **Degrade gracefully.** A locked folder, a corrupt file, a huge directory: the app
-   skips it and tells you, rather than failing wholesale.
 3. **Boring, dependable technology.** SQLite and Rust rather than a stack of services.
 4. **Degrade gracefully.** A locked folder, a corrupt file, a huge directory: the app
    skips it and tells you, rather than failing wholesale.
