@@ -9,9 +9,13 @@
 //! passages, the agent gets the code graph.
 
 pub mod commands;
+pub mod context;
 pub mod diff;
 pub mod memory;
+pub mod meter;
 pub mod permissions;
+pub mod playbook;
+pub mod probe;
 pub mod providers;
 pub mod sessions;
 pub mod subagents;
@@ -37,6 +41,70 @@ use workspace::Workspace as AgentWorkspace;
 pub const MAX_AGENT_TOOL_ROUNDS: usize = 25;
 /// Maximum number of tool calls executed per round.
 pub const MAX_AGENT_TOOL_CALLS_PER_ROUND: usize = 8;
+
+/// Harness execution profile controlling prompt scaffolding and tool surface.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum HarnessProfile {
+    /// Automatically choose `Guided` for local Ollama models and `Hybrid` for external frontier models.
+    #[default]
+    Auto,
+    /// Full structured tool suite and explicit workflow guidance (ideal for smaller local models).
+    Guided,
+    /// Minimalist ~200-word prompt with `run_command` and `manage_context` only (inspired by FreeHand).
+    FreeHand,
+    /// Lean FreeHand prompt paired with ORBIT's deterministic Code Knowledge Graph tools.
+    Hybrid,
+}
+
+impl HarnessProfile {
+    /// Resolve `Auto` into a concrete profile based on the active provider.
+    pub fn resolve(self, provider_id: &str) -> Self {
+        match self {
+            Self::Auto => {
+                if provider_id == "ollama" {
+                    Self::Guided
+                } else {
+                    Self::Hybrid
+                }
+            }
+            concrete => concrete,
+        }
+    }
+
+    /// Filter the registered tool definitions for this concrete profile.
+    pub fn filter_tools(self, tools: Vec<Value>) -> Vec<Value> {
+        let allowed: Option<&[&str]> = match self {
+            Self::FreeHand => Some(&["run_command", "manage_context"]),
+            Self::Hybrid => Some(&[
+                "run_command",
+                "manage_context",
+                "find_symbol",
+                "query_graph",
+                "explain_symbol",
+                "get_callers",
+                "get_callees",
+                "delegate",
+                "probe_approaches",
+            ]),
+            Self::Auto | Self::Guided => None,
+        };
+
+        let Some(allowed) = allowed else {
+            return tools;
+        };
+
+        tools
+            .into_iter()
+            .filter(|schema| {
+                schema
+                    .pointer("/function/name")
+                    .and_then(Value::as_str)
+                    .is_some_and(|name| allowed.contains(&name))
+            })
+            .collect()
+    }
+}
 
 /// How the agent handles shell commands (`run_command`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -86,6 +154,10 @@ pub enum AgentEvent {
         path: String,
         operation: String,
         diff: String,
+    },
+    /// Live resource usage update for the active turn.
+    MeterUpdate {
+        meter: meter::MeterSnapshot,
     },
 }
 
@@ -263,42 +335,79 @@ impl AgentState {
 /// `agents` is the roster of subagents the model may delegate to. It comes last,
 /// because the roster is the least authoritative part of the prompt: it is a
 /// description of what the model *could* do, not an instruction to do it.
+#[cfg(test)]
 pub fn build_system_prompt(
     workspace_root: &str,
     graph: Option<&CodeGraphData>,
     project_memory: Option<&str>,
     agents: &[subagents::AgentDefinition],
 ) -> String {
-    let mut prompt = String::from(
-        "You are ORBIT's Coding Agent, running locally on the user's machine.\n\
-         You are exploring and working in a real codebase.\n\n\
-         You have read-only inspection tools, `run_command` to execute shell commands inside \
-         the workspace (for example to run tests, builds, linters, or git commands), and \
-         `write_file` / `edit_file` to change files. Depending on the user's mode, shell \
-         commands and file changes either run automatically (autopilot) or wait for the user \
-         to approve or reject them. When a file change needs approval, the user sees the diff \
-         before anything is written.\n\n\
-         How to work:\n\
-         - Start with explain_symbol or query_graph to locate the relevant code, rather than \
-         reading many files blindly.\n\
-         - Use find_symbol to jump straight to a definition; use get_callers and get_callees to \
-         understand what a symbol affects.\n\
-         - Use read_file only when you need the actual text of a file, and cite paths and line \
-         numbers.\n\
-         - Use run_command when running a shell command helps answer the question, verify a \
-         build/test, or perform a requested CLI task. If the user rejects a command, respect \
-         their decision and do not retry the same command without asking.\n\
-         - Use edit_file for a change inside an existing file, and write_file for a new file or \
-         a whole-file rewrite. Read the file first so your old_string matches exactly and is \
-         unique.\n\
-         - If the user rejects a file change, respect their decision and do not retry the same \
-         change without asking.\n\
-         - Prefer the code knowledge graph over grepping: it already knows the definitions, \
-         imports, and call relationships in this project.\n\n\
-         Always ground your answer in this codebase. Cite file paths (and line numbers when you \
-         have them) so the user can verify your claims. If the code does not answer the question, \
-         say so plainly instead of guessing.",
-    );
+    build_system_prompt_for_profile(
+        HarnessProfile::Guided,
+        workspace_root,
+        graph,
+        project_memory,
+        agents,
+    )
+}
+
+pub fn build_system_prompt_for_profile(
+    profile: HarnessProfile,
+    workspace_root: &str,
+    graph: Option<&CodeGraphData>,
+    project_memory: Option<&str>,
+    agents: &[subagents::AgentDefinition],
+) -> String {
+    let mut prompt = match profile {
+        HarnessProfile::FreeHand => String::from(
+            "You are ORBIT's Coding Agent running locally inside the user's workspace.\n\
+             You have `run_command` to inspect, edit, build, and test code, and `manage_context` \
+             to prune bulky outputs, compact history, or pin notes when `[METER]` shows high context.\n\n\
+             Work autonomously: choose your own commands and workflow, verify changes directly, \
+             and cite exact file paths and line numbers. Respect user command approvals/rejections \
+             and stay within the workspace.",
+        ),
+        HarnessProfile::Hybrid => String::from(
+            "You are ORBIT's Coding Agent running locally inside the user's workspace.\n\
+             You have `run_command` for shell execution, `manage_context` to control your own \
+             context window when `[METER]` shows high usage, and deterministic Code Knowledge Graph \
+             tools (`find_symbol`, `query_graph`, `explain_symbol`, `get_callers`, `get_callees`) \
+             for instant structural navigation.\n\n\
+             Work autonomously: choose your own workflow, verify changes directly, and cite exact \
+             file paths and line numbers. Respect user approvals/rejections.",
+        ),
+        HarnessProfile::Auto | HarnessProfile::Guided => String::from(
+            "You are ORBIT's Coding Agent, running locally on the user's machine.\n\
+             You are exploring and working in a real codebase.\n\n\
+             You have read-only inspection tools, `run_command` to execute shell commands inside \
+             the workspace (for example to run tests, builds, linters, or git commands), \
+             `write_file` / `edit_file` to change files, and `manage_context` to compact or prune \
+             your own context when `[METER]` reports high usage. Depending on the user's mode, shell \
+             commands and file changes either run automatically (autopilot) or wait for the user \
+             to approve or reject them. When a file change needs approval, the user sees the diff \
+             before anything is written.\n\n\
+             How to work:\n\
+             - Start with explain_symbol or query_graph to locate the relevant code, rather than \
+             reading many files blindly.\n\
+             - Use find_symbol to jump straight to a definition; use get_callers and get_callees to \
+             understand what a symbol affects.\n\
+             - Use read_file only when you need the actual text of a file, and cite paths and line \
+             numbers.\n\
+             - Use run_command when running a shell command helps answer the question, verify a \
+             build/test, or perform a requested CLI task. If the user rejects a command, respect \
+             their decision and do not retry the same command without asking.\n\
+             - Use edit_file for a change inside an existing file, and write_file for a new file or \
+             a whole-file rewrite. Read the file first so your old_string matches exactly and is \
+             unique.\n\
+             - If the user rejects a file change, respect their decision and do not retry the same \
+             change without asking.\n\
+             - Prefer the code knowledge graph over grepping: it already knows the definitions, \
+             imports, and call relationships in this project.\n\n\
+             Always ground your answer in this codebase. Cite file paths (and line numbers when you \
+             have them) so the user can verify your claims. If the code does not answer the question, \
+             say so plainly instead of guessing.",
+        ),
+    };
 
     prompt.push_str(&format!("\n\nWorkspace root: {workspace_root}"));
 
@@ -414,6 +523,7 @@ pub async fn run_agent_turn(
     enable_tools: bool,
     enable_thinking: bool,
     command_mode: CommandMode,
+    harness_profile: HarnessProfile,
     project_memory: Option<&str>,
     permissions: &PermissionSet,
     on_event: &Channel<AgentEvent>,
@@ -434,10 +544,12 @@ pub async fn run_agent_turn(
     let provider = state.provider_for_id(provider_id);
 
     let agents = subagents::load_agents(workspace.root());
+    let resolved_profile = harness_profile.resolve(provider_id);
 
     let mut conversation: Vec<Value> = vec![json!({
         "role": "system",
-        "content": build_system_prompt(
+        "content": build_system_prompt_for_profile(
+            resolved_profile,
             &workspace.display_root(),
             graph,
             project_memory,
@@ -449,7 +561,7 @@ pub async fn run_agent_turn(
     }
 
     let tool_definitions = if enable_tools {
-        tools::tool_definitions()
+        resolved_profile.filter_tools(tools::tool_definitions())
     } else {
         Vec::new()
     };
@@ -613,6 +725,10 @@ async fn run_loop_inner<'a>(
     // dispatch gate still applies if one turns up anyway.
     let attach_tools = !tool_definitions.is_empty() && capabilities.supports_tools;
 
+    const AGENT_NUM_CTX: usize = 16384;
+    let turn_meter = meter::TurnMeter::new(max_rounds, AGENT_NUM_CTX);
+    let mut context_pins = context::ContextPins::default();
+
     let mut hit_round_limit = false;
 
     for round in 0..max_rounds {
@@ -620,6 +736,11 @@ async fn run_loop_inner<'a>(
         if is_cancelled(context.cancelled) {
             break;
         }
+
+        let meter_snapshot = turn_meter.snapshot(round, &conversation, loop_state.tool_calls.len());
+        let _ = context.on_event.send(AgentEvent::MeterUpdate {
+            meter: meter_snapshot,
+        });
 
         let request = ChatRequest {
             model: context.model.to_string(),
@@ -634,7 +755,7 @@ async fn run_loop_inner<'a>(
             } else {
                 None
             },
-            num_ctx: 16384,
+            num_ctx: AGENT_NUM_CTX as u64,
             temperature: 0.2,
             keep_alive: "15m",
         };
@@ -715,7 +836,43 @@ async fn run_loop_inner<'a>(
 
             let call_id = call_ids[index].clone();
 
-            let outcome = run_tool_call(context, call, &call_id).await;
+            let outcome = if call.name == "manage_context" {
+                let started = std::time::Instant::now();
+                let running_trace = crate::tools::ToolExecutionTrace {
+                    id: call_id.clone(),
+                    name: call.name.clone(),
+                    arguments: call.arguments.clone(),
+                    summary: tools::summarize_tool_call(&call.name, &call.arguments),
+                    status: "running".into(),
+                    result: None,
+                    error: None,
+                    duration_ms: None,
+                };
+                let _ = context.on_event.send(AgentEvent::ToolCall {
+                    call: running_trace,
+                });
+                match context::apply_manage_context(
+                    &call.arguments,
+                    &mut conversation,
+                    &mut context_pins,
+                ) {
+                    Ok((content_for_model, ui_result)) => Ok(ToolOutcome {
+                        outcome: tools::ToolOutcome {
+                            content_for_model,
+                            ui_result,
+                        },
+                        duration_ms: started.elapsed().as_millis() as u64,
+                        undo: None,
+                    }),
+                    Err(message) => Err(ToolFailure {
+                        message,
+                        status: "failed".into(),
+                        duration_ms: started.elapsed().as_millis() as u64,
+                    }),
+                }
+            } else {
+                run_tool_call(context, call, &call_id).await
+            };
 
             let trace = match &outcome {
                 Ok(outcome) => {
@@ -751,10 +908,21 @@ async fn run_loop_inner<'a>(
             });
             loop_state.tool_calls.push(trace);
 
-            let tool_content = match &outcome {
+            let mut tool_content = match &outcome {
                 Ok(outcome) => outcome.outcome.content_for_model.clone(),
                 Err(error) => json!({ "error": error.message }).to_string(),
             };
+
+            let is_last_tool_in_round = index + 1 == round_tool_calls.len();
+            if is_last_tool_in_round {
+                let post_round_meter =
+                    turn_meter.snapshot(round, &conversation, loop_state.tool_calls.len());
+                let _ = context.on_event.send(AgentEvent::MeterUpdate {
+                    meter: post_round_meter.clone(),
+                });
+                tool_content.push_str("\n\n");
+                tool_content.push_str(&post_round_meter.format_for_model());
+            }
 
             conversation.push(crate::providers::tool_result_message(
                 &call_id,
@@ -998,6 +1166,8 @@ async fn run_tool_call(
             .and_then(|res| res)
         } else if call.name == "delegate" {
             run_delegate(context, &call.arguments).await
+        } else if call.name == "probe_approaches" {
+            run_probe_approaches(context, &call.arguments).await
         } else {
             tools::execute_tool(
                 context.workspace,
@@ -1188,6 +1358,115 @@ async fn run_delegate(
     Ok(tools::ToolOutcome {
         ui_result: report.clone(),
         content_for_model: model_content,
+    })
+}
+
+/// Run Propose–Probe–Compose (Harness² task-level recursion): execute 2–3
+/// isolated read-only subagent probes and return a contrastive comparison.
+async fn run_probe_approaches(
+    context: &LoopContext<'_>,
+    arguments: &Value,
+) -> Result<tools::ToolOutcome, String> {
+    let req = probe::parse_probe_request(arguments)?;
+
+    let tool_definitions: Vec<Value> = tools::tool_definitions()
+        .into_iter()
+        .filter(|schema| {
+            schema["function"]["name"]
+                .as_str()
+                .is_some_and(|name| probe::PROBE_ALLOWED_TOOLS.contains(&name))
+        })
+        .collect();
+
+    let tool_names: Vec<String> = tool_definitions
+        .iter()
+        .filter_map(|schema| schema["function"]["name"].as_str().map(str::to_string))
+        .collect();
+
+    let mut reports = Vec::with_capacity(req.approaches.len());
+
+    for (index, approach) in req.approaches.iter().enumerate() {
+        if is_cancelled(context.cancelled) {
+            break;
+        }
+
+        let started = std::time::Instant::now();
+        let hint_line = req
+            .verification_hint
+            .as_deref()
+            .map(|h| format!("\nVerification / risk criteria: {h}"))
+            .unwrap_or_default();
+
+        let system_prompt = format!(
+            "You are Probe {} in ORBIT's Propose–Probe–Compose loop.\n\
+             Inspect the codebase read-only to evaluate this candidate approach. Report:\n\
+             1. Exact files and symbols affected (with paths and line numbers)\n\
+             2. Concrete implementation steps\n\
+             3. Edge cases, risks, and blast radius\n\
+             Be concise, factual, and grounded in the code.",
+            index + 1
+        );
+
+        let conversation = vec![
+            json!({ "role": "system", "content": system_prompt }),
+            json!({
+                "role": "user",
+                "content": format!(
+                    "Task: {}\n\nCandidate approach to evaluate:\n{}{}\n\nInvestigate and report.",
+                    req.task, approach, hint_line
+                ),
+            }),
+        ];
+
+        let discarded: Channel<AgentEvent> = Channel::new(|_| Ok(()));
+        let mut sub_state = LoopState {
+            content: String::new(),
+            thinking: String::new(),
+            tool_calls: Vec::new(),
+        };
+
+        let sub_context = LoopContext {
+            state: context.state,
+            workspace: context.workspace,
+            graph: context.graph,
+            model: context.model,
+            provider: Arc::clone(&context.provider),
+            command_mode: context.command_mode,
+            permissions: context.permissions,
+            agents: context.agents,
+            on_event: &discarded,
+            allowed_tools: Some(&tool_names),
+            approval_channel: Some(context.approvals()),
+            cancelled: context.cancelled,
+            request_id: context.request_id,
+            session_id: context.session_id.clone(),
+            enable_thinking: false,
+            agent_scope: format!("{}/probe-{}", context.agent_scope, index + 1),
+        };
+
+        let outcome = run_loop(
+            &sub_context,
+            conversation,
+            tool_definitions.clone(),
+            probe::PROBE_MAX_ROUNDS,
+            &mut sub_state,
+        )
+        .await;
+
+        reports.push(probe::ProbeReport {
+            index,
+            approach: approach.clone(),
+            findings: sub_state.content,
+            tool_calls: sub_state.tool_calls.len(),
+            elapsed_ms: started.elapsed().as_millis() as u64,
+            error: outcome.err(),
+        });
+    }
+
+    let (content_for_model, ui_result) = probe::format_contrastive_report(&req.task, &reports);
+    Ok(tools::ToolOutcome {
+        content_for_model,
+        ui_result,
     })
 }
 

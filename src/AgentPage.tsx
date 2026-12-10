@@ -91,6 +91,7 @@ import {
 import AgentSettingsDialog, {
   type CommandMode,
 } from "./components/AgentSettingsDialog";
+import CustomSelect from "./components/CustomSelect";
 import AgentCodeBlock from "./components/AgentCodeBlock";
 import DiffView from "./components/DiffView";
 
@@ -171,6 +172,42 @@ type PendingApproval = {
   diff?: string;
 };
 
+type ThinkingMode = "auto" | "on" | "off";
+
+const THINKING_MODES: ThinkingMode[] = ["auto", "on", "off"];
+
+const THINKING_MODE_LABELS: Record<ThinkingMode, string> = {
+  auto: "Auto",
+  on: "On",
+  off: "Off",
+};
+
+type HarnessProfile = "auto" | "guided" | "freeHand" | "hybrid";
+
+const HARNESS_PROFILES: HarnessProfile[] = [
+  "auto",
+  "hybrid",
+  "freeHand",
+  "guided",
+];
+
+const HARNESS_PROFILE_LABELS: Record<HarnessProfile, string> = {
+  auto: "Auto",
+  hybrid: "Hybrid",
+  freeHand: "FreeHand",
+  guided: "Guided",
+};
+
+type MeterSnapshot = {
+  round: number;
+  maxRounds: number;
+  estimatedTokens: number;
+  contextLimit: number;
+  contextPercent: number;
+  toolCalls: number;
+  elapsedMs: number;
+};
+
 type AgentEvent =
   | { kind: "content"; text: string }
   | { kind: "thinking"; text: string }
@@ -188,7 +225,8 @@ type AgentEvent =
       path: string;
       operation: string;
       diff: string;
-    };
+    }
+  | { kind: "meterUpdate"; meter: MeterSnapshot };
 
 function getErrorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -278,12 +316,32 @@ export default function AgentPage({
     message: AgentTranscriptMessage;
   } | null>(null);
   const [commandMode, setCommandMode] = useState<CommandMode>("autopilot");
-  const [enableThinking, setEnableThinking] = useState<boolean>(() => {
+  const [harnessProfile, setHarnessProfile] = useState<HarnessProfile>(() => {
     try {
-      return localStorage.getItem("orbit:agent-thinking") === "true";
+      const saved = localStorage.getItem("orbit:agent-harness-profile");
+      if (
+        saved === "auto" ||
+        saved === "guided" ||
+        saved === "freeHand" ||
+        saved === "hybrid"
+      ) {
+        return saved;
+      }
     } catch {
-      return false;
+      // Ignore storage errors.
     }
+    return "auto";
+  });
+  const [thinkingMode, setThinkingMode] = useState<ThinkingMode>(() => {
+    try {
+      const saved = localStorage.getItem("orbit:agent-thinking-mode");
+      if (saved === "auto" || saved === "on" || saved === "off") {
+        return saved;
+      }
+    } catch {
+      // Ignore storage errors.
+    }
+    return "auto";
   });
   const [permissions, setPermissions] = useState<PermissionSet>(emptyPermissions());
   const [permissionDraft, setPermissionDraft] = useState<PermissionSet>(
@@ -302,6 +360,7 @@ export default function AgentPage({
   const [pendingApprovals, setPendingApprovals] = useState<PendingApproval[]>(
     []
   );
+  const [turnMeter, setTurnMeter] = useState<MeterSnapshot | null>(null);
   const [streamingMessageId, setStreamingMessageId] = useState<string | null>(
     null
   );
@@ -1396,6 +1455,9 @@ export default function AgentPage({
             },
           ]);
           return;
+        } else if (event.kind === "meterUpdate") {
+          setTurnMeter(event.meter);
+          return;
         } else {
           pendingToolUpdates.current.push(event.call);
         }
@@ -1423,8 +1485,9 @@ export default function AgentPage({
           messages: [...requestMessages, { role: "user", content: text }],
           workspace,
           enableTools: true,
-          enableThinking,
+          enableThinking: thinkingMode !== "off",
           commandMode,
+          harnessProfile,
           onEvent: channel,
         });
 
@@ -1485,7 +1548,8 @@ export default function AgentPage({
       activeSession,
       activeSessionId,
       commandMode,
-      enableThinking,
+      thinkingMode,
+      harnessProfile,
       refreshSessions,
       selectedModel,
       selectedProvider,
@@ -2215,30 +2279,48 @@ export default function AgentPage({
             </button>
           </div>
 
-          <button
-            type="button"
-            className={`agent-thinking-button ${enableThinking ? "active" : ""}`}
-            aria-pressed={enableThinking}
-            onClick={() =>
-              setEnableThinking((current) => {
-                const next = !current;
-                try {
-                  localStorage.setItem("orbit:agent-thinking", String(next));
-                } catch {
-                  // Ignore storage errors.
-                }
-                return next;
-              })
-            }
-            title={
-              enableThinking
-                ? "Thinking is on (click for faster responses)"
-                : "Thinking is off (click to enable step-by-step reasoning)"
-            }
-          >
-            <Brain size={13} />
-            <span>Thinking</span>
-          </button>
+          <CustomSelect
+            value={thinkingMode}
+            options={THINKING_MODES.map((mode) => ({
+              value: mode,
+              label: `Thinking: ${THINKING_MODE_LABELS[mode]}`,
+            }))}
+            onChange={(value) => {
+              const next = value as ThinkingMode;
+              setThinkingMode(next);
+              try {
+                localStorage.setItem("orbit:agent-thinking-mode", next);
+              } catch {
+                // Ignore storage errors.
+              }
+            }}
+            ariaLabel="Thinking mode"
+            icon={<Brain size={13} />}
+            title="Thinking mode — Auto (enable when model supports reasoning), On, or Off"
+            className="agent-harness-select"
+            buttonClassName="agent-thinking-button"
+          />
+
+          <CustomSelect
+            value={harnessProfile}
+            options={HARNESS_PROFILES.map((profile) => ({
+              value: profile,
+              label: `Harness: ${HARNESS_PROFILE_LABELS[profile]}`,
+            }))}
+            onChange={(value) => {
+              const next = value as HarnessProfile;
+              setHarnessProfile(next);
+              try {
+                localStorage.setItem("orbit:agent-harness-profile", next);
+              } catch {
+                // Ignore storage errors.
+              }
+            }}
+            ariaLabel="Harness profile"
+            title="Harness profile — Auto (Guided for Ollama, Hybrid for frontier), Hybrid, FreeHand, or Guided"
+            className="agent-harness-select"
+            buttonClassName="agent-thinking-button"
+          />
 
           <button
             type="button"
@@ -2906,6 +2988,20 @@ export default function AgentPage({
               <ArrowDown size={13} />
               <span>Jump to bottom</span>
             </button>
+          )}
+          {turnMeter && (
+            <div className="agent-meter-bar">
+              <span>
+                Round {turnMeter.round}/{turnMeter.maxRounds}
+              </span>
+              <span>
+                Ctx {Math.round(turnMeter.estimatedTokens / 100) / 10}k/
+                {Math.round(turnMeter.contextLimit / 100) / 10}k (
+                {turnMeter.contextPercent}%)
+              </span>
+              <span>Tools {turnMeter.toolCalls}</span>
+              <span>{(turnMeter.elapsedMs / 1000).toFixed(1)}s</span>
+            </div>
           )}
           {pendingApprovals.length > 0 && (
             <div className="agent-approvals">

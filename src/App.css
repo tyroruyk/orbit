@@ -3903,12 +3903,25 @@ textarea:focus-visible {
 
 .agent-toolbar {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 10px;
+  gap: 8px 10px;
   flex-shrink: 0;
   padding: 10px 20px;
   border-bottom: 1px solid #24222a;
   background: rgba(15, 15, 20, 0.82);
+}
+
+.agent-harness-select {
+  flex-shrink: 0;
+  min-width: 132px;
+}
+
+@media (max-width: 900px) {
+  .agent-toolbar {
+    padding: 8px 12px;
+    gap: 6px 8px;
+  }
 }
 
 .agent-provider-badge {
@@ -5105,6 +5118,74 @@ textarea:focus-visible {
 
 .agent-tool-error-text {
   color: #f0a3a3;
+}
+
+.agent-meter-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 12px;
+  width: calc(100% - 48px);
+  max-width: 860px;
+  margin: 0 auto 6px;
+  padding: 4px 13px;
+  font-size: 11px;
+  color: #9e9aa8;
+  font-family: var(--font-mono, monospace);
+}
+
+.agent-playbook-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.agent-playbook-item {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  border: 1px solid #302d3b;
+  background: #17161d;
+  font-size: 11px;
+}
+
+.agent-playbook-main {
+  min-width: 180px;
+  flex: 1 1 220px;
+}
+
+.agent-playbook-lesson {
+  color: #e8e6ef;
+  word-break: break-word;
+}
+
+.agent-playbook-meta {
+  color: #7f7b8e;
+  font-size: 10px;
+  margin-top: 2px;
+}
+
+.agent-playbook-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.agent-playbook-btn {
+  padding: 3px 6px;
+  font-size: 10px;
+}
+
+@media (max-width: 720px) {
+  .agent-meter-bar,
+  .agent-composer {
+    width: calc(100% - 24px);
+  }
 }
 
 .agent-composer {

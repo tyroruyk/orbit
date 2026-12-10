@@ -2,15 +2,17 @@
  
 <h1>ORBIT</h1>
  
-<p><strong>A private, local AI workspace that connects language models with your own files.</strong></p>
+<p><strong>Open Recursive Base for Intelligent Tooling</strong></p>
+<p><em>A local-first Coding Agent &amp; Next-Gen Agent Harness.</em></p>
  
 <p>
-ORBIT is an offline-first desktop application for indexing, searching, and<br>
-asking questions about files on your computer, with a built-in workspace-confined<br>
-coding agent. The index and chat data stay local. ORBIT has no account and no<br>
-telemetry; AI features connect to the Ollama service running on your machine,<br>
-or — if you choose — to an external OpenAI-compatible API you configure yourself<br>
-(for the Coding Agent only).
+ORBIT is a private, offline-first desktop coding agent and AI workspace that<br>
+combines a deterministic <strong>Code Knowledge Graph</strong>, <strong>FreeHand-inspired</strong><br>
+minimalist execution (live resource meter, self-managed context, adaptive harness<br>
+profiles), and <strong>Harness²-inspired</strong> recursive self-improvement (propose–probe–compose<br>
+and an evolving workspace playbook) — alongside local file search and knowledge bases.<br>
+Everything stays local: no account, no telemetry. Run locally with Ollama or connect<br>
+your own OpenAI-compatible frontier API for the Coding Agent.
 </p>
  
 <p>
@@ -21,16 +23,17 @@ Created by Avishek Dutta ·
  
 </div>
  
-> **Status: early development (v0.1.6).** ORBIT currently includes local file
-> indexing and search, curated knowledge bases, Ollama chat with retrieval, a
-> local knowledge graph, and a workspace-confined coding agent. See
-> [Current limitations](#current-limitations) for features that are not
+> **Status: v0.1.7.** ORBIT's centerpiece is its workspace-confined **Coding Agent &
+> Harness** (FreeHand × Harness² + Tree-Sitter Code Knowledge Graph), backed by
+> local SQLite file indexing, curated knowledge bases, and Ollama/OpenAI-compatible
+> model support. See [Current limitations](#current-limitations) for what is not
 > available yet.
 
 ---
 
 ## Contents
 
+- [Why ORBIT as a Harness](#why-orbit-as-a-harness)
 - [Features](#features)
 - [Using ORBIT](#using-orbit)
 - [Current limitations](#current-limitations)
@@ -41,6 +44,22 @@ Created by Avishek Dutta ·
 - [Roadmap](#roadmap)
 - [Design principles](#design-principles)
 - [License](#license)
+
+---
+
+## Why ORBIT as a Harness
+
+Most coding agents either drown frontier models in rigid scaffolding or leave smaller local models without enough structure. ORBIT adapts to both:
+
+| Capability | What it does in ORBIT |
+| :--- | :--- |
+| **Adaptive Harness Profiles** | Switch between `Auto`, `Hybrid`, `FreeHand`, and `Guided` right in the toolbar. `Auto` gives local Ollama models full `Guided` structure and uncages external frontier models in `Hybrid` (lean prompt + Code Knowledge Graph). |
+| **Live Resource Meter** | Tracks round budget, estimated context usage (`%`), tool calls, and elapsed time — rendered live above the composer and injected as `[METER]` so the model self-regulates. |
+| **Self-Managed Context (`manage_context`)** | Lets the agent drop bulky tool outputs, compact older rounds into its own summary, and pin critical facts instead of hitting silent truncation. |
+| **Evolving Workspace Playbook** | Mines verified build and test commands from completed turns into SQLite (`agent_playbook_entries`) with 1-click Approve / Dismiss review in Agent Settings. |
+| **Propose–Probe–Compose (`probe_approaches`)** | Runs 2–3 isolated read-only subagent probes to contrast candidate strategies against the codebase before composing the final patch. |
+| **Deterministic Code Knowledge Graph** | Tree-sitter parses symbols, callers, callees, and paths with zero LLM cost — giving both local and frontier models instant structural navigation. |
+| **Workspace Confinement & Diff Approval** | Symlink-safe path confinement, Claude-Code-compatible `deny`/`ask`/`allow` permission rules, and line-by-line diff review before any disk write. |
 
 ---
 
@@ -274,6 +293,28 @@ Four systems give the agent its capabilities:
   built in; add your own in `.orbit/agents/`. A subagent's `tools:` list is an
   allowlist — omit it and the agent gets no tools at all — and it runs under
   the same permission rules as the agent that called it.
+- **Adaptive Harness Profiles (`Auto` / `Hybrid` / `FreeHand` / `Guided`).**
+  Choose how much scaffolding wraps the model from the Agent toolbar. `Auto`
+  selects `Guided` (full structured tools + graph workflow guidance) for local
+  Ollama models and `Hybrid` (lean FreeHand-style prompt + deterministic Code
+  Knowledge Graph) for external frontier models. `FreeHand` strips the tool
+  surface down to `run_command` and `manage_context` for uncaged frontier
+  execution.
+- **Live Resource Meter & Self-Managed Context.** Every turn tracks round
+  budget, estimated context usage, tool calls, and elapsed time — displayed live
+  above the composer and injected as a compact `[METER]` line so the model can
+  budget itself. With `manage_context`, the agent can explicitly drop bulky tool
+  outputs, compact earlier rounds into its own summary, or pin critical facts
+  instead of hitting silent truncation.
+- **Evolving Workspace Playbook.** After completed turns, ORBIT mines verified
+  build and test commands from successful `run_command` traces into SQLite
+  (`agent_playbook_entries`). Review, approve, dismiss, or delete learned
+  lessons in **Agent Settings → Evolving Playbook**; approved entries are
+  injected automatically into future sessions for that workspace.
+- **Propose–Probe–Compose (`probe_approaches`).** For ambiguous or high-risk
+  tasks, the agent can launch 2–3 isolated read-only subagent probes to evaluate
+  candidate strategies against the codebase and code graph, then compare them
+  side-by-side before composing the final implementation.
 
 Sessions are saved locally, so a conversation survives closing the app.
 
@@ -281,32 +322,27 @@ Sessions are saved locally, so a conversation survives closing the app.
 
 ## Using ORBIT
 
-1. **Choose files to index.** Add a folder from File Search to index file
+1. **Launch the Coding Agent & Harness.** Open **Coding Agent**, select a
+   workspace folder, and ORBIT builds its local Tree-Sitter Code Knowledge
+   Graph. Pick a **Harness** profile (`Auto`, `Hybrid`, `FreeHand`, or `Guided`)
+   and **Thinking** mode (`Auto`, `On`, or `Off`) in the top bar. Watch the
+   live resource meter above the composer, review diffs before any disk write,
+   and approve learned build/test lessons in **Agent Settings → Evolving Playbook**.
+2. **Choose files to index.** Add a folder from File Search to index file
    metadata. In a Knowledge Base, browse that folder tree, select individual
    files or all files in a folder, and choose **Add selected files** to extract
    text and attach them. ORBIT indexes locally; original files are not moved or
    modified.
-2. **Search or curate sources.** Use File Search for ranked matches across
+3. **Search or curate sources.** Use File Search for ranked matches across
    filenames, paths, and extracted text. Create a Knowledge Base to choose a
    focused set of indexed files for a project or subject.
-3. **Ask questions.** Open Chat, select an installed Ollama model, and
-   optionally select a Knowledge Base. Enable **Strict KB** when answers must
-   rely only on that collection. Select a response depth; keep **Tools**
-   enabled for direct math calculations, unit conversions, date/time, and
-   follow-up KB searches; for supported reasoning models, **Think** shows the
-   model's separate thought trace.
-4. **Inspect the context.** Expand tool calculation cards, source citations, and
-   graph-connection labels in a response to review exact calculations, local
-   passages, and related graph links. The source and graph labels share a row
-   where space permits and wrap on narrower chat bubbles.
+4. **Ask questions in Local Chat.** Open Chat, select an installed Ollama model,
+   and optionally select a Knowledge Base. Enable **Strict KB** when answers must
+   rely only on that collection. Expand tool cards, source citations, and
+   graph-connection labels to inspect exact calculations and local passages.
 5. **Explore relationships and manage storage.** Use Knowledge Graph to search
-   and inspect file/concept connections. Settings → Storage Management shows
-   local database and cache usage and provides cache cleanup and database
-   maintenance actions.
-6. **Ask the coding agent.** Open Coding Agent, choose the folder that holds
-   the code you care about, and ORBIT indexes its symbols and relationships.
-   Ask a question and expand the tool cards to see exactly which files were
-   read and which graph facts the answer rests on.
+   and inspect file/concept connections, and **Settings → Storage Management**
+   for cache cleanup and database maintenance.
 
 Assistant math supports standard LaTeX delimiters: `$a^2+b^2=c^2$` for inline
 expressions and `$$\sum_{i=1}^{n} i$$` for display equations.
@@ -554,7 +590,8 @@ orbit/
 │   ├── components/
 │   │   ├── GraphCanvas.tsx          # Canvas-based force graph, zoom and pan
 │   │   ├── AgentCodeBlock.tsx       # Syntax-highlighted code blocks in agent transcripts
-│   │   ├── AgentSettingsDialog.tsx  # Workspace memory, permissions, and subagents modal
+│   │   ├── AgentSettingsDialog.tsx  # Workspace memory, permissions, subagents, and Evolving Playbook modal
+│   │   ├── CustomSelect.tsx         # Themed dropdown selector (Harness, Thinking, models, modes)
 │   │   ├── DiffView.tsx             # Line-diff renderer for write-approval cards
 │   │   └── ExternalApiSettings.tsx  # External OpenAI-compatible API settings panel
 │   └── lib/
@@ -578,7 +615,7 @@ orbit/
     ├── src/extraction.rs     # local document text extraction + OCR + tests
     ├── src/graph.rs          # local concept graph + optional Ollama enrichment
     ├── src/code_graph/       # tree-sitter code knowledge graph: extraction, assembly, queries
-    ├── src/agent/            # coding agent: workspace confinement, tools, permissions, memory, subagents
+    ├── src/agent/            # coding agent harness: profiles, meter, context, playbook, probe, tools, permissions, memory, subagents
     ├── src/providers/        # Provider trait and Ollama + OpenAI-compatible implementations
     ├── capabilities/         # Tauri 2 permissions
     └── tauri.conf.json
@@ -593,7 +630,7 @@ The `database.ts` module also retains `saveFolders`, `saveFiles`, and
 10 MiB per source file, 256 KiB of text per file, and 4 MiB per scan; spreadsheets
 are limited to 50,000 cells; search terms are capped at 8 per query; the folder tree
 renders up to 300 expanded file rows and search shows up to 300 ranked results.
-The agent reads at most 400 lines or 20,000 characters per file, runs at most 10
+The agent reads at most 400 lines or 20,000 characters per file, runs at most 25
 tool rounds per turn, and is confined to the workspace folder you chose.
 
 ---
@@ -602,15 +639,13 @@ tool rounds per turn, and is confined to the workspace folder you chose.
 
 | Phase | Scope | Status |
 |---|---|---|
-| **1 · Desktop foundation** | Tauri app, dark UI, settings, local database | ✅ Complete |
-| **2 · Local AI** | Ollama chat, model selection, streaming; saved history remains | 🔵 Core chat available |
-| **3 · File intelligence** | Folder selection, indexing, full-text search, document extraction/OCR, file watching, **previews** | 🔵 Previews pending |
-| **4 · AI knowledge base** | Knowledge-base-first Q&A, chunked BM25 + optional Ollama vector hybrid RAG, Strict KB mode | 🔵 Hybrid KB RAG available |
-| **5 · Coding agent** | Workspace-confined coding agent backed by a deterministic code graph, diff-approved edits, shell commands, permissions, memory, subagents, and external OpenAI-compatible providers | 🔵 Available |
-| **6 · Productivity** | Summarisation, writing/code assistant | ⬜ Not started |
-| **7 · Public release** | Packaging for macOS/Windows/Linux, docs, releases | ⬜ Not started |
-
-**Next up:** in-app file previews and semantic search in File Search.
+| **1 · Desktop foundation** | Tauri 2 app, dark UI, settings, local SQLite database | ✅ Complete |
+| **2 · Local AI & Knowledge Base** | Ollama chat, streaming, thinking traces, hybrid BM25 + vector RAG, Strict KB mode | ✅ Complete |
+| **3 · File intelligence & Graph** | Persistent folder indexing, FTS5 search, document extraction/OCR, file watching, interactive Knowledge Graph | ✅ Complete |
+| **4 · Coding Agent & Code Graph** | Workspace-confined coding agent, Tree-Sitter Code Knowledge Graph, diff-approved edits, permission rules, project memory, subagents, external OpenAI-compatible APIs | ✅ Complete |
+| **5 · Next-Gen Harness (FreeHand × Harness²)** | Adaptive Harness Profiles (`Auto`/`Hybrid`/`FreeHand`/`Guided`), live resource meter, self-managed context (`manage_context`), Evolving Workspace Playbook, Propose–Probe–Compose (`probe_approaches`) | ✅ Shipped (v0.1.7) |
+| **6 · Public releases** | Signed cross-platform installers for macOS (`aarch64`/`x86_64`), Windows, and Linux via GitHub Actions | ✅ Automated |
+| **7 · Next up** | In-app file previews, semantic search in File Search, isolated git-worktree write probes, OS keychain API key storage | 🔵 Planned |
 
 ---
 
@@ -624,6 +659,16 @@ tool rounds per turn, and is confined to the workspace folder you chose.
 3. **Boring, dependable technology.** SQLite and Rust rather than a stack of services.
 4. **Degrade gracefully.** A locked folder, a corrupt file, a huge directory: the app
    skips it and tells you, rather than failing wholesale.
+
+---
+
+## Inspiration & References
+
+ORBIT's coding agent harness builds on ideas from open research and engineering in the agent ecosystem:
+
+- **[Claude Code](https://github.com/anthropics/claude-code)** (Anthropic) — inspired ORBIT's `allow`/`ask`/`deny` permission rule syntax, `CLAUDE.md` / `AGENTS.md` workspace instructions, and isolated subagent delegation.
+- **[FreeHand](https://github.com/microsoft/FreeHand)** (Microsoft Research) — inspired ORBIT's minimalist `FreeHand` / `Hybrid` harness profiles, live resource meter (`[METER]`), and self-managed context (`manage_context`).
+- **[Harness²](https://github.com/google-research/harness2)** (Google Research) — inspired ORBIT's two-level recursive self-improvement: task-level *Propose–Probe–Compose* (`probe_approaches`) and harnessing-level *Evolving Workspace Playbooks*.
 
 ---
 

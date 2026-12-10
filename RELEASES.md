@@ -6,6 +6,17 @@ All notable changes and features in **ORBIT** are documented in this file.
 
 ---
 
+## v0.1.7
+
+### Highlights
+- **Adaptive Harness Profiles (`Auto` / `Hybrid` / `FreeHand` / `Guided`)**: Choose how much scaffolding wraps the model directly from the Agent toolbar dropdown. `Auto` selects `Guided` for local Ollama models and `Hybrid` (lean FreeHand-style prompt + Code Knowledge Graph) for external frontier models, while `FreeHand` uncages frontier models with minimal scaffolding.
+- **Live Resource Meter & Self-Managed Context (`manage_context`)**: Displays live round budget, context usage, tool calls, and elapsed time aligned above the composer, injects a compact `[METER]` tag into the agent loop, and lets the model explicitly drop bulky outputs, compact history, or pin notes.
+- **Evolving Workspace Playbook**: Automatically mines verified build and test commands from completed turns into SQLite (`agent_playbook_entries`) with 1-click Approve / Dismiss / Delete review in **Agent Settings → Evolving Playbook**.
+- **Propose–Probe–Compose (`probe_approaches`)**: Lets the agent run 2–3 isolated read-only subagent probes to contrast candidate engineering strategies before composing the final patch.
+- **Responsive Toolbar & Thinking Dropdown**: Replaced the Thinking toggle with a `Thinking: Auto | On | Off` dropdown (default `Auto`) and made the Agent top bar, meter bar, and Playbook cards responsive on narrower windows.
+
+---
+
 ## v0.1.6
 
 ### Highlights

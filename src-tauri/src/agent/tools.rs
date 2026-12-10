@@ -244,6 +244,8 @@ pub fn tool_definitions() -> Vec<Value> {
                 }
             }
         }),
+        super::context::manage_context_tool_definition(),
+        super::probe::probe_approaches_tool_definition(),
     ]
 }
 
@@ -264,6 +266,8 @@ pub fn is_registered_tool(name: &str) -> bool {
             | "write_file"
             | "edit_file"
             | "delegate"
+            | "manage_context"
+            | "probe_approaches"
     )
 }
 
@@ -297,6 +301,8 @@ pub fn summarize_tool_call(name: &str, arguments: &Value) -> String {
         "write_file" => format!("Write {}", text("path")),
         "edit_file" => format!("Edit {}", text("path")),
         "delegate" => format!("Delegate to {}", text("agent")),
+        "manage_context" => format!("Context: {}", text("action")),
+        "probe_approaches" => format!("Probe: {}", text("task")),
         _ => name.to_string(),
     }
 }

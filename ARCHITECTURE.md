@@ -2,33 +2,36 @@
 
 ## 1. Purpose and scope
 
-This document describes the architecture implemented by the current ORBIT
-desktop application. It is intended for contributors changing the frontend,
-Rust backend, persistence model, indexing pipeline, local AI integration, or
-packaging.
+This document describes the architecture implemented by **ORBIT** (*Open
+Recursive Base for Intelligent Tooling*) — a local-first **Coding Agent Harness**
+and AI workspace. It is intended for contributors working on the Rust agent harness (`src-tauri/src/agent/`),
+Tree-sitter Code Knowledge Graph, dual model providers (local Ollama and
+external OpenAI-compatible APIs), React/Tauri frontend, or SQLite persistence
+layer.
 
 ORBIT is a single-user, local-first desktop application. Its UI is a React
-application hosted in a Tauri 2 webview; native file operations, document
-extraction, file watching, Ollama HTTP calls, and selected SQLite operations
-run in Rust. Indexed file metadata, extracted text, knowledge-base membership,
-retrieval caches, and graph data are stored in one local SQLite database.
-Original source files remain at their existing paths.
-
-The architecture below reflects current behavior, not a future-state design.
-In particular, chat transcripts are held in frontend memory for the active
-application session and are not persisted.
+application hosted in a Tauri 2 webview; the coding agent tool loop, harness
+profiles, live resource meter, self-managed context, evolving workspace
+playbook, propose–probe–compose subagents, code graph extraction, file indexing,
+and model HTTP streaming all run in Rust. Agent sessions, messages, project
+memory, permission rules, playbook entries, code graphs, and indexed file
+metadata are stored in one local SQLite database (`orbit.db`). Original source
+files remain at their existing paths.
 
 ## 2. System context
 
 ```mermaid
 flowchart LR
-    User --> UI["React UI in Tauri webview"]
-    UI -->|Tauri invoke / events| Native["Rust Tauri backend"]
-    UI -->|Tauri SQL plugin| DB[("orbit.db")]
-    Native -->|shared SQLite pool| DB
-    Native --> FS["User-selected folders and files"]
-    Native -->|HTTP over loopback| Ollama["Ollama at 127.0.0.1:11434"]
-    Native -->|OS open handler| DefaultApp["System-default file application"]
+    User --> UI["React UI in Tauri webview (Agent, Chat, Graph, KB)"]
+    UI -->|Tauri invoke / Channel events| Harness["Rust Agent Harness (src-tauri/src/agent/)"]
+    Harness --> Graph["Tree-Sitter Code Knowledge Graph"]
+    Harness --> Meter["TurnMeter + manage_context + probe_approaches"]
+    Harness --> Playbook["Evolving Playbook & Project Memory"]
+    Harness -->|shared SQLite pool| DB[("orbit.db")]
+    UI -->|Tauri SQL plugin| DB
+    Harness -->|Workspace-confined tools| FS["User-selected workspace & folders"]
+    Harness -->|HTTP over loopback| Ollama["Ollama at 127.0.0.1:11434"]
+    Harness -->|Optional HTTPS (Agent only)| External["External OpenAI-compatible API"]
 ```
 
 ### Runtime boundaries
@@ -908,6 +911,52 @@ this trait, so the tested chat path is unaffected.
 Agent sessions and their transcripts are persisted in `agent_sessions` and
 `agent_messages`, so a session survives a restart. The first user message
 derives the session title.
+
+### 9b.10 Next-generation harness (FreeHand × Harness²)
+
+ORBIT's coding agent combines minimalist, model-autonomous execution primitives
+(inspired by Microsoft Research's FreeHand) with two-level recursive
+self-improvement (inspired by Google Research's Harness²):
+
+- **Live Resource Meter (`src-tauri/src/agent/meter.rs`).** `TurnMeter` tracks
+  1-based round count (`round / max_rounds`), estimated conversation tokens vs.
+  `num_ctx` (`context_percent`), tool calls, and elapsed wall-clock time. Each
+  round emits `AgentEvent::MeterUpdate` to the UI bar aligned above the composer
+  and appends a compact `[METER]` tag (with `HIGH_CONTEXT` / `LOW_ROUNDS` /
+  `LOW_BUDGET` warnings) to the last tool result so the model can self-regulate.
+- **Harness Profiles (`HarnessProfile` in `src-tauri/src/agent/mod.rs`).**
+  Selectable per turn (`Auto`, `Hybrid`, `FreeHand`, `Guided`):
+  - `Auto` resolves to `Guided` for local Ollama models and `Hybrid` for
+    external OpenAI-compatible models.
+  - `FreeHand` uses a lean prompt and restricts tools to `run_command` and
+    `manage_context`.
+  - `Hybrid` pairs the lean prompt with ORBIT's deterministic Code Knowledge
+    Graph tools (`find_symbol`, `query_graph`, `explain_symbol`, `get_callers`,
+    `get_callees`), `delegate`, and `probe_approaches`.
+- **Self-Managed Context (`src-tauri/src/agent/context.rs`).** The
+  `manage_context` tool mutates the live `conversation` buffer directly inside
+  `run_loop_inner` (`drop_tool_output`, `compact_history`, `pin_note`,
+  `list_pins`), preserving `ContextPins` across compaction.
+- **Evolving Workspace Playbook (`src-tauri/src/agent/playbook.rs`).**
+  Backed by the `agent_playbook_entries` SQLite table (`proposed | active |
+  rejected`, deduplicated by `(workspace, lesson)` with `hit_count` and
+  `evidence`). `extract_verified_lessons` deterministically mines verified
+  build/test commands from completed `run_command` traces after `agent_chat`;
+  active entries are injected into subsequent turns and managed via
+  `list_agent_playbook`, `set_agent_playbook_status`, and
+  `delete_agent_playbook_entry`.
+- **Propose–Probe–Compose (`src-tauri/src/agent/probe.rs`).** The
+  `probe_approaches` tool runs 2–3 isolated read-only subagent probes
+  (`PROBE_ALLOWED_TOOLS`, bounded to `PROBE_MAX_ROUNDS = 6`, no nested
+  delegation) and returns a structured contrastive comparison so the main agent
+  can compose the winning patch.
+
+**References:** [Claude Code](https://github.com/anthropics/claude-code)
+(permission rules, `CLAUDE.md` memory, subagents),
+[Microsoft FreeHand](https://github.com/microsoft/FreeHand) (minimalist harness
+profiles, live resource meter, self-managed context), and
+[Google Research Harness²](https://github.com/google-research/harness2)
+(Propose–Probe–Compose and evolving workspace playbooks).
 
 ## 10. Native command and event surface
 

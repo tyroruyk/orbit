@@ -2128,7 +2128,12 @@ fn scan_folders_inner(
     folders: Vec<String>,
     skip_missing_roots: bool,
 ) -> Result<ScanResult, String> {
-    scan_folders_inner_excluding(folders, skip_missing_roots, &[], &ContentExtractionMode::All)
+    scan_folders_inner_excluding(
+        folders,
+        skip_missing_roots,
+        &[],
+        &ContentExtractionMode::All,
+    )
 }
 
 fn scan_folders_inner_excluding(
@@ -2560,6 +2565,9 @@ pub fn run() {
             agent::commands::summarize_agent_workspace,
             agent::commands::get_agent_project_memory,
             agent::commands::set_agent_project_memory,
+            agent::commands::list_agent_playbook,
+            agent::commands::set_agent_playbook_status,
+            agent::commands::delete_agent_playbook_entry,
             agent::commands::get_agent_permissions,
             agent::commands::list_agent_subagents,
             agent::commands::set_agent_permissions,

@@ -77,6 +77,7 @@ pub async fn agent_chat(
     enable_tools: Option<bool>,
     enable_thinking: Option<bool>,
     command_mode: Option<CommandMode>,
+    harness_profile: Option<agent::HarnessProfile>,
     on_event: Channel<AgentEvent>,
 ) -> Result<agent::AgentChatResponse, String> {
     let pool = pool_for(&instances).await?;
@@ -91,16 +92,31 @@ pub async fn agent_chat(
     let enable_tools = enable_tools.unwrap_or(true);
     let enable_thinking = enable_thinking.unwrap_or(true);
     let command_mode = command_mode.unwrap_or_default();
+    let harness_profile = harness_profile.unwrap_or_default();
     let provider = provider.unwrap_or_else(|| "ollama".to_string());
 
-    // Load the project's standing instructions so the agent works to the
-    // user's conventions instead of re-deriving them every session.
+    // Load the project's standing instructions + active playbook lessons so the
+    // agent works to the user's conventions instead of re-deriving them every session.
     let workspace_key = resolved.display_root();
-    let project_memory = memory::resolve(&pool, resolved.root(), &workspace_key)
+    let mut project_memory = memory::resolve(&pool, resolved.root(), &workspace_key)
         .await
         .ok()
         .filter(|resolved| !resolved.content.trim().is_empty())
         .map(|resolved| resolved.content);
+
+    if let Ok(active_entries) = agent::playbook::list_active_entries(&pool, &workspace_key).await
+        && let Some(playbook_block) = agent::playbook::format_active_playbook(&active_entries)
+    {
+        match &mut project_memory {
+            Some(existing) => {
+                existing.push_str("\n\n");
+                existing.push_str(&playbook_block);
+            }
+            None => {
+                project_memory = Some(playbook_block);
+            }
+        }
+    }
 
     // The permission rules decide what the agent may do without asking.
     let permissions = memory::load_permissions(&pool, &workspace_key)
@@ -144,6 +160,7 @@ pub async fn agent_chat(
             enable_tools,
             enable_thinking,
             command_mode,
+            harness_profile,
             project_memory.as_deref(),
             &permissions,
             &inner_on_event,
@@ -189,7 +206,55 @@ pub async fn agent_chat(
         .await;
     }
 
+    // Harness² harnessing-level recursion: extract verified build/test lessons
+    // from completed tool traces and propose them to the workspace playbook.
+    if let Ok(response) = &result {
+        let lessons = agent::playbook::extract_verified_lessons(&response.tool_calls);
+        for (category, lesson, evidence) in lessons {
+            let _ = agent::playbook::propose_entry(
+                &pool,
+                &workspace_key,
+                &category,
+                &lesson,
+                &evidence,
+            )
+            .await;
+        }
+    }
+
     result
+}
+
+/// List all evolving playbook entries for a workspace.
+#[tauri::command]
+pub async fn list_agent_playbook(
+    instances: tauri::State<'_, DbInstances>,
+    workspace: String,
+) -> Result<Vec<agent::playbook::PlaybookEntry>, String> {
+    let pool = pool_for(&instances).await?;
+    let resolved = Workspace::new(&PathBuf::from(workspace.trim()))?;
+    agent::playbook::list_entries(&pool, &resolved.display_root()).await
+}
+
+/// Update the status (`proposed` | `active` | `rejected`) of a playbook entry.
+#[tauri::command]
+pub async fn set_agent_playbook_status(
+    instances: tauri::State<'_, DbInstances>,
+    id: String,
+    status: String,
+) -> Result<(), String> {
+    let pool = pool_for(&instances).await?;
+    agent::playbook::set_entry_status(&pool, &id, &status).await
+}
+
+/// Delete a playbook entry permanently.
+#[tauri::command]
+pub async fn delete_agent_playbook_entry(
+    instances: tauri::State<'_, DbInstances>,
+    id: String,
+) -> Result<(), String> {
+    let pool = pool_for(&instances).await?;
+    agent::playbook::delete_entry(&pool, &id).await
 }
 
 /// Approve or reject a pending agent call.
