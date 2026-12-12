@@ -482,14 +482,12 @@ pub async fn set_session_archived(
         .await
         .map_err(|error| error.to_string())?;
     } else {
-        sqlx::query(
-            "UPDATE agent_sessions SET archived = $1, archived_at = NULL WHERE id = $2",
-        )
-        .bind(archived_flag)
-        .bind(id)
-        .execute(pool)
-        .await
-        .map_err(|error| error.to_string())?;
+        sqlx::query("UPDATE agent_sessions SET archived = $1, archived_at = NULL WHERE id = $2")
+            .bind(archived_flag)
+            .bind(id)
+            .execute(pool)
+            .await
+            .map_err(|error| error.to_string())?;
     }
 
     Ok(())
@@ -511,7 +509,9 @@ mod tests {
     #[tokio::test]
     async fn an_archived_session_leaves_the_active_list() {
         let (_temp, pool) = test_pool().await;
-        insert_session(&pool, "s1", "First", "/ws", "model", "code").await.unwrap();
+        insert_session(&pool, "s1", "First", "/ws", "model", "code")
+            .await
+            .unwrap();
 
         let active = list_sessions(&pool, None, false).await.unwrap();
         assert_eq!(active.len(), 1);
@@ -520,7 +520,10 @@ mod tests {
         set_session_archived(&pool, "s1", true).await.unwrap();
 
         let active = list_sessions(&pool, None, false).await.unwrap();
-        assert!(active.is_empty(), "an archived session is hidden from the active list");
+        assert!(
+            active.is_empty(),
+            "an archived session is hidden from the active list"
+        );
 
         let all = list_sessions(&pool, None, true).await.unwrap();
         assert_eq!(all.len(), 1);
@@ -531,7 +534,9 @@ mod tests {
     #[tokio::test]
     async fn an_archived_session_comes_back_when_unarchived() {
         let (_temp, pool) = test_pool().await;
-        insert_session(&pool, "s1", "First", "/ws", "model", "code").await.unwrap();
+        insert_session(&pool, "s1", "First", "/ws", "model", "code")
+            .await
+            .unwrap();
         set_session_archived(&pool, "s1", true).await.unwrap();
 
         set_session_archived(&pool, "s1", false).await.unwrap();
@@ -548,8 +553,12 @@ mod tests {
     #[tokio::test]
     async fn archiving_one_session_leaves_the_others_alone() {
         let (_temp, pool) = test_pool().await;
-        insert_session(&pool, "s1", "First", "/ws", "model", "code").await.unwrap();
-        insert_session(&pool, "s2", "Second", "/ws", "model", "code").await.unwrap();
+        insert_session(&pool, "s1", "First", "/ws", "model", "code")
+            .await
+            .unwrap();
+        insert_session(&pool, "s2", "Second", "/ws", "model", "code")
+            .await
+            .unwrap();
 
         set_session_archived(&pool, "s1", true).await.unwrap();
 
@@ -561,7 +570,9 @@ mod tests {
     #[tokio::test]
     async fn a_fork_of_an_archived_session_starts_active() {
         let (_temp, pool) = test_pool().await;
-        insert_session(&pool, "s1", "First", "/ws", "model", "code").await.unwrap();
+        insert_session(&pool, "s1", "First", "/ws", "model", "code")
+            .await
+            .unwrap();
         set_session_archived(&pool, "s1", true).await.unwrap();
 
         let forked = fork_session(&pool, "s1").await.unwrap();
@@ -573,7 +584,9 @@ mod tests {
     #[tokio::test]
     async fn a_session_keeps_the_mode_it_was_created_in() {
         let (_temp, pool) = test_pool().await;
-        insert_session(&pool, "s1", "Chat", "/ws", "model", "chat").await.unwrap();
+        insert_session(&pool, "s1", "Chat", "/ws", "model", "chat")
+            .await
+            .unwrap();
 
         let list = list_sessions(&pool, None, true).await.unwrap();
         assert_eq!(list.len(), 1);
@@ -583,7 +596,9 @@ mod tests {
     #[tokio::test]
     async fn a_fork_stays_in_the_mode_of_its_source() {
         let (_temp, pool) = test_pool().await;
-        insert_session(&pool, "s1", "Chat", "/ws", "model", "chat").await.unwrap();
+        insert_session(&pool, "s1", "Chat", "/ws", "model", "chat")
+            .await
+            .unwrap();
 
         let forked = fork_session(&pool, "s1").await.unwrap();
 
@@ -593,8 +608,12 @@ mod tests {
     #[tokio::test]
     async fn a_mode_only_lists_the_sessions_of_that_mode() {
         let (_temp, pool) = test_pool().await;
-        insert_session(&pool, "chat_1", "Chat", "/ws", "model", "chat").await.unwrap();
-        insert_session(&pool, "code_1", "Code", "/ws", "model", "code").await.unwrap();
+        insert_session(&pool, "chat_1", "Chat", "/ws", "model", "chat")
+            .await
+            .unwrap();
+        insert_session(&pool, "code_1", "Code", "/ws", "model", "code")
+            .await
+            .unwrap();
 
         let chats = list_sessions_for_mode(&pool, Some("/ws"), false, Some("chat"))
             .await
@@ -613,13 +632,16 @@ mod tests {
     #[tokio::test]
     async fn a_mode_only_lists_the_sessions_of_its_folder() {
         let (_temp, pool) = test_pool().await;
-        insert_session(&pool, "in_ws", "Here", "/ws", "model", "chat").await.unwrap();
+        insert_session(&pool, "in_ws", "Here", "/ws", "model", "chat")
+            .await
+            .unwrap();
         insert_session(&pool, "in_other", "Elsewhere", "/other", "model", "chat")
             .await
             .unwrap();
 
-        let list =
-            list_sessions_for_mode(&pool, Some("/ws"), false, Some("chat")).await.unwrap();
+        let list = list_sessions_for_mode(&pool, Some("/ws"), false, Some("chat"))
+            .await
+            .unwrap();
 
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].id, "in_ws");
@@ -630,7 +652,9 @@ mod tests {
         // The chat that is not about a folder has its own scope, and it is
         // reached by asking for the empty workspace.
         let (_temp, pool) = test_pool().await;
-        insert_session(&pool, "loose", "Hello", "", "model", "chat").await.unwrap();
+        insert_session(&pool, "loose", "Hello", "", "model", "chat")
+            .await
+            .unwrap();
         insert_session(&pool, "filed", "In a folder", "/ws", "model", "chat")
             .await
             .unwrap();

@@ -93,9 +93,15 @@ pub async fn init_pool(db_path: &Path) -> Result<SqlitePool, String> {
         .map_err(|error| format!("Could not open SQLite database: {error}"))?;
 
     // Tune SQLite for fast local reads and minimal disk fsync overhead.
-    let _ = sqlx::query("PRAGMA temp_store = MEMORY;").execute(&pool).await;
-    let _ = sqlx::query("PRAGMA mmap_size = 67108864;").execute(&pool).await;
-    let _ = sqlx::query("PRAGMA busy_timeout = 5000;").execute(&pool).await;
+    let _ = sqlx::query("PRAGMA temp_store = MEMORY;")
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query("PRAGMA mmap_size = 67108864;")
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query("PRAGMA busy_timeout = 5000;")
+        .execute(&pool)
+        .await;
 
     ensure_schema(&pool).await?;
     Ok(pool)
@@ -304,7 +310,10 @@ async fn agent_sessions_columns(pool: &SqlitePool) -> Result<Vec<String>, String
 
 /// True when `agent_sessions` already has the `archived` column.
 async fn agent_sessions_has_archived(pool: &SqlitePool) -> Result<bool, String> {
-    Ok(agent_sessions_columns(pool).await?.iter().any(|c| c == "archived"))
+    Ok(agent_sessions_columns(pool)
+        .await?
+        .iter()
+        .any(|c| c == "archived"))
 }
 
 /// True when `agent_sessions` already has the `archived_at` column.
@@ -317,7 +326,10 @@ async fn agent_sessions_has_archived_at(pool: &SqlitePool) -> Result<bool, Strin
 
 /// True when `agent_sessions` already has the `mode` column.
 async fn agent_sessions_has_mode(pool: &SqlitePool) -> Result<bool, String> {
-    Ok(agent_sessions_columns(pool).await?.iter().any(|c| c == "mode"))
+    Ok(agent_sessions_columns(pool)
+        .await?
+        .iter()
+        .any(|c| c == "mode"))
 }
 
 /// Remove any legacy pinned `Default Workspace` rows so only user-added folders appear.
@@ -774,7 +786,9 @@ mod tests {
         assert_eq!(list[2].name, "alpha");
 
         touch_workspace(&pool, &a.path).await.unwrap();
-        remove_workspace(&pool, &b.path, &default_dir).await.unwrap();
+        remove_workspace(&pool, &b.path, &default_dir)
+            .await
+            .unwrap();
         let list = list_workspaces(&pool, &default_dir).await.unwrap();
         assert_eq!(list.len(), 2);
         assert!(list[0].is_default);
@@ -788,12 +802,7 @@ mod tests {
         let default_dir = temp.path().join("default-ws");
         fs::create_dir_all(&default_dir).unwrap();
 
-        let result = remove_workspace(
-            &pool,
-            default_dir.to_str().unwrap(),
-            &default_dir,
-        )
-        .await;
+        let result = remove_workspace(&pool, default_dir.to_str().unwrap(), &default_dir).await;
         assert!(result.is_err());
     }
 

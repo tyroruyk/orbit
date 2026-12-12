@@ -251,7 +251,10 @@ fn build_units(conversation: &[Value]) -> Vec<Unit> {
     };
 
     for message in conversation.iter().skip(1) {
-        let role = message.get("role").and_then(Value::as_str).unwrap_or_default();
+        let role = message
+            .get("role")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
 
         match role {
             "tool" => {
@@ -359,10 +362,7 @@ fn cut_index(units: &[Unit]) -> Option<usize> {
 /// Returns `None` when there is nothing to drop. The result keeps the system
 /// prompt, a summary in its place, and the tail of the conversation — with the
 /// tail's messages untouched, which is what keeps the tool pairing valid.
-pub fn plan_compaction(
-    conversation: &[Value],
-    pins: &ContextPins,
-) -> Option<CompactionPlan> {
+pub fn plan_compaction(conversation: &[Value], pins: &ContextPins) -> Option<CompactionPlan> {
     if conversation.len() <= 2 {
         // Only a system prompt and the request: nothing to drop.
         return None;
@@ -419,7 +419,10 @@ fn render_compact_summary(dropped: &[&Value], pins: &ContextPins) -> String {
     let mut tool_calls: Vec<String> = Vec::new();
 
     for message in dropped {
-        let role = message.get("role").and_then(Value::as_str).unwrap_or_default();
+        let role = message
+            .get("role")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
         let content = message
             .get("content")
             .and_then(Value::as_str)
@@ -466,9 +469,7 @@ fn render_compact_summary(dropped: &[&Value], pins: &ContextPins) -> String {
                     .get("name")
                     .and_then(Value::as_str)
                     .unwrap_or("tool");
-                tool_calls.push(format!(
-                    "- {name} (output replaced by a placeholder)"
-                ));
+                tool_calls.push(format!("- {name} (output replaced by a placeholder)"));
             }
             _ => {}
         }
@@ -752,9 +753,8 @@ pub fn auto_compact_trace(
     });
 
     let summary = crate::agent::tools::summarize_tool_call("manage_context", &arguments);
-    let result = format!(
-        "Compacted {removed_messages} earlier messages, freeing ~{freed_tokens} tokens."
-    );
+    let result =
+        format!("Compacted {removed_messages} earlier messages, freeing ~{freed_tokens} tokens.");
 
     ToolExecutionTrace {
         id: auto_compact_trace_id(scope, round),
@@ -831,7 +831,11 @@ mod tests {
         let mut answered: Vec<String> = Vec::new();
 
         for message in conversation {
-            match message.get("role").and_then(Value::as_str).unwrap_or_default() {
+            match message
+                .get("role")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+            {
                 "assistant" => {
                     if let Some(calls) = message.get("tool_calls").and_then(Value::as_array) {
                         for call in calls {
@@ -869,12 +873,23 @@ mod tests {
         let policy = AutoCompactPolicy::default();
         assert!(!policy.enabled);
         assert_eq!(policy.threshold_percent, DEFAULT_THRESHOLD_PERCENT);
-        assert_eq!(policy.normalized().threshold_percent, DEFAULT_THRESHOLD_PERCENT);
+        assert_eq!(
+            policy.normalized().threshold_percent,
+            DEFAULT_THRESHOLD_PERCENT
+        );
     }
 
     #[test]
     fn normalized_clamps_the_threshold_into_range() {
-        for (input, expected) in [(0u8, 50u8), (49, 50), (50, 50), (75, 75), (95, 95), (96, 95), (200, 95)] {
+        for (input, expected) in [
+            (0u8, 50u8),
+            (49, 50),
+            (50, 50),
+            (75, 75),
+            (95, 95),
+            (96, 95),
+            (200, 95),
+        ] {
             let policy = AutoCompactPolicy {
                 enabled: true,
                 threshold_percent: input,
@@ -914,10 +929,12 @@ mod tests {
         assert_eq!(plan.conversation[0]["role"], "system");
         assert_eq!(plan.conversation[0]["content"], "sys");
         assert_eq!(plan.conversation[1]["role"], "user");
-        assert!(plan.conversation[1]["content"]
-            .as_str()
-            .unwrap()
-            .starts_with("[COMPACTED CONTEXT]"));
+        assert!(
+            plan.conversation[1]["content"]
+                .as_str()
+                .unwrap()
+                .starts_with("[COMPACTED CONTEXT]")
+        );
 
         let user_turns: Vec<String> = plan
             .conversation
@@ -987,7 +1004,10 @@ mod tests {
         let plan = plan_compaction(&conversation, &pins).expect("a plan should exist");
         assert!(plan.summary.contains("test_cmd"));
         assert!(plan.summary.contains("cargo test"));
-        assert_eq!(pin_map(&pins).get("test_cmd").map(String::as_str), Some("cargo test"));
+        assert_eq!(
+            pin_map(&pins).get("test_cmd").map(String::as_str),
+            Some("cargo test")
+        );
     }
 
     #[test]
@@ -1212,7 +1232,7 @@ mod tests {
         for scope in ["main", "main/worker"] {
             for round in 0..32 {
                 for index in 0..8 {
-                    for model_id in [None, Some("call_abc"), Some("call_1") ] {
+                    for model_id in [None, Some("call_abc"), Some("call_1")] {
                         let real = match model_id {
                             Some(id) => namespaced_call_id(scope, Some(id), round, index),
                             None => format!("{scope}/r{round}i{index}"),
@@ -1254,7 +1274,12 @@ mod tests {
 
     /// The id shape the real loop generates, mirrored here so the collision
     /// test does not depend on the loop module.
-    fn namespaced_call_id(scope: &str, model_id: Option<&str>, round: usize, index: usize) -> String {
+    fn namespaced_call_id(
+        scope: &str,
+        model_id: Option<&str>,
+        round: usize,
+        index: usize,
+    ) -> String {
         match model_id.map(str::trim).filter(|id| !id.is_empty()) {
             Some(id) => format!("{scope}/r{round}i{index}/{id}"),
             None => format!("{scope}/r{round}i{index}"),
@@ -1275,7 +1300,9 @@ mod tests {
             enabled: true,
             threshold_percent: 60,
         };
-        save_auto_compact(&pool, "/tmp/one", &policy).await.expect("save");
+        save_auto_compact(&pool, "/tmp/one", &policy)
+            .await
+            .expect("save");
         save_auto_compact(
             &pool,
             "/tmp/two",
@@ -1303,7 +1330,9 @@ mod tests {
     #[tokio::test]
     async fn an_unknown_workspace_gets_the_default_policy() {
         let pool = test_pool().await;
-        let loaded = load_auto_compact(&pool, "/tmp/unknown").await.expect("load");
+        let loaded = load_auto_compact(&pool, "/tmp/unknown")
+            .await
+            .expect("load");
         assert_eq!(loaded, AutoCompactPolicy::default());
         assert!(!loaded.enabled);
     }
@@ -1359,7 +1388,10 @@ mod tests {
 
         assert_eq!(saved.threshold_percent, MAX_THRESHOLD_PERCENT);
         assert_eq!(
-            load_auto_compact(&pool, "/tmp/one").await.expect("load").threshold_percent,
+            load_auto_compact(&pool, "/tmp/one")
+                .await
+                .expect("load")
+                .threshold_percent,
             MAX_THRESHOLD_PERCENT
         );
     }
@@ -1367,13 +1399,7 @@ mod tests {
     #[tokio::test]
     async fn a_blank_workspace_is_rejected() {
         let pool = test_pool().await;
-        let result = save_auto_compact(
-            &pool,
-            "   ",
-            &AutoCompactPolicy::default(),
-        )
-        .await;
+        let result = save_auto_compact(&pool, "   ", &AutoCompactPolicy::default()).await;
         assert!(result.is_err());
     }
 }
-

@@ -292,7 +292,11 @@ mod tests {
         let mut requested: Vec<String> = Vec::new();
         let mut answered: Vec<String> = Vec::new();
         for message in &conversation {
-            match message.get("role").and_then(Value::as_str).unwrap_or_default() {
+            match message
+                .get("role")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+            {
                 "assistant" => {
                     if let Some(calls) = message.get("tool_calls").and_then(Value::as_array) {
                         for call in calls {

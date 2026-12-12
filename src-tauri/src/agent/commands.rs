@@ -2,11 +2,11 @@
 
 use std::path::PathBuf;
 
+use crate::db::DbState;
 use serde::Serialize;
 use serde_json::{Value, json};
 use sqlx::SqlitePool;
 use tauri::ipc::Channel;
-use crate::db::DbState;
 
 use crate::agent::autocompact::{self, AutoCompactPolicy};
 use crate::agent::memory::{self, ProjectMemory};
@@ -127,7 +127,8 @@ pub async fn agent_chat(
     };
 
     if has_workspace
-        && let Ok(active_entries) = agent::playbook::list_active_entries(&pool, &workspace_key).await
+        && let Ok(active_entries) =
+            agent::playbook::list_active_entries(&pool, &workspace_key).await
         && let Some(playbook_block) = agent::playbook::format_active_playbook(&active_entries)
     {
         match &mut project_memory {
@@ -807,13 +808,8 @@ pub async fn search_agent_workspace(
 ) -> Result<Vec<crate::search::SearchHit>, String> {
     let pool = pool_for(&db);
     let resolved = Workspace::new(&PathBuf::from(workspace.trim()))?;
-    crate::search::search_workspace(
-        &pool,
-        &resolved.display_root(),
-        &query,
-        limit.unwrap_or(50),
-    )
-    .await
+    crate::search::search_workspace(&pool, &resolved.display_root(), &query, limit.unwrap_or(50))
+        .await
 }
 
 /// A digest of what is in an indexed workspace, for the Summary panel.
@@ -832,9 +828,7 @@ pub async fn summarize_agent_index(
 /// ORBIT links the system SQLite rather than bundling its own, so a platform
 /// without FTS5 would otherwise fail every search with a raw SQL error.
 #[tauri::command]
-pub async fn get_agent_search_capability(
-    db: tauri::State<'_, DbState>,
-) -> Result<bool, String> {
+pub async fn get_agent_search_capability(db: tauri::State<'_, DbState>) -> Result<bool, String> {
     let pool = pool_for(&db);
     Ok(crate::search::fts5_available(&pool).await)
 }

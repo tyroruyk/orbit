@@ -87,7 +87,10 @@ fn to_openai_message(message: &Value) -> Value {
         }
         for img in images {
             if let Some(raw) = img.as_str() {
-                let url = if raw.starts_with("data:") || raw.starts_with("http://") || raw.starts_with("https://") {
+                let url = if raw.starts_with("data:")
+                    || raw.starts_with("http://")
+                    || raw.starts_with("https://")
+                {
                     raw.to_string()
                 } else {
                     format!("data:image/png;base64,{raw}")

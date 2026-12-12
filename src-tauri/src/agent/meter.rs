@@ -60,7 +60,9 @@ impl MeterSnapshot {
         );
 
         let rounds_left = self.max_rounds.saturating_sub(self.round);
-        if self.context_percent >= LOW_BUDGET_CONTEXT_PERCENT && rounds_left <= LOW_BUDGET_ROUNDS_LEFT {
+        if self.context_percent >= LOW_BUDGET_CONTEXT_PERCENT
+            && rounds_left <= LOW_BUDGET_ROUNDS_LEFT
+        {
             line.push_str(" | LOW_BUDGET: wrap up and summarize now");
         } else if self.context_percent >= LOW_BUDGET_CONTEXT_PERCENT {
             line.push_str(" | HIGH_CONTEXT: avoid large file reads");
@@ -103,8 +105,11 @@ impl TurnMeter {
             ((estimated_tokens.saturating_mul(100)) / self.context_limit).min(100) as u8
         };
 
-        let rounds_left = self.max_rounds.saturating_sub(round_index.saturating_add(1));
-        let low_budget = context_percent >= LOW_BUDGET_CONTEXT_PERCENT || rounds_left <= LOW_BUDGET_ROUNDS_LEFT;
+        let rounds_left = self
+            .max_rounds
+            .saturating_sub(round_index.saturating_add(1));
+        let low_budget =
+            context_percent >= LOW_BUDGET_CONTEXT_PERCENT || rounds_left <= LOW_BUDGET_ROUNDS_LEFT;
 
         MeterSnapshot {
             round: round_index.saturating_add(1),
@@ -201,11 +206,7 @@ mod tests {
         let meter = TurnMeter::new(25, 16_384);
 
         // Plenty of context and plenty of rounds left.
-        let roomy = meter.snapshot(
-            0,
-            &[json!({ "role": "system", "content": "short" })],
-            0,
-        );
+        let roomy = meter.snapshot(0, &[json!({ "role": "system", "content": "short" })], 0);
         assert!(!roomy.low_budget);
 
         // The context is nearly full.
@@ -217,11 +218,7 @@ mod tests {
         assert!(heavy.low_budget);
 
         // The rounds are nearly spent.
-        let late = meter.snapshot(
-            23,
-            &[json!({ "role": "system", "content": "short" })],
-            0,
-        );
+        let late = meter.snapshot(23, &[json!({ "role": "system", "content": "short" })], 0);
         assert!(late.low_budget);
     }
 

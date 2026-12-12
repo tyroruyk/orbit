@@ -437,18 +437,16 @@ pub async fn ensure_code_graph_stats(
             // stays on it because sqlx needs the async pool.
             let ws_clone = workspace.to_path_buf();
             let changed_for_parse = changed.clone();
-            let parsed = tokio::task::spawn_blocking(move || {
-                parse_files(&ws_clone, &changed_for_parse)
-            })
-            .await
-            .map_err(|error| format!("Code graph parse task failed: {error}"))?;
+            let parsed =
+                tokio::task::spawn_blocking(move || parse_files(&ws_clone, &changed_for_parse))
+                    .await
+                    .map_err(|error| format!("Code graph parse task failed: {error}"))?;
 
             let scope_clone = scope_id.clone();
-            let reparsed = tokio::task::spawn_blocking(move || {
-                assemble_graph(&scope_clone, &parsed)
-            })
-            .await
-            .map_err(|error| format!("Code graph assemble task failed: {error}"))?;
+            let reparsed =
+                tokio::task::spawn_blocking(move || assemble_graph(&scope_clone, &parsed))
+                    .await
+                    .map_err(|error| format!("Code graph assemble task failed: {error}"))?;
 
             persist_graph_incremental(
                 pool,
@@ -1213,10 +1211,10 @@ async fn persist_graph_incremental(
     // Edges can point at symbols in files that were not re-parsed. Keep the
     // edges whose endpoints we know about, and let the ones that reference an
     // unchanged file be re-derived from the stored nodes on the next full build.
-    graph
-        .edges
-        .retain(|edge| changed_rels.contains(&file_of_node_key(&edge.source_key))
-            || changed_rels.contains(&file_of_node_key(&edge.target_key)));
+    graph.edges.retain(|edge| {
+        changed_rels.contains(&file_of_node_key(&edge.source_key))
+            || changed_rels.contains(&file_of_node_key(&edge.target_key))
+    });
 
     insert_graph_rows(&mut tx, scope_id, &graph).await?;
 
@@ -1253,19 +1251,19 @@ async fn persist_graph_incremental(
     }
 
     // Recount from the stored rows so the totals stay correct.
-    let file_count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM code_nodes WHERE scope_id = $1 AND kind = 'file'",
+    let file_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM code_nodes WHERE scope_id = $1 AND kind = 'file'")
+            .bind(scope_id)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap_or(0);
+    let symbol_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM code_nodes WHERE scope_id = $1 AND kind != 'file'",
     )
     .bind(scope_id)
     .fetch_one(&mut *tx)
     .await
     .unwrap_or(0);
-    let symbol_count: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM code_nodes WHERE scope_id = $1 AND kind != 'file'")
-            .bind(scope_id)
-            .fetch_one(&mut *tx)
-            .await
-            .unwrap_or(0);
 
     sqlx::query(
         r#"
@@ -1316,13 +1314,12 @@ async fn detect_changed_files(
 ) -> Result<(Vec<PathBuf>, Vec<String>), String> {
     let files = collect_source_files(workspace);
 
-    let rows = sqlx::query(
-        "SELECT file_path, fingerprint FROM code_file_state WHERE scope_id = $1",
-    )
-    .bind(scope_id)
-    .fetch_all(pool)
-    .await
-    .map_err(|error| error.to_string())?;
+    let rows =
+        sqlx::query("SELECT file_path, fingerprint FROM code_file_state WHERE scope_id = $1")
+            .bind(scope_id)
+            .fetch_all(pool)
+            .await
+            .map_err(|error| error.to_string())?;
 
     let mut known: HashMap<String, String> = HashMap::with_capacity(rows.len());
     for row in rows {
@@ -1947,7 +1944,9 @@ mod tests {
             .unwrap();
         ensure_code_graph_schema(&pool).await.unwrap();
 
-        let first = ensure_code_graph_stats(&pool, workspace, false).await.unwrap();
+        let first = ensure_code_graph_stats(&pool, workspace, false)
+            .await
+            .unwrap();
         assert!(first.0 >= 1, "the workspace has at least one file");
         assert!(first.1 >= 1, "the workspace has at least one symbol");
 
@@ -1970,17 +1969,15 @@ mod tests {
             "fn main() { helper(); }\nfn helper() {}\n",
         )
         .unwrap();
-        std::fs::write(
-            workspace.join("src/other.rs"),
-            "fn other() {}\n",
-        )
-        .unwrap();
+        std::fs::write(workspace.join("src/other.rs"), "fn other() {}\n").unwrap();
 
         let pool = crate::db::init_pool(&temp.path().join("orbit.db"))
             .await
             .unwrap();
         ensure_code_graph_schema(&pool).await.unwrap();
-        ensure_code_graph_stats(&pool, workspace, false).await.unwrap();
+        ensure_code_graph_stats(&pool, workspace, false)
+            .await
+            .unwrap();
 
         let scope_id = scope_id_for(workspace);
 
@@ -2015,7 +2012,9 @@ mod tests {
             .await
             .unwrap();
         ensure_code_graph_schema(&pool).await.unwrap();
-        ensure_code_graph_stats(&pool, workspace, false).await.unwrap();
+        ensure_code_graph_stats(&pool, workspace, false)
+            .await
+            .unwrap();
 
         std::fs::remove_file(workspace.join("src/gone.rs")).unwrap();
 

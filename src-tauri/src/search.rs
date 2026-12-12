@@ -84,8 +84,8 @@ impl FileKind {
         match extension.to_ascii_lowercase().as_str() {
             "md" | "markdown" | "mdx" => Self::Markdown,
             "txt" | "log" | "rst" | "org" | "adoc" | "tex" => Self::Text,
-            "rs" | "ts" | "tsx" | "js" | "jsx" | "py" | "go" | "rb" | "java" | "kt" | "c"
-            | "h" | "cc" | "cpp" | "hpp" | "cs" | "swift" | "php" | "sh" | "bash" | "zsh" | "sql"
+            "rs" | "ts" | "tsx" | "js" | "jsx" | "py" | "go" | "rb" | "java" | "kt" | "c" | "h"
+            | "cc" | "cpp" | "hpp" | "cs" | "swift" | "php" | "sh" | "bash" | "zsh" | "sql"
             | "html" | "css" | "scss" | "vue" | "svelte" => Self::Code,
             "pdf" => Self::Pdf,
             "docx" | "doc" | "xlsx" | "xls" | "pptx" | "ppt" | "rtf" | "odt" | "ods" | "odp" => {
@@ -184,8 +184,7 @@ pub async fn fts5_available(pool: &SqlitePool) -> bool {
 }
 
 /// A human-readable explanation of why search is unavailable.
-pub const FTS5_UNAVAILABLE: &str =
-    "This SQLite build has no FTS5 support, so workspace search is unavailable. \
+pub const FTS5_UNAVAILABLE: &str = "This SQLite build has no FTS5 support, so workspace search is unavailable. \
      Install an SQLite with FTS5 enabled (macOS and most Linux distributions ship one) \
      and restart ORBIT.";
 
@@ -388,9 +387,7 @@ pub fn extract_text(path: &Path) -> Option<String> {
     let kind = FileKind::from_extension(&extension);
 
     let text = match kind {
-        FileKind::Text | FileKind::Markdown | FileKind::Code => {
-            fs::read_to_string(path).ok()?
-        }
+        FileKind::Text | FileKind::Markdown | FileKind::Code => fs::read_to_string(path).ok()?,
         FileKind::Pdf | FileKind::Office | FileKind::Image => {
             match extraction::extract_file(path, &extension, metadata.len()) {
                 Ok(Some(extracted)) => extracted.text,
@@ -509,20 +506,21 @@ pub async fn index_workspace(
         .await
         .map_err(|error| error.to_string())?;
 
-        sqlx::query(
-            "INSERT INTO workspace_files_fts (path, name, content) VALUES ($1, $2, $3)",
-        )
-        .bind(&relative)
-        .bind(&name)
-        .bind(content.as_deref().unwrap_or_default())
-        .execute(&mut *transaction)
-        .await
-        .map_err(|error| error.to_string())?;
+        sqlx::query("INSERT INTO workspace_files_fts (path, name, content) VALUES ($1, $2, $3)")
+            .bind(&relative)
+            .bind(&name)
+            .bind(content.as_deref().unwrap_or_default())
+            .execute(&mut *transaction)
+            .await
+            .map_err(|error| error.to_string())?;
 
         indexed += 1;
     }
 
-    transaction.commit().await.map_err(|error| error.to_string())?;
+    transaction
+        .commit()
+        .await
+        .map_err(|error| error.to_string())?;
 
     Ok(IndexSummary {
         workspace: workspace.to_string(),
@@ -608,9 +606,7 @@ fn classify_match(name: &str, excerpt: Option<&str>, query: &str) -> MatchType {
     let lowered_excerpt = excerpt.unwrap_or_default().to_lowercase();
 
     let name_hit = terms.iter().any(|term| lowered_name.contains(term));
-    let content_hit = terms
-        .iter()
-        .any(|term| lowered_excerpt.contains(term));
+    let content_hit = terms.iter().any(|term| lowered_excerpt.contains(term));
 
     match (name_hit, content_hit) {
         (true, true) => MatchType::Both,
@@ -809,16 +805,16 @@ mod tests {
 
     #[test]
     fn non_latin_scripts_are_preserved() {
-        assert_eq!(
-            build_match_query("বাংলা").as_deref(),
-            Some("\"বাংলা\"*")
-        );
+        assert_eq!(build_match_query("বাংলা").as_deref(), Some("\"বাংলা\"*"));
         assert_eq!(build_match_query("日本語").as_deref(), Some("\"日本語\"*"));
     }
 
     #[test]
     fn the_term_count_is_capped() {
-        let many = (0..20).map(|index| format!("w{index}")).collect::<Vec<_>>().join(" ");
+        let many = (0..20)
+            .map(|index| format!("w{index}"))
+            .collect::<Vec<_>>()
+            .join(" ");
         let expression = build_match_query(&many).unwrap_or_default();
         assert_eq!(expression.split(' ').count(), MAX_QUERY_TERMS);
         assert!(expression.starts_with("\"w0\"*"));
@@ -856,7 +852,9 @@ mod tests {
 
         index_workspace(&pool, "/ws", &root).await.unwrap();
 
-        let hits = search_workspace(&pool, "/ws", "chemistry", 10).await.unwrap();
+        let hits = search_workspace(&pool, "/ws", "chemistry", 10)
+            .await
+            .unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].name, "chemistry.md");
     }
@@ -929,7 +927,10 @@ mod tests {
 
         // A raw query would raise "fts5: syntax error".
         let hits = search_workspace(&pool, "/ws", "\"(", 10).await.unwrap();
-        assert!(hits.is_empty(), "a broken query should return nothing, not error");
+        assert!(
+            hits.is_empty(),
+            "a broken query should return nothing, not error"
+        );
     }
 
     #[tokio::test]
@@ -941,7 +942,12 @@ mod tests {
 
         index_workspace(&pool, "/ws", &root).await.unwrap();
 
-        assert!(search_workspace(&pool, "/ws", "  ", 10).await.unwrap().is_empty());
+        assert!(
+            search_workspace(&pool, "/ws", "  ", 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[tokio::test]
@@ -954,7 +960,9 @@ mod tests {
 
         index_workspace(&pool, "/ws", &root).await.unwrap();
 
-        let hits = search_workspace(&pool, "/ws", "kubernetes", 10).await.unwrap();
+        let hits = search_workspace(&pool, "/ws", "kubernetes", 10)
+            .await
+            .unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].match_type, MatchType::Filename);
     }
@@ -964,11 +972,17 @@ mod tests {
         let (temp, pool) = test_pool().await;
         let root = temp.path().join("ws");
         fs::create_dir_all(&root).unwrap();
-        fs::write(root.join("kubernetes.md"), "notes about kubernetes clusters").unwrap();
+        fs::write(
+            root.join("kubernetes.md"),
+            "notes about kubernetes clusters",
+        )
+        .unwrap();
 
         index_workspace(&pool, "/ws", &root).await.unwrap();
 
-        let hits = search_workspace(&pool, "/ws", "kubernetes", 10).await.unwrap();
+        let hits = search_workspace(&pool, "/ws", "kubernetes", 10)
+            .await
+            .unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].match_type, MatchType::Both);
     }
@@ -1047,7 +1061,13 @@ mod tests {
         fs::write(root.join("first.md"), "silicon").unwrap();
 
         index_workspace(&pool, "/ws", &root).await.unwrap();
-        assert_eq!(search_workspace(&pool, "/ws", "silicon", 10).await.unwrap().len(), 1);
+        assert_eq!(
+            search_workspace(&pool, "/ws", "silicon", 10)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
 
         // The file is removed and the workspace is indexed again.
         fs::remove_file(root.join("first.md")).unwrap();
@@ -1055,11 +1075,17 @@ mod tests {
         index_workspace(&pool, "/ws", &root).await.unwrap();
 
         assert!(
-            search_workspace(&pool, "/ws", "silicon", 10).await.unwrap().is_empty(),
+            search_workspace(&pool, "/ws", "silicon", 10)
+                .await
+                .unwrap()
+                .is_empty(),
             "the stale index should have been replaced"
         );
         assert_eq!(
-            search_workspace(&pool, "/ws", "germanium", 10).await.unwrap().len(),
+            search_workspace(&pool, "/ws", "germanium", 10)
+                .await
+                .unwrap()
+                .len(),
             1
         );
     }

@@ -1145,8 +1145,7 @@ fn compact_if_over_threshold(
     round: usize,
     context_limit: usize,
 ) {
-    let outcome =
-        autocompact::try_auto_compact(conversation, pins, policy, state, context_limit);
+    let outcome = autocompact::try_auto_compact(conversation, pins, policy, state, context_limit);
 
     let autocompact::CompactionOutcome::Compacted {
         removed_messages,
@@ -1683,7 +1682,7 @@ async fn run_probe_approaches(
             },
             agent_scope: format!("{}/probe-{}", context.agent_scope, index + 1),
             auto_compact: context.auto_compact,
-        pool: context.pool,
+            pool: context.pool,
         };
 
         let outcome = run_loop(

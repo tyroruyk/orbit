@@ -1877,11 +1877,8 @@ mod tests {
             });
 
             let started = std::time::Instant::now();
-            let result = run_command_cancellable(
-                &workspace,
-                &json!({ "command": "sleep 10" }),
-                Some(&flag),
-            );
+            let result =
+                run_command_cancellable(&workspace, &json!({ "command": "sleep 10" }), Some(&flag));
 
             assert!(result.is_err());
             assert!(result.unwrap_err().contains("cancelled"));

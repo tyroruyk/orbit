@@ -3,9 +3,9 @@
 pub mod agent;
 pub mod code_graph;
 pub mod db;
+pub mod extraction;
 pub mod providers;
 pub mod search;
-pub mod extraction;
 mod window_state;
 
 use std::path::PathBuf;

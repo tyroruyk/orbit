@@ -140,7 +140,10 @@ pub fn score_request(request: &ThinkingRequest<'_>) -> ThinkingScore {
 
     // An explicit request to reason. Checked first because it is the user
     // stating their intent directly, which outranks every heuristic.
-    if EXPLICIT_REASONING.iter().any(|needle| lowered.contains(needle)) {
+    if EXPLICIT_REASONING
+        .iter()
+        .any(|needle| lowered.contains(needle))
+    {
         explicit = true;
         score += 5;
     }
@@ -310,7 +313,10 @@ mod tests {
         let policy = ThinkingPolicy::Fixed {
             level: ThinkingLevel::High,
         };
-        assert_eq!(policy.decide(&request("what is 2 + 2")), ThinkingLevel::High);
+        assert_eq!(
+            policy.decide(&request("what is 2 + 2")),
+            ThinkingLevel::High
+        );
     }
 
     #[test]
@@ -336,7 +342,10 @@ mod tests {
     #[test]
     fn a_short_factual_question_does_not_pay_for_reasoning() {
         assert_eq!(auto_level("what does parseConfig do?"), ThinkingLevel::Off);
-        assert_eq!(auto_level("where is the config loader?"), ThinkingLevel::Off);
+        assert_eq!(
+            auto_level("where is the config loader?"),
+            ThinkingLevel::Off
+        );
     }
 
     #[test]
@@ -358,7 +367,10 @@ mod tests {
             "implement the parser and then update the docs and then add a test",
         ))
         .score;
-        assert!(multi > single, "multi-step ({multi}) should outscore single ({single})");
+        assert!(
+            multi > single,
+            "multi-step ({multi}) should outscore single ({single})"
+        );
     }
 
     #[test]
@@ -441,8 +453,7 @@ mod tests {
         // drifts from it, the policy silently falls back to the default and
         // the user's choice is lost — so this is pinned by a test rather than
         // by inspection.
-        let auto: ThinkingPolicy =
-            serde_json::from_str(r#"{"kind":"auto"}"#).expect("auto policy");
+        let auto: ThinkingPolicy = serde_json::from_str(r#"{"kind":"auto"}"#).expect("auto policy");
         assert_eq!(auto, ThinkingPolicy::Auto);
 
         let fixed: ThinkingPolicy =
