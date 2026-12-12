@@ -7,6 +7,7 @@ import {
   Loader2,
 } from "lucide-react";
 import { bottomScrollTop, isNearBottom } from "../../lib/agentScroll";
+import { isFolderOverviewRequest } from "../../lib/chatIntent";
 import type { AgentModel } from "../../lib/externalProvider";
 import { SLASH_COMMANDS, parseSlashCommand } from "../../lib/slashCommands";
 import type { ThinkingPolicy } from "../../lib/thinking";
@@ -174,6 +175,7 @@ export default function HarnessConsole({
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [input, setInput] = useState("");
   const [attachments, setAttachments] = useState<ChatAttachment[]>([]);
+  const [strictFolder, setStrictFolder] = useState(false);
   const [isStreaming, setIsStreaming] = useState(false);
   const [isStopping, setIsStopping] = useState(false);
   const [meter, setMeter] = useState<MeterSnapshot | null>(null);
@@ -260,9 +262,11 @@ export default function HarnessConsole({
     appendContent,
     appendThinking,
     upsertTool,
+    setSources,
     contentRef: streamContentRef,
     thinkingRef: streamThinkingRef,
     toolsRef: streamToolsRef,
+    sourcesRef: streamSourcesRef,
     endTurn,
     restoreTail,
   } = useAgentStream({
@@ -810,6 +814,9 @@ export default function HarnessConsole({
           case "meterUpdate":
             setMeter(event.meter);
             break;
+          case "sources":
+            setSources(event.sources);
+            break;
         }
       };
 
@@ -824,6 +831,15 @@ export default function HarnessConsole({
             ...(m.images && m.images.length > 0 ? { images: m.images } : {}),
           }));
 
+        const priorUserMessages = nextHistory
+          .slice(0, -1)
+          .filter((m) => m.role === "user")
+          .map((m) => m.content);
+        const overviewRequested =
+          mode === "chat" &&
+          Boolean(workspace?.path) &&
+          isFolderOverviewRequest(trimmed, priorUserMessages);
+
         const response = await invoke<AgentChatResponse>("agent_chat", {
           requestId: reqId,
           sessionId: currentSessionId,
@@ -835,6 +851,9 @@ export default function HarnessConsole({
           thinkingPolicy,
           commandMode,
           harnessProfile,
+          mode,
+          strictFolder: mode === "chat" ? strictFolder : false,
+          overviewRequested,
           onEvent: channel,
         });
 
@@ -844,6 +863,12 @@ export default function HarnessConsole({
           response.toolCalls.length > 0
             ? response.toolCalls
             : streamToolsRef.current;
+        const finalSources =
+          response.sources && response.sources.length > 0
+            ? response.sources
+            : streamSourcesRef.current.length > 0
+            ? [...streamSourcesRef.current]
+            : undefined;
 
         hadWorkspaceMutation = finalTools.some(
           (t) =>
@@ -866,11 +891,12 @@ export default function HarnessConsole({
 
         if (reloaded && reloaded.length > 0) {
           const mapped = reloaded.map(storedToChat);
-          // Preserve inline thinking on the latest assistant message for immediate inspection.
-          if (finalThinking && mapped.length > 0) {
+          // Preserve inline thinking & retrieved folder sources on the latest assistant message.
+          if ((finalThinking || finalSources) && mapped.length > 0) {
             const last = mapped[mapped.length - 1];
             if (last.role === "assistant") {
-              last.thinking = finalThinking;
+              if (finalThinking) last.thinking = finalThinking;
+              if (finalSources) last.sources = finalSources;
             }
           }
           if (response.cancelled && !finalContent && finalTools.length === 0) {
@@ -902,6 +928,7 @@ export default function HarnessConsole({
               : finalContent,
             thinking: finalThinking || undefined,
             toolCalls: finalTools.length > 0 ? finalTools : undefined,
+            sources: finalSources,
             model: selectedModelKey,
           };
           if (stillViewing) {
@@ -1089,6 +1116,16 @@ export default function HarnessConsole({
                 onRequestUndo={
                   msg.role === "user" ? (target) => setUndoTarget(target) : undefined
                 }
+                onOpenSource={
+                  workspace
+                    ? (path) => {
+                        void invoke("open_workspace_file", {
+                          workspace: workspace.path,
+                          path,
+                        }).catch(() => {});
+                      }
+                    : undefined
+                }
               />
             ))}
             {visibleStreamingMsg && (
@@ -1097,6 +1134,16 @@ export default function HarnessConsole({
                 isStreaming
                 animate
                 sessionModel={session?.model}
+                onOpenSource={
+                  workspace
+                    ? (path) => {
+                        void invoke("open_workspace_file", {
+                          workspace: workspace.path,
+                          path,
+                        }).catch(() => {});
+                      }
+                    : undefined
+                }
               />
             )}
             {pendingApprovals.map((approval) => (
@@ -1136,6 +1183,9 @@ export default function HarnessConsole({
           harnessProfile={harnessProfile}
           commandMode={commandMode}
           thinkingPolicy={thinkingPolicy}
+          hasWorkspace={Boolean(workspace)}
+          strictFolder={strictFolder}
+          onToggleStrictFolder={() => setStrictFolder((v) => !v)}
           onSelectModel={onSelectModel}
           onSelectProfile={onSelectProfile}
           onSelectThinkingPolicy={onSelectThinkingPolicy}

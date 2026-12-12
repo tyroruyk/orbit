@@ -264,6 +264,73 @@ pub fn tool_definitions() -> Vec<Value> {
     ]
 }
 
+/// Tool definitions exposed in Chat mode (read-only utility tools + optional folder search).
+pub fn chat_tool_definitions(has_workspace: bool) -> Vec<Value> {
+    let mut defs = vec![
+        json!({
+            "type": "function",
+            "function": {
+                "name": "calculate_math",
+                "description": "Evaluate an arithmetic expression accurately (+, -, *, /, ^, parentheses, sqrt, abs, sin, cos, tan, ln, log, pi, e).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "expression": { "type": "string", "description": "The math expression to evaluate, e.g. '(12.5 * 4) + sqrt(81)'." }
+                    },
+                    "required": ["expression"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "convert_units",
+                "description": "Convert a numeric value between common units of length, mass/weight, temperature, data size, or time.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "value": { "type": "number", "description": "The numeric value to convert." },
+                        "from": { "type": "string", "description": "Source unit (e.g. 'km', 'mi', 'c', 'f', 'kg', 'lb', 'mb', 'gb', 'h', 'min')." },
+                        "to": { "type": "string", "description": "Target unit." }
+                    },
+                    "required": ["value", "from", "to"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "get_current_datetime",
+                "description": "Return the current local and UTC date and time.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {}
+                }
+            }
+        }),
+    ];
+
+    if has_workspace {
+        defs.push(json!({
+            "type": "function",
+            "function": {
+                "name": "search_workspace",
+                "description": "Search the attached folder's indexed files (including Markdown, PDFs, DOCX, code, and text) for additional relevant excerpts.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "query": { "type": "string", "description": "Keywords or phrase to search for." },
+                        "limit": { "type": "integer", "description": "Maximum number of hits to return (default 8)." }
+                    },
+                    "required": ["query"]
+                }
+            }
+        }));
+    }
+
+    defs
+}
+
 /// The names of every tool, used to validate model-proposed calls.
 pub fn is_registered_tool(name: &str) -> bool {
     matches!(
@@ -284,6 +351,9 @@ pub fn is_registered_tool(name: &str) -> bool {
             | "delegate"
             | "manage_context"
             | "probe_approaches"
+            | "calculate_math"
+            | "convert_units"
+            | "get_current_datetime"
     )
 }
 
@@ -320,6 +390,9 @@ pub fn summarize_tool_call(name: &str, arguments: &Value) -> String {
         "delegate" => format!("Delegate to {}", text("agent")),
         "manage_context" => format!("Context: {}", text("action")),
         "probe_approaches" => format!("Probe: {}", text("task")),
+        "calculate_math" => format!("Calculate {}", text("expression")),
+        "convert_units" => format!("Convert {} -> {}", text("from"), text("to")),
+        "get_current_datetime" => "Get current date & time".into(),
         _ => name.to_string(),
     }
 }
@@ -358,8 +431,94 @@ pub fn execute_tool(
         "run_command" => run_command(workspace, arguments),
         "write_file" => write_file(workspace, arguments),
         "edit_file" => edit_file(workspace, arguments),
+        "calculate_math" => execute_calculate_math(arguments),
+        "convert_units" => execute_convert_units(arguments),
+        "get_current_datetime" => execute_get_current_datetime(),
         _ => Err(format!("Unknown tool '{name}'.")),
     }
+}
+
+fn execute_calculate_math(arguments: &Value) -> Result<ToolOutcome, String> {
+    let expr = arguments
+        .get("expression")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "Missing 'expression' argument.".to_string())?;
+
+    let result = crate::chat_rag::evaluate_math(expr)?;
+    let formatted = if (result - result.round()).abs() < 1e-12 && result.abs() < 1e15 {
+        format!("{}", result.round() as i64)
+    } else {
+        format!("{result:.10}")
+            .trim_end_matches('0')
+            .trim_end_matches('.')
+            .to_string()
+    };
+
+    Ok(ToolOutcome {
+        content_for_model: format!("{expr} = {formatted}"),
+        ui_result: formatted,
+    })
+}
+
+fn execute_convert_units(arguments: &Value) -> Result<ToolOutcome, String> {
+    let value = arguments
+        .get("value")
+        .and_then(|v| v.as_f64())
+        .ok_or_else(|| "Missing numeric 'value' argument.".to_string())?;
+    let from = arguments
+        .get("from")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "Missing 'from' unit.".to_string())?;
+    let to = arguments
+        .get("to")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "Missing 'to' unit.".to_string())?;
+
+    let result = crate::chat_rag::convert_units(value, from, to)?;
+    let formatted = format!("{result:.6}")
+        .trim_end_matches('0')
+        .trim_end_matches('.')
+        .to_string();
+    let text = format!("{value} {from} = {formatted} {to}");
+
+    Ok(ToolOutcome {
+        content_for_model: text.clone(),
+        ui_result: text,
+    })
+}
+
+fn execute_get_current_datetime() -> Result<ToolOutcome, String> {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|e| e.to_string())?
+        .as_secs() as i64;
+
+    // Civil date from days since 1970-01-01 (Howard Hinnant's algorithm).
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    let hour = rem / 3600;
+    let minute = (rem % 3600) / 60;
+    let second = rem % 60;
+
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+
+    let iso = format!("{year:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}Z");
+    Ok(ToolOutcome {
+        content_for_model: format!("Current UTC date/time: {iso}"),
+        ui_result: iso,
+    })
 }
 
 /* -------------------------------------------------------------------------- */

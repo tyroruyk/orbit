@@ -87,6 +87,13 @@ export type ChatAttachment = {
   mimeType: string;
 };
 
+export type ChatSource = {
+  path: string;
+  name: string;
+  excerpt: string;
+  matchType: string;
+};
+
 export type ChatMessage = {
   id: string;
   dbId?: number;
@@ -94,6 +101,7 @@ export type ChatMessage = {
   content: string;
   thinking?: string;
   toolCalls?: ToolExecutionTrace[];
+  sources?: ChatSource[];
   images?: string[];
   isError?: boolean;
   /**
@@ -171,13 +179,15 @@ export type AgentEvent =
       operation: string;
       diff: string;
     }
-  | { kind: "meterUpdate"; meter: MeterSnapshot };
+  | { kind: "meterUpdate"; meter: MeterSnapshot }
+  | { kind: "sources"; sources: ChatSource[] };
 
 export type AgentChatResponse = {
   content: string;
   thinking: string;
   toolCalls: ToolExecutionTrace[];
   cancelled: boolean;
+  sources?: ChatSource[];
   graphSummary?: {
     fileCount: number;
     symbolCount: number;

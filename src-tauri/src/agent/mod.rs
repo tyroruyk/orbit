@@ -179,6 +179,10 @@ pub enum AgentEvent {
     MeterUpdate {
         meter: meter::MeterSnapshot,
     },
+    /// Retrieved folder sources for a Chat mode turn.
+    Sources {
+        sources: Vec<crate::chat_rag::ChatSource>,
+    },
 }
 
 /// A message in an agent conversation.
@@ -219,6 +223,16 @@ pub struct AgentChatResponse {
     pub cancelled: bool,
     /// A summary of the code graph that grounded the answer.
     pub graph_summary: Option<GraphSummary>,
+    /// Retrieved folder sources cited in a Chat mode answer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sources: Option<Vec<crate::chat_rag::ChatSource>>,
+}
+
+/// Optional Chat-mode configuration passed to `run_agent_turn`.
+#[derive(Debug, Clone)]
+pub struct ChatModeContext {
+    pub system_prompt: String,
+    pub has_workspace: bool,
 }
 
 /// A short description of the code graph used for a turn.
@@ -616,6 +630,7 @@ pub async fn run_agent_turn(
     cancelled: Option<&CancelToken>,
     request_id: u64,
     session_id: &str,
+    chat_mode: Option<ChatModeContext>,
 ) -> Result<AgentChatResponse, String> {
     let model = model.trim().to_string();
     if model.is_empty() {
@@ -632,7 +647,9 @@ pub async fn run_agent_turn(
     let agents = subagents::load_agents(workspace.root());
     let resolved_profile = harness_profile.resolve(provider_id);
 
-    let system_prompt = if enable_tools {
+    let system_prompt = if let Some(ref chat_ctx) = chat_mode {
+        chat_ctx.system_prompt.clone()
+    } else if enable_tools {
         build_system_prompt_for_profile(
             resolved_profile,
             &workspace.display_root(),
@@ -654,10 +671,28 @@ pub async fn run_agent_turn(
         conversation.push(message.to_json());
     }
 
-    let tool_definitions = if enable_tools {
-        resolved_profile.filter_tools(tools::tool_definitions())
+    let (tool_definitions, allowed_chat_tools) = if let Some(ref chat_ctx) = chat_mode {
+        if enable_tools {
+            let defs = tools::chat_tool_definitions(chat_ctx.has_workspace);
+            let mut allowed = vec![
+                "calculate_math".to_string(),
+                "convert_units".to_string(),
+                "get_current_datetime".to_string(),
+            ];
+            if chat_ctx.has_workspace {
+                allowed.push("search_workspace".to_string());
+            }
+            (defs, Some(allowed))
+        } else {
+            (Vec::new(), Some(Vec::new()))
+        }
+    } else if enable_tools {
+        (
+            resolved_profile.filter_tools(tools::tool_definitions()),
+            None,
+        )
     } else {
-        Vec::new()
+        (Vec::new(), None)
     };
 
     let mut loop_state = LoopState {
@@ -677,7 +712,7 @@ pub async fn run_agent_turn(
         permissions,
         agents: &agents,
         on_event,
-        allowed_tools: None,
+        allowed_tools: allowed_chat_tools.as_deref(),
         approval_channel: None,
         cancelled,
         request_id,
@@ -711,6 +746,7 @@ pub async fn run_agent_turn(
         tool_calls: loop_state.tool_calls,
         cancelled: is_cancelled(cancelled),
         graph_summary,
+        sources: None,
     })
 }
 

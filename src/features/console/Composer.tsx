@@ -43,6 +43,9 @@ type ComposerProps = {
   harnessProfile: HarnessProfile;
   commandMode: CommandMode;
   thinkingPolicy: ThinkingPolicy;
+  hasWorkspace?: boolean;
+  strictFolder?: boolean;
+  onToggleStrictFolder?: () => void;
   onSelectModel: (key: string) => void;
   onSelectProfile: (profile: HarnessProfile) => void;
   onSelectThinkingPolicy: (policy: ThinkingPolicy) => void;
@@ -101,6 +104,9 @@ const Composer = memo(function Composer({
   harnessProfile,
   commandMode,
   thinkingPolicy,
+  hasWorkspace = false,
+  strictFolder = false,
+  onToggleStrictFolder,
   onSelectModel,
   onSelectProfile,
   onSelectThinkingPolicy,
@@ -385,6 +391,24 @@ const Composer = memo(function Composer({
                   <span>{COMMAND_MODE_LABEL[commandMode]}</span>
                 </button>
               </>
+            )}
+
+            {mode === "chat" && hasWorkspace && onToggleStrictFolder && (
+              <button
+                type="button"
+                className={`composer-mode-btn ${strictFolder ? "is-active" : ""}`}
+                onClick={onToggleStrictFolder}
+                title={
+                  strictFolder
+                    ? "Strict folder mode ON — answer only from files in this folder"
+                    : "Strict folder mode OFF — prefer folder files, allow general knowledge"
+                }
+                aria-pressed={strictFolder}
+                disabled={disabled}
+              >
+                <Shield size={12} />
+                <span>Strict folder</span>
+              </button>
             )}
 
             <CustomSelect

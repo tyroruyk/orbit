@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
-import type { ChatMessage, ToolExecutionTrace } from "../../lib/types";
+import type { ChatMessage, ChatSource, ToolExecutionTrace } from "../../lib/types";
 
 /**
  * The streaming reply that renders below the transcript.
@@ -31,6 +31,8 @@ type UseAgentStreamResult = {
   appendThinking: (text: string) => void;
   /** Add or update a tool trace on the reply. */
   upsertTool: (call: ToolExecutionTrace) => void;
+  /** Attach retrieved folder sources to the reply. */
+  setSources: (sources: ChatSource[]) => void;
   /**
    * The content accumulated so far, for the final message.
    *
@@ -40,6 +42,7 @@ type UseAgentStreamResult = {
   contentRef: React.MutableRefObject<string>;
   thinkingRef: React.MutableRefObject<string>;
   toolsRef: React.MutableRefObject<ToolExecutionTrace[]>;
+  sourcesRef: React.MutableRefObject<ChatSource[]>;
   /** Clear the tail and stop any pending flush. */
   endTurn: () => void;
   /**
@@ -70,6 +73,7 @@ export function useAgentStream(options: UseAgentStreamOptions = {}): UseAgentStr
   const contentRef = useRef("");
   const thinkingRef = useRef("");
   const toolsRef = useRef<ToolExecutionTrace[]>([]);
+  const sourcesRef = useRef<ChatSource[]>([]);
   const frameRef = useRef<number | null>(null);
   const onTailRef = useRef(onTail);
 
@@ -86,6 +90,7 @@ export function useAgentStream(options: UseAgentStreamOptions = {}): UseAgentStr
       content: contentRef.current,
       thinking: thinkingRef.current,
       toolCalls: toolsRef.current.length > 0 ? [...toolsRef.current] : undefined,
+      sources: sourcesRef.current.length > 0 ? [...sourcesRef.current] : undefined,
       streaming: true,
     };
     setStreamingMsg(tail);
@@ -111,6 +116,7 @@ export function useAgentStream(options: UseAgentStreamOptions = {}): UseAgentStr
     contentRef.current = "";
     thinkingRef.current = "";
     toolsRef.current = [];
+    sourcesRef.current = [];
     if (frameRef.current !== null) {
       window.cancelAnimationFrame(frameRef.current);
       frameRef.current = null;
@@ -151,6 +157,14 @@ export function useAgentStream(options: UseAgentStreamOptions = {}): UseAgentStr
     [schedulePublish]
   );
 
+  const setSources = useCallback(
+    (sources: ChatSource[]) => {
+      sourcesRef.current = sources;
+      schedulePublish();
+    },
+    [schedulePublish]
+  );
+
   const endTurn = useCallback(() => {
     if (frameRef.current !== null) {
       window.cancelAnimationFrame(frameRef.current);
@@ -167,6 +181,7 @@ export function useAgentStream(options: UseAgentStreamOptions = {}): UseAgentStr
     contentRef.current = tail.content;
     thinkingRef.current = tail.thinking ?? "";
     toolsRef.current = tail.toolCalls ? [...tail.toolCalls] : [];
+    sourcesRef.current = tail.sources ? [...tail.sources] : [];
     setStreamingMsg(tail);
   }, []);
 
@@ -176,9 +191,11 @@ export function useAgentStream(options: UseAgentStreamOptions = {}): UseAgentStr
     appendContent,
     appendThinking,
     upsertTool,
+    setSources,
     contentRef,
     thinkingRef,
     toolsRef,
+    sourcesRef,
     endTurn,
     restoreTail,
   };

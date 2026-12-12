@@ -1710,6 +1710,69 @@ kbd {
   transition: opacity 0.14s;
 }
 
+/* Retrieved folder source citations under a Chat mode answer. */
+.msg-sources {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+  margin-top: 4px;
+}
+
+.msg-sources-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 7px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg-2);
+  color: var(--text-2);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 0.12s, border-color 0.12s, color 0.12s;
+}
+
+.msg-sources-toggle:hover {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--text-0);
+}
+
+.msg-sources-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.msg-source-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--bg-2);
+  color: var(--text-1);
+  font-size: 11.5px;
+  line-height: 1.5;
+  cursor: pointer;
+  transition: background 0.12s, border-color 0.12s, color 0.12s;
+}
+
+.msg-source-chip:hover {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--text-0);
+}
+
+.composer-mode-btn.is-active {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--text-0);
+}
+
 /* The model badge sits at the far right of the action row, so the copy
    control stays on the left and the answer's provenance reads last. */
 .msg-model-badge {
@@ -1857,10 +1920,9 @@ kbd {
   text-transform: uppercase;
 }
 
-/* The assistant speaks in a full-width column; prose keeps a comfortable
-   measure so lines stay readable on wide displays. */
+/* The assistant speaks in the full width of the console column. */
 .msg-row-assistant .msg-markdown {
-  max-width: 78ch;
+  max-width: 100%;
 }
 
 .msg-system {
@@ -1922,6 +1984,46 @@ kbd {
 .msg-markdown ul,
 .msg-markdown ol {
   padding-left: 20px;
+}
+
+.msg-markdown details {
+  margin: 12px 0;
+  padding: 8px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg-2);
+}
+
+.msg-markdown summary {
+  cursor: pointer;
+  font-weight: 500;
+  color: var(--text-0);
+  user-select: none;
+}
+
+.msg-markdown details[open] > summary {
+  margin-bottom: 8px;
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--border);
+}
+
+.msg-markdown .katex,
+.msg-markdown .katex * {
+  box-sizing: content-box;
+}
+
+.msg-markdown .katex {
+  line-height: 1.2;
+  word-break: normal;
+}
+
+.msg-markdown .katex-display {
+  max-width: 100%;
+  margin: 0.85em 0;
+  padding: 0.25em 0;
+  text-align: center;
+  overflow-x: auto;
+  overflow-y: hidden;
 }
 
 .inline-code {

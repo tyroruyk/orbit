@@ -1,6 +1,10 @@
 import { memo, useCallback, useState } from "react";
 import ReactMarkdown from "react-markdown";
+import rehypeKatex from "rehype-katex";
+import rehypeRaw from "rehype-raw";
 import remarkGfm from "remark-gfm";
+import remarkMath from "remark-math";
+import "katex/dist/katex.min.css";
 import {
   AlertCircle,
   Brain,
@@ -8,6 +12,7 @@ import {
   ChevronDown,
   ChevronRight,
   Copy,
+  FileText,
   RotateCcw,
 } from "lucide-react";
 import AgentCodeBlock from "../../components/AgentCodeBlock";
@@ -85,7 +90,28 @@ const ToolCallCard = memo(function ToolCallCard({ trace }: ToolCallCardProps) {
   );
 });
 
-const MARKDOWN_PLUGINS = [remarkGfm];
+const MARKDOWN_PLUGINS = [remarkGfm, remarkMath];
+const REHYPE_PLUGINS = [rehypeRaw, rehypeKatex];
+
+/**
+ * Normalize LaTeX `\[...\]` and `\(...\)` delimiters to `$$...$$` and `$...$`
+ * outside fenced code blocks and inline code spans so `remark-math` parses them.
+ */
+function normalizeLatexDelimiters(markdown: string): string {
+  // Split on fenced code blocks (```...```) and inline code (`...`) to leave code untouched.
+  const segments = markdown.split(/(```[\s\S]*?```|`[^`\n]+`)/g);
+  return segments
+    .map((segment, index) => {
+      if (index % 2 === 1) return segment;
+      return segment
+        .replace(
+          /\\\[([\s\S]*?)\\\]/g,
+          (_m, expr: string) => `\n$$\n${expr.trim()}\n$$\n`
+        )
+        .replace(/\\\(([\s\S]*?)\\\)/g, (_m, expr: string) => `$${expr}$`);
+    })
+    .join("");
+}
 
 const MARKDOWN_COMPONENTS = {
   code({
@@ -119,9 +145,10 @@ const MarkdownBody = memo(function MarkdownBody({
     <div className="msg-markdown">
       <ReactMarkdown
         remarkPlugins={MARKDOWN_PLUGINS}
+        rehypePlugins={REHYPE_PLUGINS}
         components={MARKDOWN_COMPONENTS}
       >
-        {content}
+        {normalizeLatexDelimiters(content)}
       </ReactMarkdown>
     </div>
   );
@@ -158,11 +185,56 @@ const ThinkingBlock = memo(function ThinkingBlock({
   );
 });
 
+/** Isolated collapsible sources disclosure, collapsed by default. */
+const SourcesBlock = memo(function SourcesBlock({
+  sources,
+  onOpenSource,
+}: {
+  sources: NonNullable<ChatMessage["sources"]>;
+  onOpenSource?: (path: string) => void;
+}) {
+  const [open, setOpen] = useState(false);
+
+  return (
+    <div className="msg-sources" aria-label="Retrieved folder sources">
+      <button
+        type="button"
+        className="msg-sources-toggle"
+        onClick={() => setOpen((v) => !v)}
+        aria-expanded={open}
+      >
+        <FileText size={12} />
+        <span>
+          {sources.length === 1 ? "1 source" : `${sources.length} sources`}
+        </span>
+        {open ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+      </button>
+      {open && (
+        <div className="msg-sources-list">
+          {sources.map((src, idx) => (
+            <button
+              key={`${src.path}-${idx}`}
+              type="button"
+              className="msg-source-chip"
+              onClick={() => onOpenSource?.(src.path)}
+              title={`${src.path}${src.matchType ? ` (${src.matchType})` : ""}`}
+            >
+              <FileText size={11} />
+              <span>{src.name || src.path}</span>
+            </button>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+});
+
 type MessageItemProps = {
   message: ChatMessage;
   isStreaming?: boolean;
   canUndo?: boolean;
   onRequestUndo?: (message: ChatMessage) => void;
+  onOpenSource?: (path: string) => void;
   /**
    * Whether the row settles in when it appears.
    *
@@ -187,6 +259,7 @@ const MessageItem = memo(function MessageItem({
   isStreaming = false,
   canUndo = false,
   onRequestUndo,
+  onOpenSource,
   animate = false,
   sessionModel = null,
 }: MessageItemProps) {
@@ -317,6 +390,10 @@ const MessageItem = memo(function MessageItem({
           <span>Thinking...</span>
         </div>
       ) : null}
+
+      {message.sources && message.sources.length > 0 && (
+        <SourcesBlock sources={message.sources} onOpenSource={onOpenSource} />
+      )}
 
       {hasContent && (
         <div className="msg-assistant-actions">

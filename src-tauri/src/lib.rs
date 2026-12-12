@@ -1,6 +1,7 @@
 //! ORBIT — A local-first, offline-capable Agent Harness & Private Workspace.
 
 pub mod agent;
+pub mod chat_rag;
 pub mod code_graph;
 pub mod db;
 pub mod extraction;

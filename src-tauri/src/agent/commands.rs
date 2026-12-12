@@ -75,6 +75,9 @@ pub async fn agent_chat(
     thinking_policy: Option<agent::thinking::ThinkingPolicy>,
     command_mode: Option<CommandMode>,
     harness_profile: Option<agent::HarnessProfile>,
+    mode: Option<String>,
+    strict_folder: Option<bool>,
+    overview_requested: Option<bool>,
     on_event: Channel<AgentEvent>,
 ) -> Result<agent::AgentChatResponse, String> {
     let pool = pool_for(&db);
@@ -95,8 +98,12 @@ pub async fn agent_chat(
         Workspace::new(&db.default_workspace)?
     };
 
-    // Load the graph so the agent can query it.
-    let graph = if has_workspace {
+    let is_chat_mode = mode.as_deref() == Some("chat");
+    let strict_folder = strict_folder.unwrap_or(false);
+    let overview_requested = overview_requested.unwrap_or(false);
+
+    // Load the graph so the agent can query it (Code mode only).
+    let graph = if has_workspace && !is_chat_mode {
         code_graph::load_code_graph(&pool, &code_graph::scope_id_for(resolved.root()))
             .await
             .unwrap_or(None)
@@ -104,7 +111,9 @@ pub async fn agent_chat(
         None
     };
 
-    let enable_tools = if has_workspace {
+    let enable_tools = if is_chat_mode {
+        enable_tools.unwrap_or(true)
+    } else if has_workspace {
         enable_tools.unwrap_or(true)
     } else {
         false
@@ -189,6 +198,66 @@ pub async fn agent_chat(
         running.insert(request_id, session_id.trim().to_string());
     }
 
+    // In Chat mode with an attached folder, retrieve relevant file excerpts
+    // from the FTS5 index before calling the model and stream the citations.
+    let mut retrieved_sources: Option<Vec<crate::chat_rag::ChatSource>> = None;
+    let chat_mode_ctx = if is_chat_mode {
+        let retrieval = if has_workspace {
+            let user_msgs: Vec<String> = messages
+                .iter()
+                .filter(|m| m.role == "user")
+                .map(|m| m.content.clone())
+                .collect();
+            let question = user_msgs.last().cloned().unwrap_or_default();
+            let prior: Vec<String> = if user_msgs.len() > 1 {
+                let start = user_msgs.len().saturating_sub(3);
+                user_msgs[start..user_msgs.len() - 1].to_vec()
+            } else {
+                Vec::new()
+            };
+            let ret = crate::chat_rag::retrieve_folder_context(
+                &pool,
+                resolved.root(),
+                &workspace_key,
+                &question,
+                &prior,
+                overview_requested,
+            )
+            .await;
+            if !ret.sources.is_empty() {
+                let _ = on_event.send(AgentEvent::Sources {
+                    sources: ret.sources.clone(),
+                });
+                retrieved_sources = Some(ret.sources.clone());
+            }
+            Some(ret)
+        } else {
+            None
+        };
+
+        let folder_name = if has_workspace {
+            resolved
+                .root()
+                .file_name()
+                .and_then(|n| n.to_str())
+                .or(Some(workspace_key.as_str()))
+        } else {
+            None
+        };
+
+        let system_prompt = crate::chat_rag::build_chat_system_prompt(
+            folder_name,
+            retrieval.as_ref(),
+            strict_folder && has_workspace,
+        );
+        Some(agent::ChatModeContext {
+            system_prompt,
+            has_workspace,
+        })
+    } else {
+        None
+    };
+
     let turn_cancelled = cancelled.clone();
     let handle = tauri::async_runtime::spawn(async move {
         agent::run_agent_turn(
@@ -210,6 +279,7 @@ pub async fn agent_chat(
             Some(&turn_cancelled),
             request_id,
             &inner_session_id,
+            chat_mode_ctx,
         )
         .await
     });
@@ -226,7 +296,13 @@ pub async fn agent_chat(
         running.remove(&request_id);
     }
 
-    let result = joined.map_err(|error| format!("The agent turn ended unexpectedly: {error}"))?;
+    let mut result =
+        joined.map_err(|error| format!("The agent turn ended unexpectedly: {error}"))?;
+    if let Ok(ref mut response) = result
+        && retrieved_sources.is_some()
+    {
+        response.sources = retrieved_sources;
+    }
 
     // Persist the turn so the session survives a restart. Skip persisting an
     // empty cancelled assistant message so stopping early does not leave ghost

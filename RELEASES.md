@@ -6,6 +6,19 @@ All notable changes and features in **ORBIT** are documented in this file.
 
 ---
 
+## v0.2.2
+
+### Highlights
+- **Folder-Backed RAG in Chat Mode**: When a folder is attached in Chat mode, ORBIT automatically ensures the folder's FTS5 index is built and retrieves relevant file excerpts before calling the model, injecting grounded context into the prompt.
+- **Strict Folder Mode**: Added a **Strict folder** toggle in the Chat composer when a folder is attached, instructing the model to answer only from retrieved folder files and `search_workspace` results rather than outside knowledge.
+- **Folder Overview Intent Detection**: High-level summary questions (e.g. *"summarize this folder"*, *"what's in these files"*) automatically trigger overview retrieval with a folder file manifest and representative excerpts.
+- **Collapsible Source Citations**: Assistant answers in Chat mode now include a collapsed-by-default **Sources** disclosure (`N sources`) that expands into clickable file chips to open cited files directly.
+- **Read-Only Chat Utility Tools**: Chat mode now exposes `calculate_math`, `convert_units`, and `get_current_datetime` (plus `search_workspace` when a folder is attached), keeping Chat mode safe and read-only.
+- **LaTeX Math & HTML Disclosure Rendering**: Added `remark-math`, `rehype-katex`, and `rehype-raw` support in message Markdown — with centered `$$...$$` display math, `\[...\]` / `\(...\)` delimiter normalization, KaTeX fraction layout fixes, and styled `<details>` / `<summary>` blocks.
+- **Full-Width Generated Text**: Removed the `78ch` cap on assistant prose so generated answers span the full width of the console column cleanly.
+
+---
+
 ## v0.2.1
 
 ### Highlights
