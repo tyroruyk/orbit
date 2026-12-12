@@ -1,8 +1,9 @@
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { ArrowLeft, ExternalLink, RefreshCw, Trash2 } from "lucide-react";
+import { ArrowLeft, Download, ExternalLink, RefreshCw, Trash2 } from "lucide-react";
 import ExternalApiSettings from "../../components/ExternalApiSettings";
+import type { UpdaterState } from "../../components/UpdateBanner";
 import type { ExternalProviderConfig } from "../../lib/externalProvider";
 import type {
   AppMode,
@@ -24,6 +25,7 @@ type SettingsPageProps = {
    * user came from rather than a fixed label.
    */
   mode: AppMode;
+  updater: UpdaterState;
   onFontScaleChange: (scale: number) => void;
   onHarnessProfileChange: (profile: HarnessProfile) => void;
   onCommandModeChange: (mode: CommandMode) => void;
@@ -83,6 +85,7 @@ export default function SettingsPage({
   commandMode,
   externalProviders,
   mode,
+  updater,
   onFontScaleChange,
   onHarnessProfileChange,
   onCommandModeChange,
@@ -153,6 +156,7 @@ export default function SettingsPage({
           <a href="#settings-harness">Harness</a>
           <a href="#settings-providers">Providers</a>
           <a href="#settings-storage">Storage</a>
+          <a href="#settings-updates">Updates</a>
         </nav>
       </header>
 
@@ -424,9 +428,121 @@ export default function SettingsPage({
             )}
           </section>
 
+          {/* 5. Software Updates */}
+          <section id="settings-updates" className="settings-section">
+            <div className="settings-section-head">
+              <h2>Updates</h2>
+              <p>
+                Signed updates are published via GitHub Releases and checked
+                automatically on startup.
+              </p>
+            </div>
+
+            <div className="settings-row">
+              <div className="settings-row-label">
+                <strong>
+                  ORBIT v{updater.currentVersion ?? "0.2.3"}
+                </strong>
+                <span>
+                  {updater.status === "checking"
+                    ? "Checking for updates…"
+                    : updater.status === "up-to-date"
+                      ? "You're on the latest version."
+                      : updater.status === "available"
+                        ? `Version v${updater.version ?? ""} is available.`
+                        : updater.status === "downloading"
+                          ? updater.progress !== null
+                            ? `Downloading v${updater.version ?? ""}… ${updater.progress}%`
+                            : `Downloading v${updater.version ?? ""}…`
+                          : updater.status === "ready"
+                            ? `Version v${updater.version ?? ""} is ready to install.`
+                            : updater.status === "error"
+                              ? updater.error || "Could not check for updates."
+                              : "Automatic update checks run on startup."}
+                </span>
+              </div>
+
+              <div className="settings-row-control">
+                {updater.status === "available" && (
+                  <button
+                    type="button"
+                    className="primary-button"
+                    onClick={() => void updater.installUpdate()}
+                  >
+                    <Download size={13} />
+                    Update now
+                  </button>
+                )}
+
+                {updater.status === "ready" && (
+                  <button
+                    type="button"
+                    className="primary-button"
+                    onClick={() => void updater.restartApp()}
+                  >
+                    <RefreshCw size={13} />
+                    Restart to update
+                  </button>
+                )}
+
+                {updater.status !== "ready" && (
+                  <button
+                    type="button"
+                    className="secondary-button"
+                    disabled={
+                      updater.status === "checking" ||
+                      updater.status === "downloading"
+                    }
+                    onClick={() => void updater.checkForUpdate(true)}
+                  >
+                    <RefreshCw
+                      size={13}
+                      className={updater.status === "checking" ? "spin" : ""}
+                    />
+                    {updater.status === "checking"
+                      ? "Checking…"
+                      : updater.status === "downloading"
+                        ? "Downloading…"
+                        : "Check for updates"}
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {updater.status === "downloading" && (
+              <div className="settings-update-progress">
+                <div className="update-banner-progress-track">
+                  <div
+                    className="update-banner-progress-fill"
+                    style={{ width: `${updater.progress ?? 100}%` }}
+                  />
+                </div>
+                <span className="update-banner-progress-label">
+                  {updater.progress !== null
+                    ? `${updater.progress}%`
+                    : "Downloading…"}
+                </span>
+              </div>
+            )}
+
+            {updater.notes &&
+              (updater.status === "available" ||
+                updater.status === "ready") && (
+                <div className="settings-update-notes">
+                  <div className="settings-update-notes-label">
+                    Release notes · v{updater.version}
+                  </div>
+                  <p>{updater.notes}</p>
+                </div>
+              )}
+          </section>
+
           {/* Quiet Footer */}
           <footer className="settings-footer">
-            <span>ORBIT Harness · v0.2.3 · Local-first private workspace</span>
+            <span>
+              ORBIT Harness · v{updater.currentVersion ?? "0.2.3"} · Local-first
+              private workspace
+            </span>
             <button
               type="button"
               className="settings-link-btn"

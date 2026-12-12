@@ -992,6 +992,7 @@ export default function App() {
               commandMode={commandMode}
               externalProviders={externalProviders}
               mode={mode}
+              updater={updater}
               onFontScaleChange={setFontScale}
               onHarnessProfileChange={handleSelectProfile}
               onCommandModeChange={handleCommandModeChange}
