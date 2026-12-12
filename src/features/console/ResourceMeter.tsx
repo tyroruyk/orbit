@@ -16,6 +16,11 @@ function formatElapsed(ms: number): string {
   return `${mins}m ${rem}s`;
 }
 
+function formatTokens(tokens: number): string {
+  if (tokens >= 1000) return `${(tokens / 1000).toFixed(1)}k`;
+  return `${tokens}`;
+}
+
 const ResourceMeter = memo(function ResourceMeter({
   meter,
   isStreaming,
@@ -38,14 +43,20 @@ const ResourceMeter = memo(function ResourceMeter({
       </div>
 
       <div className="meter-item meter-context">
-        <span>Context {pct}%</span>
-        <div className="meter-bar">
-          <div
-            className="meter-bar-fill"
-            style={{ width: `${pct}%` }}
-            data-warn={pct >= 75}
-          />
-        </div>
+        {meter.contextLimit > 0 ? (
+          <>
+            <span>Context {pct}%</span>
+            <div className="meter-bar">
+              <div
+                className="meter-bar-fill"
+                style={{ width: `${pct}%` }}
+                data-warn={pct >= 75}
+              />
+            </div>
+          </>
+        ) : (
+          <span>~{formatTokens(meter.estimatedTokens)} tok</span>
+        )}
       </div>
 
       <div className="meter-item">

@@ -87,9 +87,7 @@ pub struct AutoCompactPolicy {
 impl Default for AutoCompactPolicy {
     fn default() -> Self {
         Self {
-            // Off by default: silently changing what the model sees is
-            // surprising, and the setting is opt-in.
-            enabled: false,
+            enabled: true,
             threshold_percent: DEFAULT_THRESHOLD_PERCENT,
         }
     }
@@ -869,9 +867,9 @@ mod tests {
     }
 
     #[test]
-    fn policy_defaults_to_off_with_a_clamped_threshold() {
+    fn policy_defaults_to_on_with_a_clamped_threshold() {
         let policy = AutoCompactPolicy::default();
-        assert!(!policy.enabled);
+        assert!(policy.enabled);
         assert_eq!(policy.threshold_percent, DEFAULT_THRESHOLD_PERCENT);
         assert_eq!(
             policy.normalized().threshold_percent,
@@ -1055,7 +1053,10 @@ mod tests {
         let mut conversation = conversation_with_two_rounds();
         let pins = ContextPins::default();
         let mut state = AutoCompactState::default();
-        let policy = AutoCompactPolicy::default();
+        let policy = AutoCompactPolicy {
+            enabled: false,
+            ..AutoCompactPolicy::default()
+        };
 
         let outcome = try_auto_compact(&mut conversation, &pins, &policy, &mut state, 1_000);
         assert_eq!(
@@ -1334,7 +1335,7 @@ mod tests {
             .await
             .expect("load");
         assert_eq!(loaded, AutoCompactPolicy::default());
-        assert!(!loaded.enabled);
+        assert!(loaded.enabled);
     }
 
     #[tokio::test]

@@ -1,4 +1,4 @@
-import { memo, useCallback, useState } from "react";
+import { memo, useCallback, useMemo, useState } from "react";
 import ReactMarkdown from "react-markdown";
 import rehypeKatex from "rehype-katex";
 import rehypeRaw from "rehype-raw";
@@ -12,10 +12,17 @@ import {
   ChevronDown,
   ChevronRight,
   Copy,
+  FileDiff,
   FileText,
+  Play,
   RotateCcw,
 } from "lucide-react";
 import AgentCodeBlock from "../../components/AgentCodeBlock";
+import {
+  collectFileEdits,
+  hasRoundLimitNotice,
+  type FileEditSummary,
+} from "../../lib/diff";
 import { formatModelLabel, formatModelTitle } from "../../lib/modelLabel";
 import type { ChatMessage, ToolExecutionTrace } from "../../lib/types";
 
@@ -201,6 +208,121 @@ const ThinkingBlock = memo(function ThinkingBlock({
   );
 });
 
+/** Single edited file row inside the Edited Files box: collapsed by default, expands to show edited lines. */
+const FileEditCard = memo(function FileEditCard({
+  edit,
+}: {
+  edit: FileEditSummary;
+}) {
+  const [expanded, setExpanded] = useState(false);
+
+  return (
+    <div
+      className={`file-edit-row ${edit.hasError ? "file-edit-row-error" : ""} ${
+        edit.isRunning ? "file-edit-row-running" : ""
+      }`}
+    >
+      <button
+        type="button"
+        className="file-edit-header"
+        onClick={() => setExpanded((v) => !v)}
+        aria-expanded={expanded}
+      >
+        <span className="tool-card-chevron">
+          {expanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+        </span>
+        <span className="file-edit-path" title={edit.path}>
+          {edit.path}
+        </span>
+        <span className="file-edit-stats">
+          <span className="file-edit-added">+{edit.added}</span>
+          <span className="file-edit-removed">-{edit.removed}</span>
+        </span>
+      </button>
+
+      {expanded && (
+        <div className="file-edit-body">
+          {edit.hunks.length > 0 ? (
+            <div className="file-edit-diff" role="region" aria-label={`Changes in ${edit.path}`}>
+              {edit.hunks.map((hunk, hunkIdx) => {
+                const oldBase = hunk.oldStart ?? 1;
+                const newBase = hunk.newStart ?? 1;
+                return (
+                  <div key={hunkIdx} className="file-edit-hunk">
+                    {hunkIdx > 0 && (
+                      <div className="file-edit-line agent-diff-meta">
+                        <span className="file-edit-ln" aria-hidden="true" />
+                        <span className="file-edit-sign" aria-hidden="true" />
+                        <span className="file-edit-code">···</span>
+                      </div>
+                    )}
+                    {hunk.removed.map((line, lineIdx) => (
+                      <div
+                        key={`r-${hunkIdx}-${lineIdx}`}
+                        className="file-edit-line agent-diff-del"
+                      >
+                        <span className="file-edit-ln">
+                          {oldBase + lineIdx}
+                        </span>
+                        <span className="file-edit-sign">-</span>
+                        <span className="file-edit-code">{line || " "}</span>
+                      </div>
+                    ))}
+                    {hunk.added.map((line, lineIdx) => (
+                      <div
+                        key={`a-${hunkIdx}-${lineIdx}`}
+                        className="file-edit-line agent-diff-add"
+                      >
+                        <span className="file-edit-ln">
+                          {newBase + lineIdx}
+                        </span>
+                        <span className="file-edit-sign">+</span>
+                        <span className="file-edit-code">{line || " "}</span>
+                      </div>
+                    ))}
+                  </div>
+                );
+              })}
+            </div>
+          ) : (
+            <div className="file-edit-empty">No line changes recorded.</div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+});
+
+/** Boxed summary of files edited in this turn, rendered directly above the Copy button. */
+const EditedFilesBlock = memo(function EditedFilesBlock({
+  edits,
+}: {
+  edits: FileEditSummary[];
+}) {
+  const totalAdded = edits.reduce((sum, item) => sum + item.added, 0);
+  const totalRemoved = edits.reduce((sum, item) => sum + item.removed, 0);
+
+  return (
+    <div className="edited-files-box" aria-label="Edited files">
+      <div className="edited-files-box-head">
+        <FileDiff size={13} className="file-edit-icon" />
+        <span className="edited-files-box-title">
+          {edits.length === 1 ? "1 file edited" : `${edits.length} files edited`}
+        </span>
+        <span className="file-edit-stats">
+          <span className="file-edit-added">+{totalAdded}</span>
+          <span className="file-edit-removed">-{totalRemoved}</span>
+        </span>
+      </div>
+      <div className="edited-files-list">
+        {edits.map((edit) => (
+          <FileEditCard key={edit.path} edit={edit} />
+        ))}
+      </div>
+    </div>
+  );
+});
+
 /** Isolated collapsible sources disclosure, collapsed by default. */
 const SourcesBlock = memo(function SourcesBlock({
   sources,
@@ -251,6 +373,7 @@ type MessageItemProps = {
   canUndo?: boolean;
   onRequestUndo?: (message: ChatMessage) => void;
   onOpenSource?: (path: string) => void;
+  onContinue?: () => void;
   /**
    * Whether the row settles in when it appears.
    *
@@ -276,6 +399,7 @@ const MessageItem = memo(function MessageItem({
   canUndo = false,
   onRequestUndo,
   onOpenSource,
+  onContinue,
   animate = false,
   sessionModel = null,
 }: MessageItemProps) {
@@ -290,6 +414,22 @@ const MessageItem = memo(function MessageItem({
       // Clipboard unavailable.
     }
   }, [message.content]);
+
+  const fileEdits = useMemo(
+    () =>
+      message.toolCalls && message.toolCalls.length > 0
+        ? collectFileEdits(message.toolCalls)
+        : [],
+    [message.toolCalls]
+  );
+
+  const visibleToolCalls = useMemo(
+    () =>
+      message.toolCalls
+        ? message.toolCalls.filter((trace) => trace.name !== "file_diff")
+        : [],
+    [message.toolCalls]
+  );
 
   if (message.role === "system") {
     return (
@@ -385,9 +525,9 @@ const MessageItem = memo(function MessageItem({
         />
       )}
 
-      {message.toolCalls && message.toolCalls.length > 0 && (
+      {visibleToolCalls.length > 0 && (
         <div className="tool-calls-stack">
-          {message.toolCalls.map((trace) => (
+          {visibleToolCalls.map((trace) => (
             <ToolCallCard key={trace.id} trace={trace} />
           ))}
         </div>
@@ -407,9 +547,27 @@ const MessageItem = memo(function MessageItem({
         </div>
       ) : null}
 
+      {hasContent &&
+        !isStreaming &&
+        onContinue &&
+        hasRoundLimitNotice(message.content) && (
+          <div className="msg-continue-row">
+            <button
+              type="button"
+              className="msg-continue-btn"
+              onClick={onContinue}
+            >
+              <Play size={12} />
+              <span>Continue</span>
+            </button>
+          </div>
+        )}
+
       {message.sources && message.sources.length > 0 && (
         <SourcesBlock sources={message.sources} onOpenSource={onOpenSource} />
       )}
+
+      {fileEdits.length > 0 && <EditedFilesBlock edits={fileEdits} />}
 
       {hasContent && (
         <div className="msg-assistant-actions">

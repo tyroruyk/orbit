@@ -88,36 +88,155 @@ export type FileEditSummary = {
   removed: number;
   isRunning: boolean;
   hasError: boolean;
-  hunks: { removed: string[]; added: string[] }[];
+  hunks: {
+    removed: string[];
+    added: string[];
+    oldStart?: number;
+    newStart?: number;
+  }[];
 };
 
-function countLines(text: string): number {
-  if (!text) return 0;
-  return text.split("\n").length;
+function trimUnchangedContext(
+  oldLines: string[],
+  newLines: string[]
+): { removed: string[]; added: string[]; leadingUnchanged: number } {
+  let start = 0;
+  while (
+    start < oldLines.length &&
+    start < newLines.length &&
+    oldLines[start] === newLines[start]
+  ) {
+    start += 1;
+  }
+
+  let oldEnd = oldLines.length;
+  let newEnd = newLines.length;
+  while (
+    oldEnd > start &&
+    newEnd > start &&
+    oldLines[oldEnd - 1] === newLines[newEnd - 1]
+  ) {
+    oldEnd -= 1;
+    newEnd -= 1;
+  }
+
+  return {
+    removed: oldLines.slice(start, oldEnd),
+    added: newLines.slice(start, newEnd),
+    leadingUnchanged: start,
+  };
 }
 
 /**
- * Aggregate `edit_file` and `write_file` tool traces by file path, with
- * approximate added/removed line counts so the UI can show which files are
- * being edited even while the tool activity sandbox is collapsed.
+ * Extract heredoc file writes from a shell command (e.g. `cat << 'EOF' > path`
+ * or `cat > path << 'EOF'`) as a fallback for turns where `file_diff` traces
+ * were not captured (such as historical transcripts or non-git folders).
+ */
+function extractShellHeredocWrites(
+  command: string
+): { path: string; content: string }[] {
+  const results: { path: string; content: string }[] = [];
+  if (!command || !command.includes("<<")) return results;
+
+  const lines = command.split("\n");
+  for (let i = 0; i < lines.length; i += 1) {
+    const header = lines[i];
+    // Match `cat << 'EOF' > path`, `cat > path << 'EOF'`, `tee path << 'EOF'`
+    const redirectFirst = header.match(
+      /(?:^|[;&|]\s*)(?:cat\s+>\s*|tee\s+)(["']?[^\s"'<>|;&]+["']?)\s*<<-?\s*["']?([A-Za-z0-9_]+)["']?/
+    );
+    const heredocFirst = header.match(
+      /(?:^|[;&|]\s*)cat\s*<<-?\s*["']?([A-Za-z0-9_]+)["']?\s*>\s*(["']?[^\s"'<>|;&]+["']?)/
+    );
+
+    let targetPath = "";
+    let marker = "";
+    if (redirectFirst) {
+      targetPath = redirectFirst[1].replace(/^["']|["']$/g, "").trim();
+      marker = redirectFirst[2];
+    } else if (heredocFirst) {
+      marker = heredocFirst[1];
+      targetPath = heredocFirst[2].replace(/^["']|["']$/g, "").trim();
+    }
+
+    if (!targetPath || !marker || targetPath.startsWith("/dev/")) continue;
+
+    const body: string[] = [];
+    let closed = false;
+    for (let j = i + 1; j < lines.length; j += 1) {
+      if (lines[j].trim() === marker) {
+        i = j;
+        closed = true;
+        break;
+      }
+      body.push(lines[j]);
+    }
+    if (closed) {
+      results.push({
+        path: targetPath.replace(/^\.\//, ""),
+        content: body.join("\n"),
+      });
+    }
+  }
+
+  return results;
+}
+
+/**
+ * Aggregate `edit_file`, `write_file`, `file_diff`, and fallback shell heredoc
+ * writes by file path, with added/removed line counts and hunks so the UI can
+ * render a collapsible Edited Files box above the Copy button.
  */
 export function collectFileEdits(traces: ToolTraceLike[]): FileEditSummary[] {
   const byPath = new Map<string, FileEditSummary>();
 
-  for (const trace of traces) {
-    if (trace.name !== "edit_file" && trace.name !== "write_file") continue;
-    const rawPath = trace.arguments?.path;
-    const path = typeof rawPath === "string" ? rawPath.trim() : "";
-    if (!path) continue;
-
-    let added = 0;
-    let removed = 0;
-    let hunk: { removed: string[]; added: string[] } = {
-      removed: [],
-      added: [],
+  const recordHunk = (
+    path: string,
+    removedLines: string[],
+    addedLines: string[],
+    status: string,
+    oldStart?: number,
+    newStart?: number
+  ) => {
+    const added = addedLines.length;
+    const removed = removedLines.length;
+    const hunk: FileEditSummary["hunks"][number] = {
+      removed: removedLines,
+      added: addedLines,
     };
+    if (oldStart !== undefined) hunk.oldStart = oldStart;
+    if (newStart !== undefined) hunk.newStart = newStart;
 
-    if (trace.name === "edit_file") {
+    const existing = byPath.get(path);
+    if (existing) {
+      existing.added += added;
+      existing.removed += removed;
+      existing.isRunning = existing.isRunning || status === "running";
+      existing.hasError =
+        existing.hasError || status === "error" || status === "failed";
+      if (removed > 0 || added > 0) {
+        existing.hunks.push(hunk);
+      }
+    } else {
+      byPath.set(path, {
+        path,
+        added,
+        removed,
+        isRunning: status === "running",
+        hasError: status === "error" || status === "failed",
+        hunks: removed > 0 || added > 0 ? [hunk] : [],
+      });
+    }
+  };
+
+  const hasExplicitFileDiff = traces.some((t) => t.name === "file_diff");
+
+  for (const trace of traces) {
+    if (trace.name === "edit_file" || trace.name === "file_diff") {
+      const rawPath = trace.arguments?.path;
+      const path = typeof rawPath === "string" ? rawPath.trim() : "";
+      if (!path) continue;
+
       const oldStr =
         typeof trace.arguments?.old_string === "string"
           ? trace.arguments.old_string
@@ -126,43 +245,70 @@ export function collectFileEdits(traces: ToolTraceLike[]): FileEditSummary[] {
         typeof trace.arguments?.new_string === "string"
           ? trace.arguments.new_string
           : "";
-      removed = countLines(oldStr);
-      added = countLines(newStr);
-      hunk = {
-        removed: oldStr ? oldStr.split("\n") : [],
-        added: newStr ? newStr.split("\n") : [],
-      };
-    } else {
+      const oldLines = oldStr ? oldStr.split("\n") : [];
+      const newLines = newStr ? newStr.split("\n") : [];
+      const trimmed =
+        trace.name === "edit_file"
+          ? trimUnchangedContext(oldLines, newLines)
+          : { removed: oldLines, added: newLines, leadingUnchanged: 0 };
+
+      let baseLine: number | undefined;
+      if (trace.name === "edit_file") {
+        const undo = trace.arguments?._undo as { oldText?: string } | undefined;
+        if (typeof undo?.oldText === "string" && oldStr) {
+          const idx = undo.oldText.indexOf(oldStr);
+          if (idx >= 0) {
+            const before = undo.oldText.slice(0, idx);
+            baseLine = before.split("\n").length + trimmed.leadingUnchanged;
+          }
+        }
+      }
+      recordHunk(
+        path,
+        trimmed.removed,
+        trimmed.added,
+        trace.status,
+        baseLine,
+        baseLine
+      );
+    } else if (trace.name === "write_file") {
+      const rawPath = trace.arguments?.path;
+      const path = typeof rawPath === "string" ? rawPath.trim() : "";
+      if (!path) continue;
+
       const content =
         typeof trace.arguments?.content === "string"
           ? trace.arguments.content
           : "";
-      added = countLines(content);
-      hunk = {
-        removed: [],
-        added: content ? content.split("\n") : [],
-      };
-    }
+      const undo = trace.arguments?._undo as
+        | { existed?: boolean; oldText?: string }
+        | undefined;
+      const newLines = content ? content.split("\n") : [];
 
-    const existing = byPath.get(path);
-    if (existing) {
-      existing.added += added;
-      existing.removed += removed;
-      existing.isRunning = existing.isRunning || trace.status === "running";
-      existing.hasError = existing.hasError || trace.status === "error";
-      if (hunk.removed.length > 0 || hunk.added.length > 0) {
-        existing.hunks.push(hunk);
+      if (undo?.existed && typeof undo.oldText === "string") {
+        const oldLines = undo.oldText ? undo.oldText.split("\n") : [];
+        const trimmed = trimUnchangedContext(oldLines, newLines);
+        const startLine = trimmed.leadingUnchanged + 1;
+        recordHunk(
+          path,
+          trimmed.removed,
+          trimmed.added,
+          trace.status,
+          startLine > 1 ? startLine : undefined,
+          startLine > 1 ? startLine : undefined
+        );
+      } else {
+        recordHunk(path, [], newLines, trace.status);
       }
-    } else {
-      byPath.set(path, {
-        path,
-        added,
-        removed,
-        isRunning: trace.status === "running",
-        hasError: trace.status === "error",
-        hunks:
-          hunk.removed.length > 0 || hunk.added.length > 0 ? [hunk] : [],
-      });
+    } else if (trace.name === "run_command" && !hasExplicitFileDiff) {
+      const cmd =
+        typeof trace.arguments?.command === "string"
+          ? trace.arguments.command
+          : "";
+      for (const write of extractShellHeredocWrites(cmd)) {
+        const lines = write.content ? write.content.split("\n") : [];
+        recordHunk(write.path, [], lines, trace.status);
+      }
     }
   }
 

@@ -1706,6 +1706,7 @@ kbd {
   align-items: center;
   gap: 4px;
   margin-top: 2px;
+  margin-bottom: 10px;
   opacity: 0.55;
   transition: opacity 0.14s;
 }
@@ -2314,6 +2315,181 @@ kbd {
 
 .tool-card-section-error pre {
   color: #f3a4ab;
+}
+
+/* ---------- Edited Files (Code Mode) ---------- */
+.edited-files-box {
+  margin-top: 8px;
+  margin-bottom: 4px;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  background: rgba(255, 250, 240, 0.025);
+  overflow: hidden;
+}
+
+.edited-files-box-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 10px;
+  background: rgba(255, 255, 255, 0.02);
+  border-bottom: 1px solid var(--border);
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-1);
+}
+
+.edited-files-box-title {
+  flex: 1;
+  min-width: 0;
+}
+
+.edited-files-list {
+  display: flex;
+  flex-direction: column;
+}
+
+.file-edit-row + .file-edit-row {
+  border-top: 1px solid var(--border);
+}
+
+.file-edit-row-running {
+  background: rgba(139, 124, 246, 0.06);
+}
+
+.file-edit-row-error {
+  background: rgba(224, 108, 117, 0.06);
+}
+
+.file-edit-header {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 10px;
+  border: none;
+  background: transparent;
+  color: var(--text-1);
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+  transition: background var(--dur-fast) var(--ease-out);
+}
+
+.file-edit-header:hover {
+  background: var(--bg-hover);
+}
+
+.file-edit-icon {
+  color: var(--text-2);
+  flex-shrink: 0;
+}
+
+.file-edit-path {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px;
+  color: var(--text-0);
+}
+
+.file-edit-stats {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+.file-edit-added {
+  color: var(--green);
+}
+
+.file-edit-removed {
+  color: var(--red);
+}
+
+.file-edit-body {
+  border-top: 1px solid var(--border);
+  background: var(--bg-1);
+  max-height: 280px;
+  overflow: auto;
+  animation: orbit-enter var(--dur-base) var(--ease-out) both;
+}
+
+.file-edit-diff {
+  margin: 0;
+  padding: 6px 0;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+
+.file-edit-line {
+  display: grid;
+  grid-template-columns: 38px 16px minmax(0, 1fr);
+  align-items: start;
+  padding: 0 10px 0 4px;
+}
+
+.file-edit-ln {
+  user-select: none;
+  text-align: right;
+  padding-right: 8px;
+  color: var(--text-2);
+  opacity: 0.65;
+  font-variant-numeric: tabular-nums;
+}
+
+.file-edit-sign {
+  user-select: none;
+  text-align: center;
+  opacity: 0.85;
+}
+
+.file-edit-code {
+  min-width: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.file-edit-empty {
+  padding: 8px 10px;
+  font-size: 11.5px;
+  color: var(--text-2);
+}
+
+.msg-continue-row {
+  display: flex;
+  align-items: center;
+  margin-top: 6px;
+}
+
+.msg-continue-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 12px;
+  border-radius: 7px;
+  border: 1px solid var(--accent-border);
+  background: rgba(139, 124, 246, 0.14);
+  color: var(--text-0);
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background var(--dur-fast) var(--ease-out),
+    border-color var(--dur-fast) var(--ease-out);
+}
+
+.msg-continue-btn:hover {
+  background: rgba(139, 124, 246, 0.24);
+  border-color: var(--accent);
 }
 
 /* ---------- Approval Card & DiffView ---------- */

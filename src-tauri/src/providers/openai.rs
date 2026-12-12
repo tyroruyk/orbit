@@ -90,6 +90,57 @@ impl OpenAiProvider {
 
         Ok(parse_model_ids(&parsed))
     }
+
+    /// Best-effort lookup of the model's context window from `/models`.
+    ///
+    /// Many OpenAI-compatible servers (OpenRouter, vLLM, LiteLLM, LM Studio,
+    /// Together, etc.) attach a context length field to each model entry.
+    /// Returns `None` if the server does not report one.
+    async fn fetch_context_window(&self, model: &str) -> Option<usize> {
+        let response = self
+            .request(reqwest::Method::GET, "/models")
+            .send()
+            .await
+            .ok()?;
+        if !response.status().is_success() {
+            return None;
+        }
+        let payload: Value = response.json().await.ok()?;
+        extract_openai_context_window(&payload, model)
+    }
+}
+
+/// Extract a model's context window from a `/v1/models` payload, if reported.
+fn extract_openai_context_window(payload: &Value, model: &str) -> Option<usize> {
+    let entries = payload.get("data").and_then(Value::as_array)?;
+    let entry = entries
+        .iter()
+        .find(|item| item.get("id").and_then(Value::as_str) == Some(model))?;
+
+    for key in [
+        "context_length",
+        "context_window",
+        "max_context_length",
+        "max_model_len",
+        "input_token_limit",
+    ] {
+        if let Some(n) = entry.get(key).and_then(Value::as_u64)
+            && n > 0
+        {
+            return usize::try_from(n).ok();
+        }
+    }
+
+    if let Some(n) = entry
+        .get("top_provider")
+        .and_then(|tp| tp.get("context_length"))
+        .and_then(Value::as_u64)
+        && n > 0
+    {
+        return usize::try_from(n).ok();
+    }
+
+    None
 }
 
 /// Pull the model ids out of a `/v1/models` response.
@@ -349,10 +400,13 @@ impl Provider for OpenAiProvider {
             .iter()
             .any(|needle| lower.contains(needle));
 
+            let context_window = self.fetch_context_window(model).await;
+
             let capabilities = ModelCapabilities {
                 supports_thinking,
                 supports_tools: true,
                 supports_vision,
+                context_window,
             };
 
             if let Ok(mut cache) = self.capabilities_cache.lock() {

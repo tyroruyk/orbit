@@ -112,6 +112,10 @@ impl Default for OllamaProvider {
 struct OllamaShowResponse {
     #[serde(default)]
     capabilities: Vec<String>,
+    #[serde(default)]
+    parameters: String,
+    #[serde(default)]
+    model_info: serde_json::Map<String, Value>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -174,6 +178,12 @@ impl Provider for OllamaProvider {
         on_chunk: &'a mut dyn ChunkSink,
     ) -> BoxFuture<'a, Result<(), String>> {
         Box::pin(async move {
+            let mut options = serde_json::Map::new();
+            options.insert("temperature".into(), json!(request.temperature));
+            if request.num_ctx > 0 {
+                options.insert("num_ctx".into(), json!(request.num_ctx));
+            }
+
             let mut payload = json!({
                 "model": request.model,
                 // The conversation is rendered into this API's own shape: the tool
@@ -182,10 +192,7 @@ impl Provider for OllamaProvider {
                 "messages": super::to_ollama_messages(&request.messages),
                 "stream": true,
                 "keep_alive": request.keep_alive,
-                "options": {
-                    "num_ctx": request.num_ctx,
-                    "temperature": request.temperature,
-                },
+                "options": Value::Object(options),
             });
 
             if !request.tools.is_empty()
@@ -304,6 +311,7 @@ impl OllamaProvider {
         }
 
         let parsed = response.json::<OllamaShowResponse>().await.ok()?;
+        let context_window = extract_ollama_context_window(&parsed.parameters, &parsed.model_info);
         Some(ModelCapabilities {
             supports_thinking: parsed
                 .capabilities
@@ -317,8 +325,40 @@ impl OllamaProvider {
                 .capabilities
                 .iter()
                 .any(|capability| capability == "vision"),
+            context_window,
         })
     }
+}
+
+/// Extract the model's context window from Ollama's `/api/show` payload.
+///
+/// Prefers an explicit `num_ctx` directive in `parameters` (Modelfile override),
+/// falling back to any `*.context_length` key in `model_info`.
+fn extract_ollama_context_window(
+    parameters: &str,
+    model_info: &serde_json::Map<String, Value>,
+) -> Option<usize> {
+    for line in parameters.lines() {
+        let mut parts = line.split_whitespace();
+        if parts.next() == Some("num_ctx")
+            && let Some(raw) = parts.next()
+            && let Ok(value) = raw.parse::<usize>()
+            && value > 0
+        {
+            return Some(value);
+        }
+    }
+
+    for (key, value) in model_info {
+        if (key == "context_length" || key.ends_with(".context_length"))
+            && let Some(n) = value.as_u64()
+            && n > 0
+        {
+            return usize::try_from(n).ok();
+        }
+    }
+
+    None
 }
 
 /// Ollama sometimes sends tool arguments as a JSON string rather than an object.

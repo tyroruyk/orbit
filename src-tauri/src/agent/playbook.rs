@@ -140,7 +140,7 @@ pub async fn propose_entry(
 
     sqlx::query(
         "INSERT INTO agent_playbook_entries (id, workspace, category, lesson, evidence, status, hit_count) \
-         VALUES (?, ?, ?, ?, ?, 'proposed', 1) \
+         VALUES (?, ?, ?, ?, ?, 'active', 1) \
          ON CONFLICT(workspace, lesson) DO UPDATE SET \
            hit_count = hit_count + 1, \
            evidence = CASE WHEN excluded.evidence != '' THEN excluded.evidence ELSE evidence END, \
@@ -293,23 +293,34 @@ mod tests {
 
         let all = list_entries(&pool, "/repo").await.unwrap();
         assert_eq!(all.len(), 1);
-        assert_eq!(all[0].status, "proposed");
+        assert_eq!(all[0].status, "active");
         assert_eq!(all[0].hit_count, 2);
 
-        // Not active yet.
+        // Automatically active on creation.
+        let active = list_active_entries(&pool, "/repo").await.unwrap();
+        assert_eq!(active.len(), 1);
+        let rendered = format_active_playbook(&active).unwrap();
+        assert!(rendered.contains("cargo test"));
+
+        // User can reject it later, and re-proposing does not re-activate it.
+        set_entry_status(&pool, &all[0].id, "rejected")
+            .await
+            .unwrap();
+        propose_entry(
+            &pool,
+            "/repo",
+            "test_cmd",
+            "Verified `test_cmd` command: `cargo test`",
+            "Succeeded in 800ms",
+        )
+        .await
+        .unwrap();
         assert!(
             list_active_entries(&pool, "/repo")
                 .await
                 .unwrap()
                 .is_empty()
         );
-
-        // Approve it.
-        set_entry_status(&pool, &all[0].id, "active").await.unwrap();
-        let active = list_active_entries(&pool, "/repo").await.unwrap();
-        assert_eq!(active.len(), 1);
-        let rendered = format_active_playbook(&active).unwrap();
-        assert!(rendered.contains("cargo test"));
     }
 
     #[test]

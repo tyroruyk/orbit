@@ -45,7 +45,7 @@ describe("clampAutoCompactThreshold", () => {
 describe("normalizeAutoCompactPolicy", () => {
   it("fills in the default for a missing policy", () => {
     const policy = normalizeAutoCompactPolicy(null);
-    assert.equal(policy.enabled, false);
+    assert.equal(policy.enabled, true);
     assert.equal(policy.thresholdPercent, DEFAULT_THRESHOLD_PERCENT);
   });
 
@@ -69,21 +69,17 @@ describe("normalizeAutoCompactPolicy", () => {
     );
   });
 
-  it("only enables the setting for a literal true", () => {
+  it("defaults to enabled unless explicitly false", () => {
     assert.equal(normalizeAutoCompactPolicy({ enabled: true }).enabled, true);
     assert.equal(normalizeAutoCompactPolicy({ enabled: false }).enabled, false);
-    assert.equal(
-      normalizeAutoCompactPolicy({ enabled: "yes" as unknown as boolean }).enabled,
-      false
-    );
-    assert.equal(normalizeAutoCompactPolicy({}).enabled, false);
+    assert.equal(normalizeAutoCompactPolicy({}).enabled, true);
   });
 });
 
 describe("defaultAutoCompactPolicy", () => {
-  it("is off with a threshold inside the range", () => {
+  it("is on with a threshold inside the range", () => {
     const policy = defaultAutoCompactPolicy();
-    assert.equal(policy.enabled, false);
+    assert.equal(policy.enabled, true);
     assert.ok(
       policy.thresholdPercent >= MIN_THRESHOLD_PERCENT &&
         policy.thresholdPercent <= MAX_THRESHOLD_PERCENT

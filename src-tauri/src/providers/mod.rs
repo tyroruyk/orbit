@@ -201,6 +201,8 @@ pub struct ModelCapabilities {
     pub supports_thinking: bool,
     pub supports_tools: bool,
     pub supports_vision: bool,
+    /// Context window in tokens reported by the provider, if known.
+    pub context_window: Option<usize>,
 }
 
 /// A tool call requested by the model.

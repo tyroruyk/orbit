@@ -891,12 +891,21 @@ export default function HarnessConsole({
 
         if (reloaded && reloaded.length > 0) {
           const mapped = reloaded.map(storedToChat);
-          // Preserve inline thinking & retrieved folder sources on the latest assistant message.
-          if ((finalThinking || finalSources) && mapped.length > 0) {
+          // Preserve inline thinking, tool traces, & retrieved folder sources on the latest assistant message.
+          if (
+            (finalThinking || finalSources || finalTools.length > 0) &&
+            mapped.length > 0
+          ) {
             const last = mapped[mapped.length - 1];
             if (last.role === "assistant") {
               if (finalThinking) last.thinking = finalThinking;
               if (finalSources) last.sources = finalSources;
+              if (
+                (!last.toolCalls || last.toolCalls.length === 0) &&
+                finalTools.length > 0
+              ) {
+                last.toolCalls = finalTools;
+              }
             }
           }
           if (response.cancelled && !finalContent && finalTools.length === 0) {
@@ -1107,7 +1116,7 @@ export default function HarnessConsole({
           </div>
         ) : (
           <div className="console-messages">
-            {messages.map((msg) => (
+            {messages.map((msg, idx) => (
               <MessageItem
                 key={msg.id}
                 message={msg}
@@ -1115,6 +1124,13 @@ export default function HarnessConsole({
                 sessionModel={session?.model}
                 onRequestUndo={
                   msg.role === "user" ? (target) => setUndoTarget(target) : undefined
+                }
+                onContinue={
+                  !isStreaming &&
+                  msg.role === "assistant" &&
+                  idx === messages.length - 1
+                    ? () => void sendPrompt("continue")
+                    : undefined
                 }
                 onOpenSource={
                   workspace

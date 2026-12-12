@@ -29,7 +29,7 @@ export type AutoCompactPolicy = {
 
 /** The policy used when a workspace has no stored policy. */
 export function defaultAutoCompactPolicy(): AutoCompactPolicy {
-  return { enabled: false, thresholdPercent: DEFAULT_THRESHOLD_PERCENT };
+  return { enabled: true, thresholdPercent: DEFAULT_THRESHOLD_PERCENT };
 }
 
 /**
@@ -46,14 +46,13 @@ export function clampAutoCompactThreshold(value: number): number {
 /**
  * Normalize a policy that came from the backend or from a form.
  *
- * `enabled` is only true for a literal `true`: a missing or malformed value
- * must not silently switch the setting on.
+ * Defaults to `enabled: true` when omitted, and only disables when explicitly `false`.
  */
 export function normalizeAutoCompactPolicy(
   policy: Partial<AutoCompactPolicy> | null | undefined
 ): AutoCompactPolicy {
   return {
-    enabled: policy?.enabled === true,
+    enabled: policy?.enabled !== false,
     thresholdPercent: clampAutoCompactThreshold(
       policy?.thresholdPercent ?? DEFAULT_THRESHOLD_PERCENT
     ),

@@ -762,6 +762,167 @@ fn is_cancelled(cancelled: Option<&CancelToken>) -> bool {
     cancelled.is_some_and(CancelToken::is_cancelled)
 }
 
+/// Returns true when joining a new round's streamed text onto existing content
+/// would run two non-whitespace characters together (e.g. `.Let's do`).
+fn needs_round_separator(existing: &str, incoming: &str) -> bool {
+    !existing.is_empty()
+        && !incoming.is_empty()
+        && !existing.ends_with(char::is_whitespace)
+        && !incoming.starts_with(char::is_whitespace)
+}
+
+/// Capture tracked (`git diff HEAD`) and untracked file diffs split by path so
+/// shell-based edits (`run_command`) always surface in the Edited Files box.
+fn capture_git_diff_by_file(
+    workspace_root: &std::path::Path,
+) -> std::collections::BTreeMap<String, String> {
+    let output = std::process::Command::new("git")
+        .args(["diff", "HEAD", "--unified=0", "--no-color"])
+        .current_dir(workspace_root)
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .or_else(|| {
+            std::process::Command::new("git")
+                .args(["diff", "--unified=0", "--no-color"])
+                .current_dir(workspace_root)
+                .output()
+                .ok()
+                .filter(|out| out.status.success())
+        });
+
+    let mut by_file = std::collections::BTreeMap::new();
+
+    if let Some(output) = output {
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let mut current_path: Option<String> = None;
+        let mut current_buf = String::new();
+
+        for line in stdout.lines() {
+            if let Some(rest) = line.strip_prefix("diff --git ") {
+                if let Some(path) = current_path.take() {
+                    by_file.insert(path, std::mem::take(&mut current_buf));
+                }
+                if let Some(b_part) = rest.split(" b/").nth(1) {
+                    current_path = Some(b_part.trim().to_string());
+                }
+            } else if current_path.is_some() {
+                current_buf.push_str(line);
+                current_buf.push('\n');
+            }
+        }
+
+        if let Some(path) = current_path {
+            by_file.insert(path, current_buf);
+        }
+    }
+
+    // Include newly created untracked text files (up to 256 KB).
+    if let Ok(untracked) = std::process::Command::new("git")
+        .args(["ls-files", "--others", "--exclude-standard"])
+        .current_dir(workspace_root)
+        .output()
+        && untracked.status.success()
+    {
+        let list = String::from_utf8_lossy(&untracked.stdout);
+        for rel in list.lines().map(str::trim).filter(|l| !l.is_empty()) {
+            if by_file.contains_key(rel) {
+                continue;
+            }
+            let full = workspace_root.join(rel);
+            if let Ok(meta) = std::fs::metadata(&full)
+                && meta.is_file()
+                && meta.len() <= 256 * 1024
+                && let Ok(text) = std::fs::read_to_string(&full)
+            {
+                let mut synthetic = String::new();
+                for line in text.lines() {
+                    synthetic.push('+');
+                    synthetic.push_str(line);
+                    synthetic.push('\n');
+                }
+                by_file.insert(rel.to_string(), synthetic);
+            }
+        }
+    }
+
+    by_file
+}
+
+/// Upsert `file_diff` traces for any files modified via `run_command` relative
+/// to `initial_git_diff`, skipping paths already recorded by `edit_file`/`write_file`.
+fn sync_shell_file_diffs(
+    context: &LoopContext<'_>,
+    initial_git_diff: &std::collections::BTreeMap<String, String>,
+    loop_state: &mut LoopState,
+) {
+    let after_git_diff = capture_git_diff_by_file(context.workspace.root());
+    let recorded_paths: std::collections::HashSet<String> = loop_state
+        .tool_calls
+        .iter()
+        .filter(|t| t.name == "edit_file" || t.name == "write_file")
+        .filter_map(|t| {
+            t.arguments
+                .get("path")
+                .and_then(Value::as_str)
+                .map(|p| p.trim().to_string())
+        })
+        .collect();
+
+    for (path, diff_text) in after_git_diff {
+        if recorded_paths.contains(&path) {
+            continue;
+        }
+        if initial_git_diff.get(&path).map(String::as_str) == Some(diff_text.as_str()) {
+            continue;
+        }
+        let (removed, added) = extract_diff_lines(&diff_text);
+        if removed.is_empty() && added.is_empty() {
+            continue;
+        }
+        let trace_id = format!("file_diff:{path}");
+        let trace = ToolExecutionTrace {
+            id: trace_id.clone(),
+            name: "file_diff".into(),
+            arguments: json!({
+                "path": path,
+                "old_string": removed.join("\n"),
+                "new_string": added.join("\n"),
+            }),
+            summary: format!("Edit {path}"),
+            status: "completed".into(),
+            result: None,
+            error: None,
+            duration_ms: None,
+        };
+        let _ = context.on_event.send(AgentEvent::ToolResult {
+            call: trace.clone(),
+        });
+        if let Some(existing) = loop_state.tool_calls.iter_mut().find(|t| t.id == trace_id) {
+            *existing = trace;
+        } else {
+            loop_state.tool_calls.push(trace);
+        }
+    }
+}
+
+/// Pull removed (`-`) and added (`+`) lines out of a single-file unified diff.
+fn extract_diff_lines(diff: &str) -> (Vec<String>, Vec<String>) {
+    let mut removed = Vec::new();
+    let mut added = Vec::new();
+    for line in diff.lines() {
+        if line.starts_with("---") || line.starts_with("+++") || line.starts_with("@@") {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix('-') {
+            removed.push(rest.to_string());
+        } else if let Some(rest) = line.strip_prefix('+') {
+            added.push(rest.to_string());
+        }
+    }
+    (removed, added)
+}
+
 /// The text of the most recent user message in the conversation.
 ///
 /// This is what the thinking classifier reads. It is the *last* user message
@@ -887,8 +1048,8 @@ async fn run_loop_inner<'a>(
     // dispatch gate still applies if one turns up anyway.
     let attach_tools = !tool_definitions.is_empty() && capabilities.supports_tools;
 
-    const AGENT_NUM_CTX: usize = 16384;
-    let turn_meter = meter::TurnMeter::new(max_rounds, AGENT_NUM_CTX);
+    let context_limit = capabilities.context_window.unwrap_or(0);
+    let turn_meter = meter::TurnMeter::new(max_rounds, context_limit);
     let mut context_pins = context::ContextPins::default();
 
     // How much reasoning this turn asks for. Decided once, before the first
@@ -905,6 +1066,7 @@ async fn run_loop_inner<'a>(
     let mut auto_compact_state = autocompact::AutoCompactState::default();
 
     let mut hit_round_limit = false;
+    let initial_git_diff = capture_git_diff_by_file(context.workspace.root());
 
     for round in 0..max_rounds {
         // The user asked to stop: stop before doing any more work.
@@ -923,7 +1085,7 @@ async fn run_loop_inner<'a>(
             &context_pins,
             &mut auto_compact_state,
             round,
-            AGENT_NUM_CTX,
+            context_limit,
         );
 
         let meter_snapshot = turn_meter.snapshot(round, &conversation, loop_state.tool_calls.len());
@@ -944,7 +1106,7 @@ async fn run_loop_inner<'a>(
             } else {
                 None
             },
-            num_ctx: AGENT_NUM_CTX as u64,
+            num_ctx: context_limit as u64,
             temperature: 0.2,
             keep_alive: "15m",
         };
@@ -954,6 +1116,12 @@ async fn run_loop_inner<'a>(
 
         let mut sink = CallbackSink(|chunk: StreamChunk| match chunk {
             StreamChunk::Content(text) => {
+                if round_content.is_empty() && needs_round_separator(&loop_state.content, &text) {
+                    loop_state.content.push(' ');
+                    let _ = context.on_event.send(AgentEvent::Content {
+                        text: " ".to_string(),
+                    });
+                }
                 loop_state.content.push_str(&text);
                 round_content.push_str(&text);
                 let _ = context.on_event.send(AgentEvent::Content { text });
@@ -1113,6 +1281,10 @@ async fn run_loop_inner<'a>(
             });
             loop_state.tool_calls.push(trace);
 
+            if call.name == "run_command" && outcome.is_ok() {
+                sync_shell_file_diffs(context, &initial_git_diff, loop_state);
+            }
+
             let mut tool_content = match &outcome {
                 Ok(outcome) => outcome.outcome.content_for_model.clone(),
                 Err(error) => json!({ "error": error.message }).to_string(),
@@ -1147,8 +1319,16 @@ async fn run_loop_inner<'a>(
             &context_pins,
             &mut auto_compact_state,
             round,
-            AGENT_NUM_CTX,
+            context_limit,
         );
+    }
+
+    if loop_state
+        .tool_calls
+        .iter()
+        .any(|t| t.name == "run_command")
+    {
+        sync_shell_file_diffs(context, &initial_git_diff, loop_state);
     }
 
     if hit_round_limit && !is_cancelled(context.cancelled) {
@@ -2308,6 +2488,7 @@ mod tests {
             supports_thinking: true,
             supports_tools: false,
             supports_vision: false,
+            context_window: None,
         };
         assert!(!capabilities.supports_tools);
     }
@@ -2332,5 +2513,16 @@ mod tests {
         assert!(aborted);
         assert!(token.is_cancelled());
         assert!(started.elapsed() < std::time::Duration::from_secs(1));
+    }
+
+    #[test]
+    fn needs_round_separator_inserts_space_only_when_missing() {
+        assert!(needs_round_separator("Done.", "Let's do"));
+        assert!(!needs_round_separator("", "Let's do"));
+        assert!(!needs_round_separator("Done.", ""));
+        assert!(!needs_round_separator("Done. ", "Let's do"));
+        assert!(!needs_round_separator("Done.\n", "Let's do"));
+        assert!(!needs_round_separator("Done.", " Let's do"));
+        assert!(!needs_round_separator("Done.", "\nLet's do"));
     }
 }

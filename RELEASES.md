@@ -6,6 +6,18 @@ All notable changes and features in **ORBIT** are documented in this file.
 
 ---
 
+## v0.2.4
+
+### Highlights
+- **Collapsible Edited Files Box in Code Mode**: Assistant turns that modify files now display a boxed **Edited files** summary directly above the **Copy** button, listing each edited file with `+added` / `-removed` line counts. Expanding any file reveals the color-coded edited lines with line numbers and clean line wrapping. Captures edits from `edit_file`, `write_file`, and shell-based `run_command` changes (via live `git diff HEAD` + untracked file tracking).
+- **Dynamic Model Context Windows (No Hardcoding)**: Removed the hardcoded `16384` token context limit (`AGENT_NUM_CTX`). ORBIT now reads each model's actual context window from Ollama (`/api/show` `num_ctx` / `*.context_length`) and OpenAI-compatible `/models` endpoints, eliminating false "Low budget" warnings at the start of turns and showing accurate context percentages (or estimated tokens when a server doesn't report a limit).
+- **One-Click Continue Button**: When a turn hits the per-round tool limit, a **Continue** button now appears directly beneath the message so you can resume with a single click.
+- **Auto-Compact Enabled by Default**: Context auto-compaction now defaults to **On** for workspaces without an explicit saved policy.
+- **Auto-Approved Evolving Playbook Lessons**: Newly extracted verified build/test lessons are now automatically activated so they take effect immediately, while still allowing you to **Dismiss** (reject) or delete any lesson later in **Inspector → Harness** (rejected lessons stay rejected on future turns).
+- **Multi-Round Stream Spacing & UI Polish**: Automatically inserts a space when a new agent round's text would otherwise run directly into the previous round's punctuation (e.g. `.Let's do`), and adds breathing room below the assistant **Copy** button and model badge.
+
+---
+
 ## v0.2.3
 
 ### Highlights
