@@ -94,8 +94,12 @@ const MARKDOWN_PLUGINS = [remarkGfm, remarkMath];
 const REHYPE_PLUGINS = [rehypeRaw, rehypeKatex];
 
 /**
- * Normalize LaTeX `\[...\]` and `\(...\)` delimiters to `$$...$$` and `$...$`
- * outside fenced code blocks and inline code spans so `remark-math` parses them.
+ * Normalize LaTeX delimiters outside fenced code blocks and inline code spans
+ * so `remark-math` parses them reliably:
+ * - `\[...\]` and standalone single-line `$$...$$` -> multi-line `$$\n...\n$$`
+ *   (remark-math v6 treats single-line `$$...$$` as inline math rather than
+ *   centered display math)
+ * - `\(...\)` -> `$...$`
  */
 function normalizeLatexDelimiters(markdown: string): string {
   // Split on fenced code blocks (```...```) and inline code (`...`) to leave code untouched.
@@ -107,6 +111,11 @@ function normalizeLatexDelimiters(markdown: string): string {
         .replace(
           /\\\[([\s\S]*?)\\\]/g,
           (_m, expr: string) => `\n$$\n${expr.trim()}\n$$\n`
+        )
+        .replace(
+          /^([ \t]*)\$\$((?:(?!\$\$)[^\n])+?)\$\$[ \t]*$/gm,
+          (_m, indent: string, expr: string) =>
+            `\n${indent}$$\n${indent}${expr.trim()}\n${indent}$$\n`
         )
         .replace(/\\\(([\s\S]*?)\\\)/g, (_m, expr: string) => `$${expr}$`);
     })
@@ -131,6 +140,13 @@ const MARKDOWN_COMPONENTS = {
       <code className="inline-code" {...props}>
         {children}
       </code>
+    );
+  },
+  table({ children, ...props }: React.ComponentPropsWithoutRef<"table">) {
+    return (
+      <div className="msg-table-wrap">
+        <table {...props}>{children}</table>
+      </div>
     );
   },
 };
