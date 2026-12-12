@@ -1,7 +1,7 @@
 [package]
 name = "orbit"
 version = "0.2.4"
-description = "A Tauri App"
+description = "Open Recursive Base for Intelligent Tooling"
 authors = ["Avishek Dutta"]
 edition = "2024"
 

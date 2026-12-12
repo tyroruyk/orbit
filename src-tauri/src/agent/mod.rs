@@ -2056,10 +2056,15 @@ mod tests {
         let mut conversation = conversation_for_compaction();
         let before = conversation.len();
 
+        let policy = autocompact::AutoCompactPolicy {
+            enabled: false,
+            ..autocompact::AutoCompactPolicy::default()
+        };
+
         compact_if_over_threshold(
             &channel,
             "main",
-            &autocompact::AutoCompactPolicy::default(),
+            &policy,
             &mut conversation,
             &pins,
             &mut state,
