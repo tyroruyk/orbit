@@ -6,6 +6,78 @@ All notable changes and features in **ORBIT** are documented in this file.
 
 ---
 
+## v0.2.1
+
+### Highlights
+- **Chat and Code Keep Their Own Workspace**: The two modes are no longer sharing one folder. Chat can hold a folder of research notes while Code holds a codebase, and switching between them restores each one's folder — along with its file list, its `@` mentions, and its index/graph badge.
+- **Picking a Folder Stays in Your Mode**: Choosing a folder in the sidebar used to kick you out of Chat and into Code. It now sets the folder for the mode you are in, and nothing else changes.
+- **Sessions Remember the Mode They Were Created In**: A chat that lives in your code folder still opens in Chat. The rail's two lists are disjoint — the same folder under **CHATS** and under **SESSIONS** shows two different sets of conversations.
+- **Chat Mode as a Research Workspace**: Chat is no longer a separate, tool-less world. Attach a folder in the sidebar and Chat gains the same tools, workspace memory, and document search as Code — under the same permission rules and the same diff approval. The Inspector's tabs follow the mode: Code keeps **Changes**, **Files**, and **Harness**; Chat gets **Summary**, **Files**, and **Search**.
+- **Full-Text Workspace Search (FTS5)**: The Inspector's Search tab reads *inside* your documents, not just their names. SQLite FTS5 with `bm25()` relevance ranking, prefix matching, and accent folding — `cafe` finds `Café`, `doc` finds `document`. PDF, DOCX, XLSX, PPTX, and RTF are all indexed, with OCR for scanned pages.
+- **`search_workspace` Agent Tool**: The model can now search the workspace itself instead of reading files one at a time. Ask it "what is in this folder about X?" and it goes and finds out.
+- **Model Badge on Every Answer**: Each assistant answer carries a quiet badge on the right naming the model that produced it. The badge is persisted, so it is still there after a restart.
+- **Self-Deciding Thinking Policy**: The Harness now decides for itself whether to ask a model to reason, and how hard — **Auto** classifies each turn's request and picks a reasoning level (`Off` / `Low` / `Medium` / `High`) from signals like explicit "think through", hard subjects (architecture, race conditions, migrations), multi-step plans, and code intent. The decision is made once per turn and holds for every round, so a turn never changes depth halfway through. A model that cannot reason is never asked to.
+- **Reasoning Effort on the Wire**: Ollama now receives a `think` **level** (`low` / `medium` / `high`) instead of a boolean, and OpenAI-compatible providers send `reasoning_effort` for models that support reasoning (o-series, GPT-5, DeepSeek-R1, QwQ, Qwen3, Magistral, Phi-4-reasoning). Previously the flag was hardcoded `true` and OpenAI providers never requested reasoning at all. Each backend gets its own spelling — Ollama takes `think: false` for off, since it rejects the OpenAI-compatible `"none"` with a 400.
+- **Auto-Compact (Optional, Per Workspace)**: Context compaction is no longer entirely model-driven. When enabled, the Harness measures the conversation against the context window and compacts **before** the request is built — no extra model round trip, so it works on slow or weak local models. Turn on/off and a 50–95% threshold live in **Inspector → Harness**.
+- **Copy Answer Button**: Assistant answers now carry a quiet copy control under the prose, with a "Copied" confirmation.
+- **Faster Folder Picker**: Adding a workspace no longer lags — the native macOS panel is presented from the main thread with the window focused and the panel opened at the current folder.
+- **ORBIT Branding & Settings Polish**: Unified ORBIT naming across the app, fixed the Settings back-button and page subtitle, and set the version to `v0.2.1` throughout.
+
+---
+
+### Features in Detail
+
+#### Per-Mode Scopes
+- **One Folder, One Conversation, Each**: Chat and Code each keep their own workspace folder and their own active conversation. Switching modes restores both. The state is a single object keyed by mode, so a mode switch cannot disturb what the other mode was showing.
+- **Persisted per Mode**: Each mode's folder and conversation are remembered separately. The previous single-folder setting seeds both modes on first launch, so nothing you had set up is lost — and it is left on disk, so an older build still finds it.
+- **A Remembered Conversation Is Checked, Not Assumed**: A conversation id is only meaningful while the session still exists and still belongs to that mode's folder. If it was deleted, moved, or belongs to the other mode, it is dropped rather than opening the wrong transcript.
+- **Approvals Do Not Cross Modes**: A command approval raised by a Code turn no longer lingers on screen after switching to Chat.
+
+#### Sessions Record Their Mode
+- **An Explicit `mode` Column**: `agent_sessions` gained a `mode` column. This is not redundant with the workspace column, because a chat can hold a workspace too — a chat started in a code folder is still a chat, and the folder alone would file it under the wrong list.
+- **A One-Off Migration**: Older databases gain the column through the existing migration path, together with a backfill that reproduces the old rule exactly — a session with no workspace was a chat, one with a workspace was a code session. Every existing session stays where you expect to find it.
+- **Forks Inherit the Mode**: Forking a chat produces a chat.
+
+#### Correctness Fixes
+- **The File List Is Per Mode**: Chat's `@` mentions now only ever offer Chat's files. The list is stored per mode and guarded by a request sequence counter, so a request for the folder you just left can no longer land on top of the one for the folder you moved to.
+- **A Stale Index/Graph Build Cannot Overwrite the Current One**: The top-bar index and code-graph statistics carry the same guard, so a slow build for an old folder no longer reports over the folder you are actually in.
+
+#### Chat Mode Workspaces
+- **The Capability Split**: What separates a plain Chat from an agent turn is no longer *which mode you picked* — it is *whether a workspace is attached*. Chat with no workspace is still a plain conversation: no tools, no memory, no index. Chat with a workspace gets tools, workspace memory, document search, and the workspace search index badge in the top bar.
+- **Sidebar Workspace Picker**: The workspace dropdown and the top-bar workspace pill are visible in Chat mode, and the rail scopes your chats to the selected folder.
+- **File Mentions in Chat**: `@` mentions list the workspace's files in Chat mode too — they are file-generic, not code-specific.
+
+#### Workspace Search
+- **Relevance-Ranked Full Text**: Results are ordered by FTS5's `bm25()` score, so the best match is first rather than merely the first match. Each hit reports whether the term landed in the filename, the body, or both.
+- **Forgiving Matching**: Accents are folded at index time, every term is matched as a prefix, and non-Latin scripts are handled by the same tokenizer.
+- **Document Extraction**: Text is extracted from Markdown, source code, plain text, PDF, DOCX, XLSX, PPTX, and RTF. Files over 10 MiB are skipped rather than truncated; hidden files, symlinks, and unreadable directories are passed over without aborting the scan; the scan is bounded at 10,000 files.
+- **Query Sanitising**: FTS operators in what you type (`"`, `*`, `NEAR`, `AND`, `-`) are treated as literals, not as query syntax.
+- **Live Results**: The panel debounces at 120 ms, so a burst of typing is one query. Click a result to open the file.
+- **Availability**: ORBIT links the *system* SQLite library rather than bundling its own, so search needs an FTS5-enabled build — which macOS and most Linux distributions ship. If yours does not, the Search tab says so plainly instead of failing with a raw SQL error.
+
+#### Model Provenance
+- **Persisted, Not Cosmetic**: The transcript is re-read from SQLite after every turn, so the badge needed a real column. `agent_messages.model` records the model behind each assistant turn, and older databases gain the column through the existing migration path.
+
+#### Thinking Policy
+- **`ThinkingPolicy` (Auto / Fixed)**: A workspace-visible policy with two shapes — `Auto` lets the classifier decide, `Fixed` pins a level and is never second-guessed.
+- **Deterministic Classifier**: Scores each request from independent signals (explicit reasoning request, hard subject, multi-step markers, code intent with tools available, length, short-question penalty) and maps the score to a level. No extra model call, so it costs nothing and behaves identically on a local model and a frontier API.
+- **User Override**: A five-option control in the composer (`Auto` / `Off` / `Low` / `Medium` / `High`), a `/think` slash command, and a persisted choice.
+- **Per-Turn Consistency**: The level is decided once, before the first round, and held for the whole turn.
+- **Subagents Inherit the Policy**: Delegates run under the same policy; probes explicitly run without reasoning, since a probe is a parallel exploration rather than a synthesis.
+
+#### Auto-Compact
+- **Harness-Side Compaction**: The turn loop measures the conversation against the context window and compacts before the request is built — deterministic, no LLM call, and it preserves user requests, assistant notes, tool names, and pinned notes.
+- **Pairing-Safe Split**: The conversation is split into atomic units so an assistant's `tool_calls` are never separated from their tool results — fixing a latent bug where model-driven compaction could orphan a tool result and get the turn rejected by OpenAI-compatible servers.
+- **Guard Rails**: At most 3 compactions per turn, a minimum freed-token floor, and an exhausted flag so the Harness never gutts the recent conversation to chase a threshold it cannot reach.
+- **Visible in the Transcript**: Compaction surfaces as a regular **Context: compact_history** tool card with the removed-message and freed-token counts.
+
+#### UI & Experience
+- **Copy Answer**: A borderless, icon-plus-label copy control under each assistant answer, revealed on hover or focus.
+- **Folder Picker Latency**: The native panel is focused, presented on the main runloop, and opened at the active workspace instead of the OS last-used location.
+- **Branding & Version**: ORBIT naming applied consistently; version `v0.2.1` across `package.json`, `Cargo.toml`, `tauri.conf.json`, both lockfiles, the in-app UI, and the landing site.
+
+---
+
 ## v0.1.7
 
 ### Highlights

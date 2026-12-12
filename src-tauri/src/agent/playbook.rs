@@ -7,7 +7,7 @@
 use serde::{Deserialize, Serialize};
 use sqlx::{Row, SqlitePool};
 
-use crate::tools::ToolExecutionTrace;
+use crate::agent::ToolExecutionTrace;
 
 /// Maximum number of active playbook entries injected into a system prompt.
 pub const MAX_ACTIVE_PLAYBOOK_ENTRIES: usize = 20;

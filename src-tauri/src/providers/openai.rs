@@ -298,9 +298,61 @@ impl Provider for OpenAiProvider {
             // An OpenAI-compatible server has no capability endpoint, so this is
             // assumed rather than probed: the model is given the tools, and if it
             // does not support them the agent's own dispatch gate still applies.
+            let lower = model.to_lowercase();
+            let supports_vision = [
+                "gpt-4o",
+                "gpt-4.1",
+                "gpt-4.5",
+                "gpt-5",
+                "o1",
+                "o3",
+                "o4",
+                "claude-3",
+                "claude-4",
+                "claude-sonnet",
+                "claude-opus",
+                "claude-haiku",
+                "gemini",
+                "vision",
+                "-vl",
+                "vl-",
+                "llava",
+                "pixtral",
+                "gemma-3",
+                "gemma3",
+                "grok-2",
+                "grok-3",
+                "grok-4",
+                "minicpm-v",
+            ]
+            .iter()
+            .any(|needle| lower.contains(needle));
+
+            // Reasoning-capable models are recognised by name. There is no
+            // capability endpoint on an OpenAI-compatible server, so this is
+            // a heuristic — and it errs toward *not* claiming support, because
+            // sending `reasoning_effort` to a server that rejects it turns
+            // into a hard error.
+            let supports_thinking = [
+                "o1",
+                "o3",
+                "o4",
+                "gpt-5",
+                "deepseek-r1",
+                "deepseek-r",
+                "qwq",
+                "qwen3",
+                "magistral",
+                "phi-4-reasoning",
+                "reasoner",
+            ]
+            .iter()
+            .any(|needle| lower.contains(needle));
+
             let capabilities = ModelCapabilities {
-                supports_thinking: false,
+                supports_thinking,
                 supports_tools: true,
+                supports_vision,
             };
 
             if let Ok(mut cache) = self.capabilities_cache.lock() {
@@ -331,6 +383,20 @@ impl Provider for OpenAiProvider {
                 && let Some(object) = payload.as_object_mut()
             {
                 object.insert("tools".into(), Value::Array(request.tools));
+            }
+
+            // `reasoning_effort` is the OpenAI-compatible spelling of how much
+            // reasoning to request. Servers that do not understand it reject
+            // the request, so it is only sent when the harness has decided
+            // the model supports reasoning.
+            if let Some(think) = request.think
+                && think.is_enabled()
+                && let Some(object) = payload.as_object_mut()
+            {
+                object.insert(
+                    "reasoning_effort".into(),
+                    Value::String(think.as_str().to_string()),
+                );
             }
 
             let mut response = self

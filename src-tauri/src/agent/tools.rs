@@ -99,6 +99,21 @@ pub fn tool_definitions() -> Vec<Value> {
         json!({
             "type": "function",
             "function": {
+                "name": "search_workspace",
+                "description": "Full-text search across the workspace's indexed documents. Ranks by relevance, matches on prefixes, and ignores accents, so 'cafe' finds 'Café'. Unlike search_code this reads the *contents* of PDFs, Word documents, and spreadsheets. Use this to find what a folder is about before reading files one by one.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "query": { "type": "string", "description": "The words to search for. Accents and case are ignored." },
+                        "max_results": { "type": "integer", "description": "Maximum number of hits to return. Defaults to 20." }
+                    },
+                    "required": ["query"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
                 "name": "find_symbol",
                 "description": "Look up a function, method, class, struct, or other symbol by name using the code knowledge graph. Prefer this over grepping: it returns the definition site, signature, and file directly.",
                 "parameters": {
@@ -256,6 +271,7 @@ pub fn is_registered_tool(name: &str) -> bool {
         "read_file"
             | "list_dir"
             | "search_code"
+            | "search_workspace"
             | "find_symbol"
             | "get_callers"
             | "get_callees"
@@ -291,6 +307,7 @@ pub fn summarize_tool_call(name: &str, arguments: &Value) -> String {
             }
         }
         "search_code" => format!("Search for \"{}\"", text("pattern")),
+        "search_workspace" => format!("Search workspace for \"{}\"", text("query")),
         "find_symbol" => format!("Find symbol {}", text("name")),
         "get_callers" => format!("Callers of {}", text("name")),
         "get_callees" => format!("Callees of {}", text("name")),
@@ -612,6 +629,68 @@ fn search_code(workspace: &Workspace, arguments: &Value) -> Result<ToolOutcome, 
 }
 
 /* -------------------------------------------------------------------------- */
+/* Full-text search                                                           */
+/* -------------------------------------------------------------------------- */
+
+/// Run a full-text search over the workspace's indexed documents.
+///
+/// The index is built by [`crate::search::index_workspace`], so this returns
+/// nothing until the workspace has been indexed. It is exposed as a tool
+/// because it is the fastest way for a model to find out what a folder of
+/// notes is about.
+pub async fn search_workspace(
+    pool: &sqlx::SqlitePool,
+    workspace_key: &str,
+    arguments: &Value,
+) -> Result<ToolOutcome, String> {
+    let query = arguments
+        .get("query")
+        .and_then(|value| value.as_str())
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| "Missing non-empty string argument 'query'.".to_string())?;
+
+    let max_results = arguments
+        .get("max_results")
+        .and_then(|value| value.as_u64())
+        .map(|value| (value as usize).clamp(1, crate::search::MAX_SEARCH_RESULTS))
+        .unwrap_or(20);
+
+    let hits = crate::search::search_workspace(pool, workspace_key, query, max_results).await?;
+
+    if hits.is_empty() {
+        return Ok(ToolOutcome {
+            ui_result: format!("No matches for \"{query}\""),
+            content_for_model: json!({
+                "query": query,
+                "matchCount": 0,
+                "hits": [],
+                "note": "No indexed document matched. The workspace may not be indexed yet, or the terms may not appear in any file.",
+            })
+            .to_string(),
+        });
+    }
+
+    let model_content = json!({
+        "query": query,
+        "matchCount": hits.len(),
+        "hits": hits.iter().map(|hit| json!({
+            "path": hit.path,
+            "name": hit.name,
+            "kind": hit.kind.as_str(),
+            "matchType": hit.match_type.as_str(),
+            "excerpt": hit.excerpt,
+        })).collect::<Vec<_>>(),
+    })
+    .to_string();
+
+    Ok(ToolOutcome {
+        ui_result: format!("{} matches", hits.len()),
+        content_for_model: model_content,
+    })
+}
+
+/* -------------------------------------------------------------------------- */
 /* Structural tools                                                           */
 /* -------------------------------------------------------------------------- */
 
@@ -888,6 +967,20 @@ pub fn resolve_command_cwd(
 }
 
 fn run_command(workspace: &Workspace, arguments: &Value) -> Result<ToolOutcome, String> {
+    run_command_cancellable(workspace, arguments, None)
+}
+
+/// Run a shell command with live cancellation polling and a 180s safety timeout.
+pub fn run_command_cancellable(
+    workspace: &Workspace,
+    arguments: &Value,
+    cancelled: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<ToolOutcome, String> {
+    use std::io::Read;
+    use std::process::Stdio;
+    use std::sync::atomic::Ordering;
+    use std::time::{Duration, Instant};
+
     let command = arguments
         .get("command")
         .and_then(|value| value.as_str())
@@ -897,28 +990,74 @@ fn run_command(workspace: &Workspace, arguments: &Value) -> Result<ToolOutcome, 
 
     let cwd = resolve_command_cwd(workspace, arguments)?;
 
-    let output = {
-        #[cfg(target_os = "windows")]
-        let mut cmd = {
-            let mut c = std::process::Command::new("cmd");
-            c.args(["/C", command]);
-            c
-        };
-        #[cfg(not(target_os = "windows"))]
-        let mut cmd = {
-            let mut c = std::process::Command::new("sh");
-            c.args(["-c", command]);
-            c
-        };
-
-        cmd.current_dir(&cwd)
-            .output()
-            .map_err(|error| format!("Could not execute command: {error}"))?
+    #[cfg(target_os = "windows")]
+    let mut cmd = {
+        let mut c = std::process::Command::new("cmd");
+        c.args(["/C", command]);
+        c
+    };
+    #[cfg(not(target_os = "windows"))]
+    let mut cmd = {
+        let mut c = std::process::Command::new("sh");
+        c.args(["-c", command]);
+        c
     };
 
-    let exit_code = output.status.code().unwrap_or(-1);
-    let raw_stdout = String::from_utf8_lossy(&output.stdout);
-    let raw_stderr = String::from_utf8_lossy(&output.stderr);
+    let mut child = cmd
+        .current_dir(&cwd)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| format!("Could not execute command: {error}"))?;
+
+    let mut child_stdout = child.stdout.take();
+    let mut child_stderr = child.stderr.take();
+
+    let out_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut s) = child_stdout {
+            let _ = s.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut s) = child_stderr {
+            let _ = s.read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let started = Instant::now();
+    let timeout = Duration::from_secs(180);
+
+    let status = loop {
+        if cancelled.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("Command cancelled by user.".to_string());
+        }
+        if started.elapsed() > timeout {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("Command timed out after 180 seconds.".to_string());
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => std::thread::sleep(Duration::from_millis(25)),
+            Err(error) => {
+                let _ = child.kill();
+                return Err(format!("Failed while waiting for command: {error}"));
+            }
+        }
+    };
+
+    let stdout_bytes = out_handle.join().unwrap_or_default();
+    let stderr_bytes = err_handle.join().unwrap_or_default();
+
+    let exit_code = status.code().unwrap_or(-1);
+    let raw_stdout = String::from_utf8_lossy(&stdout_bytes);
+    let raw_stderr = String::from_utf8_lossy(&stderr_bytes);
 
     let (stdout, stdout_truncated) = truncate_output(&raw_stdout, MAX_COMMAND_OUTPUT_CHARS);
     let (stderr, stderr_truncated) = truncate_output(&raw_stderr, MAX_COMMAND_OUTPUT_CHARS);
@@ -1717,6 +1856,36 @@ mod tests {
                 fs::read_to_string(real.path().join("note.txt")).unwrap(),
                 "hello\n"
             );
+        }
+    }
+
+    #[test]
+    fn run_command_cancellable_kills_running_process_when_cancelled() {
+        #[cfg(unix)]
+        {
+            use std::sync::Arc;
+            use std::sync::atomic::{AtomicBool, Ordering};
+
+            let temp = tempfile::tempdir().unwrap();
+            let workspace = Workspace::new(temp.path()).unwrap();
+            let flag = Arc::new(AtomicBool::new(false));
+            let trigger = Arc::clone(&flag);
+
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(40));
+                trigger.store(true, Ordering::Relaxed);
+            });
+
+            let started = std::time::Instant::now();
+            let result = run_command_cancellable(
+                &workspace,
+                &json!({ "command": "sleep 10" }),
+                Some(&flag),
+            );
+
+            assert!(result.is_err());
+            assert!(result.unwrap_err().contains("cancelled"));
+            assert!(started.elapsed() < std::time::Duration::from_secs(2));
         }
     }
 }

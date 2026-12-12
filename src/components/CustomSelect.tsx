@@ -1,9 +1,10 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { Fragment, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Check, ChevronDown } from "lucide-react";
 
 export type CustomSelectOption = {
   value: string;
   label: string;
+  group?: string;
 };
 
 type CustomSelectProps = {
@@ -64,6 +65,24 @@ export default function CustomSelect({
   const activeOption = options.find((opt) => opt.value === value);
   const displayLabel = activeOption?.label ?? placeholder;
 
+  const groupedSections = useMemo(() => {
+    const hasGroups = options.some((o) => Boolean(o.group));
+    if (!hasGroups) {
+      return [{ group: null as string | null, items: options }];
+    }
+    const map = new Map<string, CustomSelectOption[]>();
+    for (const opt of options) {
+      const key = opt.group ?? "Other";
+      const bucket = map.get(key);
+      if (bucket) bucket.push(opt);
+      else map.set(key, [opt]);
+    }
+    return Array.from(map.entries()).map(([group, items]) => ({
+      group,
+      items,
+    }));
+  }, [options]);
+
   return (
     <div
       className={`agent-model-picker ${className}`.trim()}
@@ -97,28 +116,43 @@ export default function CustomSelect({
             <div className="agent-workspace-menu-empty">{emptyLabel}</div>
           ) : (
             <div className="agent-model-menu-list">
-              {options.map((opt) => {
-                const isSelected = opt.value === value;
-                return (
-                  <button
-                    key={opt.value}
-                    type="button"
-                    role="option"
-                    aria-selected={isSelected}
-                    className={`agent-model-option ${
-                      isSelected ? "is-selected" : ""
-                    }`}
-                    onClick={() => {
-                      onChange(opt.value);
-                      setOpen(false);
-                    }}
-                    title={opt.label}
-                  >
-                    <span className="agent-model-option-label">{opt.label}</span>
-                    {isSelected && <Check size={13} />}
-                  </button>
-                );
-              })}
+              {groupedSections.map((section, sIdx) => (
+                <Fragment key={section.group ?? `ungrouped_${sIdx}`}>
+                  {section.group && (
+                    <div
+                      className={`agent-model-group-header ${
+                        sIdx > 0 ? "with-divider" : ""
+                      }`}
+                    >
+                      {section.group}
+                    </div>
+                  )}
+                  {section.items.map((opt) => {
+                    const isSelected = opt.value === value;
+                    return (
+                      <button
+                        key={opt.value}
+                        type="button"
+                        role="option"
+                        aria-selected={isSelected}
+                        className={`agent-model-option ${
+                          isSelected ? "is-selected" : ""
+                        }`}
+                        onClick={() => {
+                          onChange(opt.value);
+                          setOpen(false);
+                        }}
+                        title={opt.label}
+                      >
+                        <span className="agent-model-option-label">
+                          {opt.label}
+                        </span>
+                        {isSelected && <Check size={13} />}
+                      </button>
+                    );
+                  })}
+                </Fragment>
+              ))}
             </div>
           )}
         </div>

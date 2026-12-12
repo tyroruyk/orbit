@@ -197,7 +197,14 @@ impl Provider for OllamaProvider {
             if let Some(think) = request.think
                 && let Some(object) = payload.as_object_mut()
             {
-                object.insert("think".into(), Value::Bool(think));
+                // Ollama accepts a boolean or an effort level. The level is
+                // what lets the harness ask for *how much* reasoning rather
+                // than only whether to reason at all.
+                //
+                // The level strings are Ollama's own: it rejects the
+                // OpenAI-compatible spelling "none" outright, so "off" is sent
+                // as the boolean `false`.
+                object.insert("think".into(), think.ollama_think());
             }
 
             let mut response = self
@@ -306,6 +313,10 @@ impl OllamaProvider {
                 .capabilities
                 .iter()
                 .any(|capability| capability == "tools"),
+            supports_vision: parsed
+                .capabilities
+                .iter()
+                .any(|capability| capability == "vision"),
         })
     }
 }

@@ -8,11 +8,14 @@ import {
   deriveTitle,
   dropTurn,
   formatDuration,
+  groupSessionsByDate,
   groupToolTraces,
   isGraphTool,
   mergeReloadedTranscript,
   nextMessageId,
+  parseSessionTimestamp,
   retryPrompt,
+  sessionDayLabel,
   shortenPath,
   storedMessageId,
   streamingStatusLabel,
@@ -457,4 +460,85 @@ test("collectSubagentGroups falls back to a generic name", () => {
     trace("d0", "delegate", { arguments: {} }),
   ]);
   assert.equal(groups[0].agent, "subagent");
+});
+
+test("parseSessionTimestamp reads a SQLite timestamp as UTC", () => {
+  const parsed = parseSessionTimestamp("2026-03-05 14:30:00");
+  assert.ok(parsed);
+  // Read as UTC, not as the machine's local time.
+  assert.equal(parsed?.toISOString(), "2026-03-05T14:30:00.000Z");
+});
+
+test("parseSessionTimestamp reads a full ISO timestamp", () => {
+  const parsed = parseSessionTimestamp("2026-03-05T14:30:00.000Z");
+  assert.equal(parsed?.toISOString(), "2026-03-05T14:30:00.000Z");
+});
+
+test("parseSessionTimestamp rejects an empty or broken value", () => {
+  assert.equal(parseSessionTimestamp(""), null);
+  assert.equal(parseSessionTimestamp("   "), null);
+  assert.equal(parseSessionTimestamp("not a date"), null);
+});
+
+test("sessionDayLabel names today and yesterday", () => {
+  const now = new Date("2026-03-05T12:00:00Z");
+  assert.equal(
+    sessionDayLabel(new Date("2026-03-05T01:00:00Z"), now),
+    "Today"
+  );
+  assert.equal(
+    sessionDayLabel(new Date("2026-03-04T23:59:00Z"), now),
+    "Yesterday"
+  );
+});
+
+test("sessionDayLabel gives an older day its date", () => {
+  const now = new Date("2026-03-05T12:00:00Z");
+  const label = sessionDayLabel(new Date("2026-01-02T10:00:00Z"), now);
+  assert.notEqual(label, "Today");
+  assert.notEqual(label, "Yesterday");
+  assert.match(label, /Jan/);
+  // A day in the same year does not carry the year.
+  assert.doesNotMatch(label, /2026/);
+});
+
+test("sessionDayLabel carries the year for a day in another year", () => {
+  const now = new Date("2026-03-05T12:00:00Z");
+  const label = sessionDayLabel(new Date("2024-01-02T10:00:00Z"), now);
+  assert.match(label, /2024/);
+});
+
+test("groupSessionsByDate groups by day and keeps the order", () => {
+  const now = new Date("2026-03-05T12:00:00Z");
+  const groups = groupSessionsByDate(
+    [
+      { id: "a", title: "A", updatedAt: "2026-03-05 09:00:00" },
+      { id: "b", title: "B", updatedAt: "2026-03-05 08:00:00" },
+      { id: "c", title: "C", updatedAt: "2026-03-03 08:00:00" },
+    ],
+    now
+  );
+
+  assert.equal(groups.length, 2);
+  assert.equal(groups[0].label, "Today");
+  assert.deepEqual(
+    groups[0].sessions.map((s) => s.id),
+    ["a", "b"]
+  );
+  assert.equal(groups[1].sessions.length, 1);
+  assert.equal(groups[1].sessions[0].id, "c");
+});
+
+test("groupSessionsByDate keeps a session with no timestamp reachable", () => {
+  const groups = groupSessionsByDate(
+    [{ id: "a", title: "A", updatedAt: "" }],
+    new Date("2026-03-05T12:00:00Z")
+  );
+  assert.equal(groups.length, 1);
+  assert.equal(groups[0].label, "Older");
+  assert.equal(groups[0].sessions[0].id, "a");
+});
+
+test("groupSessionsByDate returns nothing for an empty list", () => {
+  assert.deepEqual(groupSessionsByDate([]), []);
 });

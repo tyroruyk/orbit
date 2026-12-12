@@ -12,7 +12,9 @@ import {
 } from "../lib/externalProvider";
 
 type ExternalApiSettingsProps = {
-  /** Called when the stored providers are loaded or changed, so the rest of the app can refresh. */
+  /** Preloaded providers from App state so Settings renders instantaneously without waiting on IPC. */
+  initialProviders?: ExternalProviderConfig[];
+  /** Called ONLY when providers are added, updated, or removed (never on mount). */
   onChanged?: (providers: ExternalProviderConfig[]) => void;
 };
 
@@ -24,15 +26,18 @@ type ExternalApiSettingsProps = {
  * local database and never returned to the frontend.
  */
 export default function ExternalApiSettings({
+  initialProviders,
   onChanged,
 }: ExternalApiSettingsProps) {
-  const [providers, setProviders] = useState<ExternalProviderConfig[]>([]);
+  const [providers, setProviders] = useState<ExternalProviderConfig[]>(
+    () => initialProviders ?? []
+  );
   const [editingId, setEditingId] = useState<string | null>(null);
   const [providerName, setProviderName] = useState("");
   const [baseUrl, setBaseUrl] = useState("");
   const [apiKey, setApiKey] = useState("");
   const [hasApiKey, setHasApiKey] = useState(false);
-  const [isLoading, setIsLoading] = useState(true);
+  const [isLoading, setIsLoading] = useState(() => initialProviders === undefined);
   const [isSaving, setIsSaving] = useState(false);
   const [isTesting, setIsTesting] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -52,7 +57,6 @@ export default function ExternalApiSettings({
         const loaded = await listExternalProviders();
         if (cancelled) return;
         setProviders(loaded);
-        onChanged?.(loaded);
       } catch (loadError) {
         if (cancelled) return;
         setError(

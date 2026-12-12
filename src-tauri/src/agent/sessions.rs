@@ -16,6 +16,15 @@ pub struct AgentSession {
     pub title: String,
     pub workspace: String,
     pub model: String,
+    /// Which mode the session belongs to: `"chat"` or `"code"`.
+    ///
+    /// A chat can hold a workspace too, so the workspace on its own does not
+    /// say which list the session belongs in. The mode does.
+    pub mode: String,
+    /// True when the session has been filed away from the active list.
+    pub archived: bool,
+    /// When the session was archived, if it was.
+    pub archived_at: Option<String>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -29,6 +38,13 @@ pub struct StoredAgentMessage {
     pub role: String,
     pub content: String,
     pub tool_calls: Option<Value>,
+    /// The model that produced this message, for assistant turns.
+    ///
+    /// The transcript is re-read from disk after every turn, so an answer has
+    /// to carry its model in the database — an in-memory stamp would not
+    /// survive a reload.
+    #[serde(default)]
+    pub model: Option<String>,
     pub created_at: String,
 }
 
@@ -63,40 +79,147 @@ pub fn new_session_id() -> String {
 }
 
 /// List the sessions for a workspace, most recently updated first.
+///
+/// Archived sessions are hidden unless `include_archived` is set, so the
+/// active list stays focused on the sessions the user is working in.
+///
+/// The mode and the folder narrow the list down. Chat and Code each keep
+/// their own list, and the folder decides which list a session is in — so
+/// loading one mode's chats must not drag in the other mode's sessions, or
+/// the sessions of every other folder the user has ever opened.
 pub async fn list_sessions(
     pool: &SqlitePool,
     workspace: Option<&str>,
+    include_archived: bool,
 ) -> Result<Vec<AgentSession>, String> {
-    let rows = match workspace {
-        Some(workspace) => sqlx::query(
-            "SELECT id, title, workspace, model, created_at, updated_at \
+    list_sessions_for_mode(pool, workspace, include_archived, None).await
+}
+
+/// List the sessions of one mode, most recently updated first.
+///
+/// A `mode` of `None` returns the sessions of every mode, which is what the
+/// caller wants when it needs the whole set — the folder listing, or a
+/// lookup by id.
+pub async fn list_sessions_for_mode(
+    pool: &SqlitePool,
+    workspace: Option<&str>,
+    include_archived: bool,
+    mode: Option<&str>,
+) -> Result<Vec<AgentSession>, String> {
+    let rows = match (workspace, include_archived, mode) {
+        (Some(workspace), false, Some(mode)) => {
+            sqlx::query(
+                "SELECT id, title, workspace, model, mode, archived, archived_at, created_at, updated_at \
+                 FROM agent_sessions WHERE workspace = $1 AND mode = $2 AND archived = 0 \
+                 ORDER BY updated_at DESC, rowid DESC LIMIT 100",
+            )
+            .bind(workspace)
+            .bind(mode)
+            .fetch_all(pool)
+            .await
+            .map_err(|error| error.to_string())?
+        }
+        (Some(workspace), true, Some(mode)) => {
+            sqlx::query(
+                "SELECT id, title, workspace, model, mode, archived, archived_at, created_at, updated_at \
+                 FROM agent_sessions WHERE workspace = $1 AND mode = $2 \
+                 ORDER BY updated_at DESC, rowid DESC LIMIT 100",
+            )
+            .bind(workspace)
+            .bind(mode)
+            .fetch_all(pool)
+            .await
+            .map_err(|error| error.to_string())?
+        }
+        (Some(workspace), false, None) => {
+            sqlx::query(
+                "SELECT id, title, workspace, model, mode, archived, archived_at, created_at, updated_at \
+                 FROM agent_sessions WHERE workspace = $1 AND archived = 0 \
+                 ORDER BY updated_at DESC, rowid DESC LIMIT 100",
+            )
+            .bind(workspace)
+            .fetch_all(pool)
+            .await
+            .map_err(|error| error.to_string())?
+        }
+        (Some(workspace), true, None) => {
+            sqlx::query(
+                "SELECT id, title, workspace, model, mode, archived, archived_at, created_at, updated_at \
                  FROM agent_sessions WHERE workspace = $1 \
                  ORDER BY updated_at DESC, rowid DESC LIMIT 100",
-        )
-        .bind(workspace)
-        .fetch_all(pool)
-        .await
-        .map_err(|error| error.to_string())?,
-        None => sqlx::query(
-            "SELECT id, title, workspace, model, created_at, updated_at \
+            )
+            .bind(workspace)
+            .fetch_all(pool)
+            .await
+            .map_err(|error| error.to_string())?
+        }
+        (None, false, Some(mode)) => {
+            sqlx::query(
+                "SELECT id, title, workspace, model, mode, archived, archived_at, created_at, updated_at \
+                 FROM agent_sessions WHERE mode = $1 AND archived = 0 \
+                 ORDER BY updated_at DESC, rowid DESC LIMIT 100",
+            )
+            .bind(mode)
+            .fetch_all(pool)
+            .await
+            .map_err(|error| error.to_string())?
+        }
+        (None, true, Some(mode)) => {
+            sqlx::query(
+                "SELECT id, title, workspace, model, mode, archived, archived_at, created_at, updated_at \
+                 FROM agent_sessions WHERE mode = $1 \
+                 ORDER BY updated_at DESC, rowid DESC LIMIT 100",
+            )
+            .bind(mode)
+            .fetch_all(pool)
+            .await
+            .map_err(|error| error.to_string())?
+        }
+        (None, false, None) => {
+            sqlx::query(
+                "SELECT id, title, workspace, model, mode, archived, archived_at, created_at, updated_at \
+                 FROM agent_sessions WHERE archived = 0 \
+                 ORDER BY updated_at DESC, rowid DESC LIMIT 100",
+            )
+            .fetch_all(pool)
+            .await
+            .map_err(|error| error.to_string())?
+        }
+        (None, true, None) => {
+            sqlx::query(
+                "SELECT id, title, workspace, model, mode, archived, archived_at, created_at, updated_at \
                  FROM agent_sessions ORDER BY updated_at DESC, rowid DESC LIMIT 100",
-        )
-        .fetch_all(pool)
-        .await
-        .map_err(|error| error.to_string())?,
+            )
+            .fetch_all(pool)
+            .await
+            .map_err(|error| error.to_string())?
+        }
     };
 
-    Ok(rows
-        .iter()
-        .map(|row| AgentSession {
-            id: row.get::<String, _>("id"),
-            title: row.get::<String, _>("title"),
-            workspace: row.get::<String, _>("workspace"),
-            model: row.get::<String, _>("model"),
-            created_at: row.get::<String, _>("created_at"),
-            updated_at: row.get::<String, _>("updated_at"),
-        })
-        .collect())
+    Ok(rows.iter().map(session_from_row).collect())
+}
+
+/// Read a session out of a result row.
+fn session_from_row(row: &sqlx::sqlite::SqliteRow) -> AgentSession {
+    let archived_at: Option<String> = row.get("archived_at");
+    AgentSession {
+        id: row.get::<String, _>("id"),
+        title: row.get::<String, _>("title"),
+        workspace: row.get::<String, _>("workspace"),
+        model: row.get::<String, _>("model"),
+        // A row without a mode predates the column, and every session back
+        // then was a code session.
+        mode: row
+            .try_get::<Option<String>, _>("mode")
+            .ok()
+            .flatten()
+            .filter(|mode| !mode.trim().is_empty())
+            .unwrap_or_else(|| "code".to_string()),
+        archived: row.get::<i64, _>("archived") != 0,
+        archived_at,
+        created_at: row.get::<String, _>("created_at"),
+        updated_at: row.get::<String, _>("updated_at"),
+    }
 }
 
 /// Load every message in a session, oldest first.
@@ -105,7 +228,7 @@ pub async fn list_messages(
     session_id: &str,
 ) -> Result<Vec<StoredAgentMessage>, String> {
     let rows = sqlx::query(
-        "SELECT id, session_id, role, content, tool_calls, created_at \
+        "SELECT id, session_id, role, content, tool_calls, model, created_at \
          FROM agent_messages WHERE session_id = $1 ORDER BY id ASC LIMIT 500",
     )
     .bind(session_id)
@@ -125,6 +248,9 @@ pub async fn list_messages(
                 tool_calls: tool_calls
                     .filter(|text| !text.is_empty())
                     .and_then(|text| serde_json::from_str(&text).ok()),
+                model: row
+                    .get::<Option<String>, _>("model")
+                    .filter(|model| !model.trim().is_empty()),
                 created_at: row.get::<String, _>("created_at"),
             }
         })
@@ -132,25 +258,30 @@ pub async fn list_messages(
 }
 
 /// Insert a message into a session.
+///
+/// `model` records which model produced the message, so an assistant answer
+/// can say so even after the transcript is reloaded from disk.
 pub async fn insert_message(
     pool: &SqlitePool,
     session_id: &str,
     role: &str,
     content: &str,
     tool_calls: Option<&Value>,
+    model: Option<&str>,
 ) -> Result<i64, String> {
     let serialized = tool_calls
         .map(|value| value.to_string())
         .unwrap_or_default();
 
     let result = sqlx::query(
-        "INSERT INTO agent_messages (session_id, role, content, tool_calls) \
-         VALUES ($1, $2, $3, $4)",
+        "INSERT INTO agent_messages (session_id, role, content, tool_calls, model) \
+         VALUES ($1, $2, $3, $4, $5)",
     )
     .bind(session_id)
     .bind(role)
     .bind(content)
     .bind(serialized)
+    .bind(model.map(str::trim).filter(|value| !value.is_empty()))
     .execute(pool)
     .await
     .map_err(|error| error.to_string())?;
@@ -186,21 +317,28 @@ pub async fn delete_messages_from(
 }
 
 /// Insert a session.
+///
+/// `mode` records which list the session belongs in — `"chat"` or `"code"`.
 pub async fn insert_session(
     pool: &SqlitePool,
     id: &str,
     title: &str,
     workspace: &str,
     model: &str,
+    mode: &str,
 ) -> Result<(), String> {
-    sqlx::query("INSERT INTO agent_sessions (id, title, workspace, model) VALUES ($1, $2, $3, $4)")
-        .bind(id)
-        .bind(title)
-        .bind(workspace)
-        .bind(model)
-        .execute(pool)
-        .await
-        .map_err(|error| error.to_string())?;
+    sqlx::query(
+        "INSERT INTO agent_sessions (id, title, workspace, model, mode) \
+         VALUES ($1, $2, $3, $4, $5)",
+    )
+    .bind(id)
+    .bind(title)
+    .bind(workspace)
+    .bind(model)
+    .bind(mode)
+    .execute(pool)
+    .await
+    .map_err(|error| error.to_string())?;
 
     Ok(())
 }
@@ -260,9 +398,255 @@ pub async fn delete_session(pool: &SqlitePool, id: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Fork a session by creating a new session with a copy of its message history.
+pub async fn fork_session(pool: &SqlitePool, source_id: &str) -> Result<AgentSession, String> {
+    let row = sqlx::query(
+        "SELECT id, title, workspace, model, mode, archived, archived_at, created_at, updated_at \
+         FROM agent_sessions WHERE id = $1 LIMIT 1",
+    )
+    .bind(source_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|error| error.to_string())?
+    .ok_or_else(|| format!("Session '{source_id}' not found."))?;
+
+    let source_title: String = row.get("title");
+    let source_workspace: String = row.get("workspace");
+    let source_model: String = row.get("model");
+    // A fork stays in the mode of its source — otherwise forking a chat would
+    // file the copy under the wrong list.
+    let source_mode: String = row
+        .try_get::<Option<String>, _>("mode")
+        .ok()
+        .flatten()
+        .filter(|mode| !mode.trim().is_empty())
+        .unwrap_or_else(|| "code".to_string());
+
+    let new_id = new_session_id();
+    let new_title = format!("{source_title} (fork)");
+    insert_session(
+        pool,
+        &new_id,
+        &new_title,
+        &source_workspace,
+        &source_model,
+        &source_mode,
+    )
+    .await?;
+
+    let messages = list_messages(pool, source_id).await?;
+    for msg in messages {
+        insert_message(
+            pool,
+            &new_id,
+            &msg.role,
+            &msg.content,
+            msg.tool_calls.as_ref(),
+            msg.model.as_deref(),
+        )
+        .await?;
+    }
+
+    let created_row = sqlx::query(
+        "SELECT id, title, workspace, model, mode, archived, archived_at, created_at, updated_at \
+         FROM agent_sessions WHERE id = $1 LIMIT 1",
+    )
+    .bind(&new_id)
+    .fetch_one(pool)
+    .await
+    .map_err(|error| error.to_string())?;
+
+    Ok(session_from_row(&created_row))
+}
+
+/// File a session away from the active list, or bring it back.
+///
+/// Archiving keeps the transcript on disk — it only hides the session from the
+/// active list, so it can be restored later. `updated_at` is left alone: the
+/// session's place in the active list is not what archiving changes.
+pub async fn set_session_archived(
+    pool: &SqlitePool,
+    id: &str,
+    archived: bool,
+) -> Result<(), String> {
+    let archived_flag = if archived { 1 } else { 0 };
+
+    if archived {
+        sqlx::query(
+            "UPDATE agent_sessions \
+             SET archived = $1, archived_at = CURRENT_TIMESTAMP WHERE id = $2",
+        )
+        .bind(archived_flag)
+        .bind(id)
+        .execute(pool)
+        .await
+        .map_err(|error| error.to_string())?;
+    } else {
+        sqlx::query(
+            "UPDATE agent_sessions SET archived = $1, archived_at = NULL WHERE id = $2",
+        )
+        .bind(archived_flag)
+        .bind(id)
+        .execute(pool)
+        .await
+        .map_err(|error| error.to_string())?;
+    }
+
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A pool with the real schema, for the archive tests.
+    async fn test_pool() -> (tempfile::TempDir, SqlitePool) {
+        let temp = tempfile::tempdir().unwrap();
+        let pool = crate::db::init_pool(&temp.path().join("orbit.db"))
+            .await
+            .unwrap();
+        (temp, pool)
+    }
+
+    #[tokio::test]
+    async fn an_archived_session_leaves_the_active_list() {
+        let (_temp, pool) = test_pool().await;
+        insert_session(&pool, "s1", "First", "/ws", "model", "code").await.unwrap();
+
+        let active = list_sessions(&pool, None, false).await.unwrap();
+        assert_eq!(active.len(), 1);
+        assert!(!active[0].archived);
+
+        set_session_archived(&pool, "s1", true).await.unwrap();
+
+        let active = list_sessions(&pool, None, false).await.unwrap();
+        assert!(active.is_empty(), "an archived session is hidden from the active list");
+
+        let all = list_sessions(&pool, None, true).await.unwrap();
+        assert_eq!(all.len(), 1);
+        assert!(all[0].archived);
+        assert!(all[0].archived_at.is_some());
+    }
+
+    #[tokio::test]
+    async fn an_archived_session_comes_back_when_unarchived() {
+        let (_temp, pool) = test_pool().await;
+        insert_session(&pool, "s1", "First", "/ws", "model", "code").await.unwrap();
+        set_session_archived(&pool, "s1", true).await.unwrap();
+
+        set_session_archived(&pool, "s1", false).await.unwrap();
+
+        let active = list_sessions(&pool, None, false).await.unwrap();
+        assert_eq!(active.len(), 1);
+        assert!(!active[0].archived);
+        assert!(
+            active[0].archived_at.is_none(),
+            "unarchiving clears the archive timestamp"
+        );
+    }
+
+    #[tokio::test]
+    async fn archiving_one_session_leaves_the_others_alone() {
+        let (_temp, pool) = test_pool().await;
+        insert_session(&pool, "s1", "First", "/ws", "model", "code").await.unwrap();
+        insert_session(&pool, "s2", "Second", "/ws", "model", "code").await.unwrap();
+
+        set_session_archived(&pool, "s1", true).await.unwrap();
+
+        let active = list_sessions(&pool, None, false).await.unwrap();
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].id, "s2");
+    }
+
+    #[tokio::test]
+    async fn a_fork_of_an_archived_session_starts_active() {
+        let (_temp, pool) = test_pool().await;
+        insert_session(&pool, "s1", "First", "/ws", "model", "code").await.unwrap();
+        set_session_archived(&pool, "s1", true).await.unwrap();
+
+        let forked = fork_session(&pool, "s1").await.unwrap();
+
+        assert!(!forked.archived);
+        assert_eq!(forked.title, "First (fork)");
+    }
+
+    #[tokio::test]
+    async fn a_session_keeps_the_mode_it_was_created_in() {
+        let (_temp, pool) = test_pool().await;
+        insert_session(&pool, "s1", "Chat", "/ws", "model", "chat").await.unwrap();
+
+        let list = list_sessions(&pool, None, true).await.unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].mode, "chat");
+    }
+
+    #[tokio::test]
+    async fn a_fork_stays_in_the_mode_of_its_source() {
+        let (_temp, pool) = test_pool().await;
+        insert_session(&pool, "s1", "Chat", "/ws", "model", "chat").await.unwrap();
+
+        let forked = fork_session(&pool, "s1").await.unwrap();
+
+        assert_eq!(forked.mode, "chat");
+    }
+
+    #[tokio::test]
+    async fn a_mode_only_lists_the_sessions_of_that_mode() {
+        let (_temp, pool) = test_pool().await;
+        insert_session(&pool, "chat_1", "Chat", "/ws", "model", "chat").await.unwrap();
+        insert_session(&pool, "code_1", "Code", "/ws", "model", "code").await.unwrap();
+
+        let chats = list_sessions_for_mode(&pool, Some("/ws"), false, Some("chat"))
+            .await
+            .unwrap();
+        let codes = list_sessions_for_mode(&pool, Some("/ws"), false, Some("code"))
+            .await
+            .unwrap();
+
+        // The same folder in both modes must not cross the lists.
+        assert_eq!(chats.len(), 1);
+        assert_eq!(chats[0].id, "chat_1");
+        assert_eq!(codes.len(), 1);
+        assert_eq!(codes[0].id, "code_1");
+    }
+
+    #[tokio::test]
+    async fn a_mode_only_lists_the_sessions_of_its_folder() {
+        let (_temp, pool) = test_pool().await;
+        insert_session(&pool, "in_ws", "Here", "/ws", "model", "chat").await.unwrap();
+        insert_session(&pool, "in_other", "Elsewhere", "/other", "model", "chat")
+            .await
+            .unwrap();
+
+        let list =
+            list_sessions_for_mode(&pool, Some("/ws"), false, Some("chat")).await.unwrap();
+
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].id, "in_ws");
+    }
+
+    #[tokio::test]
+    async fn a_chat_with_no_folder_is_listed_under_the_empty_folder() {
+        // The chat that is not about a folder has its own scope, and it is
+        // reached by asking for the empty workspace.
+        let (_temp, pool) = test_pool().await;
+        insert_session(&pool, "loose", "Hello", "", "model", "chat").await.unwrap();
+        insert_session(&pool, "filed", "In a folder", "/ws", "model", "chat")
+            .await
+            .unwrap();
+
+        let loose = list_sessions_for_mode(&pool, Some(""), false, Some("chat"))
+            .await
+            .unwrap();
+        let filed = list_sessions_for_mode(&pool, Some("/ws"), false, Some("chat"))
+            .await
+            .unwrap();
+
+        assert_eq!(loose.len(), 1);
+        assert_eq!(loose[0].id, "loose");
+        assert_eq!(filed.len(), 1);
+        assert_eq!(filed[0].id, "filed");
+    }
 
     #[test]
     fn derives_a_readable_title() {

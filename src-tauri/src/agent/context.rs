@@ -125,30 +125,35 @@ pub fn apply_manage_context(
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| "compact_history requires a non-empty `summary`.".to_string())?;
 
-            // Keep index 0 (system prompt) and the last 2 messages (the current
-            // assistant tool_call turn, if present, and any trailing user prompt).
-            if conversation.len() <= 3 {
-                let msg = "Conversation is already compact; nothing to remove.".to_string();
-                return Ok((msg.clone(), msg));
-            }
+            // The cut point is chosen by the shared planner rather than by a
+            // raw index, because a raw index can land between an assistant's
+            // tool call and the tool result that answers it. An
+            // OpenAI-compatible server rejects that turn.
+            let plan = match crate::agent::autocompact::plan_compaction(conversation, pins) {
+                Some(plan) => plan,
+                None => {
+                    let msg = "Conversation is already compact; nothing to remove.".to_string();
+                    return Ok((msg.clone(), msg));
+                }
+            };
 
-            let system_msg = conversation[0].clone();
-            let tail_start = conversation.len().saturating_sub(2);
-            let removed_count = tail_start.saturating_sub(1);
-            let tail: Vec<Value> = conversation[tail_start..].to_vec();
-
+            // The model's own summary replaces the generated one: it knows what
+            // it found, which is worth more than a mechanical listing.
             let mut compacted_text = format!("[COMPACTED CONTEXT]\n{summary}");
             if !pins.is_empty() {
                 compacted_text.push_str(&pins.render_block());
             }
 
-            conversation.clear();
-            conversation.push(system_msg);
-            conversation.push(json!({
+            let mut next = Vec::with_capacity(plan.conversation.len());
+            next.push(plan.conversation[0].clone());
+            next.push(json!({
                 "role": "user",
                 "content": compacted_text,
             }));
-            conversation.extend(tail);
+            next.extend(plan.conversation[2..].iter().cloned());
+
+            let removed_count = plan.removed_messages;
+            *conversation = next;
 
             let msg = format!("Compacted {removed_count} earlier messages into summary.");
             Ok((msg.clone(), msg))
@@ -215,7 +220,8 @@ mod tests {
             json!({ "role": "user", "content": "step 1" }),
             json!({ "role": "assistant", "content": "did 1" }),
             json!({ "role": "tool", "tool_call_id": "c1", "content": "big output" }),
-            json!({ "role": "assistant", "content": "calling manage_context" }),
+            json!({ "role": "user", "content": "step 2" }),
+            json!({ "role": "user", "content": "step 3" }),
         ];
         let mut pins = ContextPins::default();
 
@@ -233,11 +239,107 @@ mod tests {
         )
         .expect("compact should succeed");
 
-        assert!(res.contains("Compacted 2 earlier messages"));
+        // The oldest request and its answer go together: three messages.
+        assert!(res.contains("Compacted 3 earlier messages"));
         assert_eq!(conversation[0]["role"], "system");
         let summary_content = conversation[1]["content"].as_str().unwrap();
         assert!(summary_content.contains("Completed step 1."));
         assert!(summary_content.contains("test_cmd"));
         assert!(summary_content.contains("cargo test"));
+
+        // The last two user turns survive.
+        let turns: Vec<&str> = conversation
+            .iter()
+            .filter(|message| message.get("role").and_then(Value::as_str) == Some("user"))
+            .filter_map(|message| message.get("content").and_then(Value::as_str))
+            .collect();
+        assert!(turns.contains(&"step 2"));
+        assert!(turns.contains(&"step 3"));
+        assert!(!turns.contains(&"step 1"));
+    }
+
+    #[test]
+    fn compacting_never_orphans_a_tool_result() {
+        // The old implementation cut at a raw index, which could land between
+        // an assistant's tool call and the tool result that answers it. An
+        // OpenAI-compatible server rejects that turn.
+        let mut conversation = vec![
+            json!({ "role": "system", "content": "sys" }),
+            json!({ "role": "user", "content": "step 1" }),
+            json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{
+                    "id": "c1",
+                    "type": "function",
+                    "function": { "name": "read_file", "arguments": "{}" }
+                }]
+            }),
+            json!({ "role": "tool", "tool_call_id": "c1", "content": "big output" }),
+            json!({ "role": "user", "content": "step 2" }),
+            json!({ "role": "user", "content": "step 3" }),
+        ];
+        let mut pins = ContextPins::default();
+
+        apply_manage_context(
+            &json!({ "action": "compact_history", "summary": "Read a file." }),
+            &mut conversation,
+            &mut pins,
+        )
+        .expect("compact should succeed");
+
+        // Every tool result answers an assistant call that came before it.
+        let mut requested: Vec<String> = Vec::new();
+        let mut answered: Vec<String> = Vec::new();
+        for message in &conversation {
+            match message.get("role").and_then(Value::as_str).unwrap_or_default() {
+                "assistant" => {
+                    if let Some(calls) = message.get("tool_calls").and_then(Value::as_array) {
+                        for call in calls {
+                            if let Some(id) = call.get("id").and_then(Value::as_str) {
+                                requested.push(id.to_string());
+                            }
+                        }
+                    }
+                }
+                "tool" => {
+                    let id = message
+                        .get("tool_call_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    assert!(
+                        requested.iter().any(|existing| existing == id),
+                        "tool result {id} has no matching assistant tool call"
+                    );
+                    answered.push(id.to_string());
+                }
+                _ => {}
+            }
+        }
+        for id in &requested {
+            assert!(
+                answered.iter().any(|existing| existing == id),
+                "assistant tool call {id} has no matching tool result"
+            );
+        }
+    }
+
+    #[test]
+    fn compacting_a_short_conversation_does_nothing() {
+        let mut conversation = vec![
+            json!({ "role": "system", "content": "sys" }),
+            json!({ "role": "user", "content": "hello" }),
+        ];
+        let mut pins = ContextPins::default();
+
+        let (res, _) = apply_manage_context(
+            &json!({ "action": "compact_history", "summary": "Nothing to say." }),
+            &mut conversation,
+            &mut pins,
+        )
+        .expect("compact should not error");
+
+        assert!(res.contains("already compact"));
+        assert_eq!(conversation.len(), 2);
     }
 }

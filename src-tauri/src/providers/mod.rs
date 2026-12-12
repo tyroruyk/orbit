@@ -70,6 +70,37 @@ fn to_openai_message(message: &Value) -> Value {
         );
     }
 
+    // Translate attached images into OpenAI's multimodal content array.
+    if let Some(images) = rendered
+        .remove("images")
+        .and_then(|v| v.as_array().cloned())
+        .filter(|arr| !arr.is_empty())
+    {
+        let text = rendered
+            .get("content")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let mut parts = Vec::with_capacity(images.len() + 1);
+        if !text.is_empty() {
+            parts.push(json!({ "type": "text", "text": text }));
+        }
+        for img in images {
+            if let Some(raw) = img.as_str() {
+                let url = if raw.starts_with("data:") || raw.starts_with("http://") || raw.starts_with("https://") {
+                    raw.to_string()
+                } else {
+                    format!("data:image/png;base64,{raw}")
+                };
+                parts.push(json!({
+                    "type": "image_url",
+                    "image_url": { "url": url }
+                }));
+            }
+        }
+        rendered.insert("content".to_string(), Value::Array(parts));
+    }
+
     Value::Object(rendered)
 }
 
@@ -126,6 +157,24 @@ fn to_ollama_message(message: &Value) -> Value {
         return Value::Object(rendered);
     }
 
+    // Ollama expects raw base64 strings in `images`, without the data URL prefix.
+    if let Some(images) = object.get("images").and_then(Value::as_array) {
+        let mut rendered = object.clone();
+        let cleaned: Vec<Value> = images
+            .iter()
+            .filter_map(|v| v.as_str())
+            .map(|raw| {
+                let b64 = match raw.split_once(";base64,") {
+                    Some((_, rest)) => rest,
+                    None => raw,
+                };
+                Value::String(b64.to_string())
+            })
+            .collect();
+        rendered.insert("images".to_string(), Value::Array(cleaned));
+        return Value::Object(rendered);
+    }
+
     message.clone()
 }
 
@@ -143,10 +192,12 @@ pub fn tool_result_message(call_id: &str, tool_name: &str, content: &str) -> Val
 }
 
 /// What a model is capable of.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ModelCapabilities {
     pub supports_thinking: bool,
     pub supports_tools: bool,
+    pub supports_vision: bool,
 }
 
 /// A tool call requested by the model.
@@ -168,6 +219,61 @@ pub enum StreamChunk {
     ToolCall(ToolCall),
 }
 
+/// How much reasoning effort to ask a model for.
+///
+/// This lives in the provider layer rather than the agent layer because it is
+/// part of the wire format: Ollama and OpenAI-compatible servers spell it
+/// differently, and the mapping belongs next to the code that sends it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ReasoningEffort {
+    /// No reasoning output at all.
+    Off,
+    /// A little reasoning.
+    Low,
+    /// The default for a request that needs real work.
+    #[default]
+    Medium,
+    /// Deep reasoning.
+    High,
+}
+
+impl ReasoningEffort {
+    /// The effort as an OpenAI-compatible `reasoning_effort` value.
+    ///
+    /// This spelling is **not** shared with Ollama. OpenAI-compatible servers
+    /// accept `"none"`, `"low"`, `"medium"`, and `"high"`; Ollama's `think`
+    /// field accepts only `"high"`, `"medium"`, `"low"`, `"max"`, `true`, and
+    /// `false`. Sending `"none"` to Ollama is a 400, so each provider uses its
+    /// own mapping — see [`ReasoningEffort::ollama_think`].
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ReasoningEffort::Off => "none",
+            ReasoningEffort::Low => "low",
+            ReasoningEffort::Medium => "medium",
+            ReasoningEffort::High => "high",
+        }
+    }
+
+    /// The effort as an Ollama `think` value.
+    ///
+    /// Ollama rejects the string `"none"`, so "off" has to be spelled as the
+    /// boolean `false` and the rest as a level string.
+    pub fn ollama_think(self) -> Value {
+        match self {
+            ReasoningEffort::Off => Value::Bool(false),
+            ReasoningEffort::Low => Value::String("low".to_string()),
+            ReasoningEffort::Medium => Value::String("medium".to_string()),
+            ReasoningEffort::High => Value::String("high".to_string()),
+        }
+    }
+
+    /// Whether any reasoning output is being requested.
+    pub fn is_enabled(self) -> bool {
+        !matches!(self, ReasoningEffort::Off)
+    }
+}
+
 /// A request to a chat model.
 #[derive(Debug, Clone)]
 pub struct ChatRequest {
@@ -176,8 +282,12 @@ pub struct ChatRequest {
     pub messages: Vec<Value>,
     /// Tool schemas, in the OpenAI function-calling shape.
     pub tools: Vec<Value>,
-    /// Whether to request reasoning output.
-    pub think: Option<bool>,
+    /// How much reasoning to request.
+    ///
+    /// `None` means "do not mention it": the provider's own default applies.
+    /// `Some(Off)` means "explicitly do not think", which is a different
+    /// instruction to a thinking-capable model.
+    pub think: Option<ReasoningEffort>,
     pub num_ctx: u64,
     pub temperature: f64,
     pub keep_alive: &'static str,

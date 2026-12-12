@@ -1,0 +1,1219 @@
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { Channel, invoke } from "@tauri-apps/api/core";
+import {
+  AlertTriangle,
+  Folder,
+  FolderPlus,
+  Loader2,
+} from "lucide-react";
+import { bottomScrollTop, isNearBottom } from "../../lib/agentScroll";
+import type { AgentModel } from "../../lib/externalProvider";
+import { SLASH_COMMANDS, parseSlashCommand } from "../../lib/slashCommands";
+import type { ThinkingPolicy } from "../../lib/thinking";
+import {
+  mergeTranscript,
+  splitStreamingTail,
+  streamingReplyBelongsTo,
+} from "../../lib/transcript";
+import type {
+  AgentChatResponse,
+  AgentEvent,
+  AgentSession,
+  AppMode,
+  ChatAttachment,
+  ChatMessage,
+  CommandMode,
+  HarnessProfile,
+  InspectorTab,
+  MeterSnapshot,
+  PendingApproval,
+  StoredAgentMessage,
+  TopbarIndexStats,
+  WorkspaceEntry,
+  WorkspaceFileEntry,
+} from "../../lib/types";
+import ApprovalCard from "./ApprovalCard";
+import Composer from "./Composer";
+import ConsoleTopbar from "./ConsoleTopbar";
+import MessageItem from "./MessageItem";
+import ResourceMeter from "./ResourceMeter";
+import { useAgentStream } from "./useAgentStream";
+
+type HarnessConsoleProps = {
+  mode: AppMode;
+  workspace: WorkspaceEntry | null;
+  workspaces: WorkspaceEntry[];
+  session: AgentSession | null;
+  models: AgentModel[];
+  selectedModelKey: string;
+  supportsVision: boolean;
+  harnessProfile: HarnessProfile;
+  commandMode: CommandMode;
+  thinkingPolicy: ThinkingPolicy;
+  workspaceFiles: WorkspaceFileEntry[];
+  graphStats: TopbarIndexStats | null;
+  isBuildingGraph: boolean;
+  inspectorOpen: boolean;
+  onSelectModel: (key: string) => void;
+  onSelectProfile: (profile: HarnessProfile) => void;
+  onSelectThinkingPolicy: (policy: ThinkingPolicy) => void;
+  onSelectWorkspace: (path: string) => void;
+  onAddWorkspace: () => void;
+  onRebuildGraph: () => void;
+  onToggleInspector: (tab?: InspectorTab) => void;
+  onOpenPalette: () => void;
+  onEnsureSession: (firstPrompt: string) => Promise<AgentSession | null>;
+  onTurnCompleted: (hadWorkspaceMutation: boolean) => void;
+  onNewSession: () => void;
+  onRunningSessionChange: (sessionId: string | null) => void;
+  pendingApprovals: PendingApproval[];
+  onAppendApproval: (approval: PendingApproval) => void;
+  onClearApprovals: () => void;
+  onResolveApproval: (
+    approval: PendingApproval,
+    approved: boolean,
+    allowForSession?: boolean
+  ) => void;
+  composerInsertText: string | null;
+  onConsumeComposerInsert: () => void;
+};
+
+type FileRestoreEntry = {
+  path: string;
+  existed?: boolean;
+  oldText?: string;
+  oldString?: string;
+  newString?: string;
+};
+
+let nextRequestId = 1;
+
+function storedToChat(msg: StoredAgentMessage): ChatMessage {
+  return {
+    id: `db_${msg.id}`,
+    dbId: msg.id,
+    role:
+      msg.role === "user"
+        ? "user"
+        : msg.role === "system"
+        ? "system"
+        : "assistant",
+    content: msg.content,
+    toolCalls: msg.toolCalls ?? undefined,
+    model: msg.model ?? undefined,
+  };
+}
+
+/** Extract reversible file edits in reverse chronological order from a slice of turns. */
+function collectFileUndoEntries(slice: ChatMessage[]): FileRestoreEntry[] {
+  const entries: FileRestoreEntry[] = [];
+  for (const msg of slice) {
+    if (!msg.toolCalls) continue;
+    for (const call of msg.toolCalls) {
+      if (call.status !== "completed") continue;
+      if (call.name !== "write_file" && call.name !== "edit_file") continue;
+      const args = call.arguments ?? {};
+      const undo = args._undo as
+        | { path?: string; existed?: boolean; oldText?: string }
+        | undefined;
+      if (undo && typeof undo.path === "string") {
+        entries.push({
+          path: undo.path,
+          existed: undo.existed,
+          oldText: undo.oldText,
+        });
+      } else if (typeof args.path === "string") {
+        entries.push({
+          path: args.path,
+          oldString:
+            typeof args.old_string === "string" ? args.old_string : undefined,
+          newString:
+            typeof args.new_string === "string" ? args.new_string : undefined,
+        });
+      }
+    }
+  }
+  entries.reverse();
+  return entries;
+}
+
+export default function HarnessConsole({
+  mode,
+  workspace,
+  workspaces,
+  session,
+  models,
+  selectedModelKey,
+  supportsVision,
+  harnessProfile,
+  commandMode,
+  thinkingPolicy,
+  workspaceFiles,
+  graphStats,
+  isBuildingGraph,
+  inspectorOpen,
+  onSelectModel,
+  onSelectProfile,
+  onSelectThinkingPolicy,
+  onSelectWorkspace,
+  onAddWorkspace,
+  onRebuildGraph,
+  onToggleInspector,
+  onOpenPalette,
+  onEnsureSession,
+  onTurnCompleted,
+  onNewSession,
+  onRunningSessionChange,
+  pendingApprovals,
+  onAppendApproval,
+  onClearApprovals,
+  onResolveApproval,
+  composerInsertText,
+  onConsumeComposerInsert,
+}: HarnessConsoleProps) {
+  const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [input, setInput] = useState("");
+  const [attachments, setAttachments] = useState<ChatAttachment[]>([]);
+  const [isStreaming, setIsStreaming] = useState(false);
+  const [isStopping, setIsStopping] = useState(false);
+  const [meter, setMeter] = useState<MeterSnapshot | null>(null);
+  const [undoTarget, setUndoTarget] = useState<ChatMessage | null>(null);
+  const [isUndoing, setIsUndoing] = useState(false);
+  /**
+   * Whether a transcript is being fetched.
+   *
+   * The transcript is read from the database, so it is not there the instant
+   * a chat is clicked. Without this flag the console would keep showing the
+   * previous chat's messages for the length of the read and then swap them
+   * out — the old conversation flashing under the new one. The flag says
+   * "nothing is loaded yet", so the console can show a clean state instead.
+   */
+  const [isLoadingTranscript, setIsLoadingTranscript] = useState(false);
+  /**
+   * Whether the browser's own scroll anchoring is held off.
+   *
+   * Anchoring and the console's scroll-to-end do the same job at once while a
+   * transcript loads, and they disagree about the target: the browser keeps
+   * the visible content still, the console puts the transcript at its end.
+   * Each one undoes the other, and the view jumps on the way in.
+   *
+   * The hold is separate from the loading flag because it has to outlive it.
+   * The loading flag is cleared in the same render that puts the messages in
+   * the DOM, but the scroll-to-end only happens after that render — so the
+   * anchoring has to still be off when it runs.
+   */
+  const [isScrollSettling, setIsScrollSettling] = useState(false);
+
+  const activeRequestIdRef = useRef<number | null>(null);
+  const justCreatedSessionIdRef = useRef<string | null>(null);
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const isNearBottomRef = useRef(true);
+  /**
+   * Set when a stored transcript has just been loaded.
+   *
+   * The transcript opens at its end, but the scroll can only be pinned to the
+   * bottom once the DOM has grown to the full height of the loaded messages.
+   * Scrolling in the same tick as the load lands on the pre-load height and
+   * stops short of the last message.
+   */
+  const pendingScrollToEndRef = useRef(false);
+  /**
+   * Counts how many transcripts have been loaded.
+   *
+   * The scroll-to-end effect is keyed on this rather than on the message
+   * count: two transcripts can hold the same number of messages, and the
+   * second one still has to open at its end.
+   */
+  const [loadedTranscriptCount, setLoadedTranscriptCount] = useState(0);
+  /**
+   * The messages of the turn that is currently generating, tagged with the
+   * session they belong to.
+   *
+   * The assistant reply is only persisted when the turn ends, so a transcript
+   * reload that lands mid-generation cannot know about it. Keeping the live
+   * messages here lets the reload merge them back in instead of replacing
+   * the console with a transcript that has no reply yet.
+   */
+  const inFlightMessagesRef = useRef<
+    { sessionId: string; message: ChatMessage }[]
+  >([]);
+  /**
+   * The session the running turn belongs to.
+   *
+   * The turn keeps streaming after the user switches chats, so the live
+   * reply has to be filed under the session that started it.
+   */
+  const streamingSessionIdRef = useRef<string | null>(null);
+  /**
+   * The session currently on screen.
+   *
+   * A turn keeps running when the user switches chats, so its result has to
+   * be checked against this before it is written into the console.
+   */
+  const activeSessionIdRef = useRef<string | null>(null);
+
+  // The streaming reply lives in its own hook so the console only re-renders
+  // the tail while a turn is generating.
+  const {
+    streamingMsg,
+    beginTurn,
+    appendContent,
+    appendThinking,
+    upsertTool,
+    contentRef: streamContentRef,
+    thinkingRef: streamThinkingRef,
+    toolsRef: streamToolsRef,
+    endTurn,
+    restoreTail,
+  } = useAgentStream({
+    onTail: useCallback((tail: ChatMessage) => {
+      // Keep the live reply in the in-flight list so a transcript reload that
+      // lands mid-generation can merge it back in.
+      const sessionId = streamingSessionIdRef.current;
+      if (!sessionId) return;
+      inFlightMessagesRef.current = [
+        ...inFlightMessagesRef.current.filter(
+          (entry) => entry.message.id !== "streaming_tail"
+        ),
+        { sessionId, message: tail },
+      ];
+    }, []),
+  });
+
+  /**
+   * The live reply, but only when it belongs to the chat on screen.
+   *
+   * A turn keeps generating after the user switches chats, so the live reply
+   * belongs to the chat that started it. Rendering it in whatever chat
+   * happens to be open put one conversation's reply inside another's
+   * transcript. The reply itself is still kept, so switching back shows it
+   * again where it left off.
+   */
+  const visibleStreamingMsg = useMemo(() => {
+    if (!streamingMsg) return null;
+    if (!streamingReplyBelongsTo(streamingSessionIdRef.current, session?.id)) {
+      return null;
+    }
+    return streamingMsg;
+  }, [streamingMsg, session?.id]);
+
+  // Append external file-mention inserts from the Inspector Files tab.
+  useEffect(() => {
+    if (!composerInsertText) return;
+    setInput((prev) =>
+      prev.length === 0 || prev.endsWith(" ")
+        ? `${prev}${composerInsertText} `
+        : `${prev} ${composerInsertText} `
+    );
+    onConsumeComposerInsert();
+  }, [composerInsertText, onConsumeComposerInsert]);
+
+  // Load persisted messages when switching sessions (skip if we just created it mid-turn).
+  useEffect(() => {
+    activeSessionIdRef.current = session?.id ?? null;
+    if (!session) {
+      setMessages([]);
+      setMeter(null);
+      setUndoTarget(null);
+      setIsLoadingTranscript(false);
+      // No transcript is being read, so there is nothing to settle. Anchoring
+      // is released here, or it would stay off for the rest of the session.
+      setIsScrollSettling(false);
+      return;
+    }
+    if (justCreatedSessionIdRef.current === session.id) {
+      justCreatedSessionIdRef.current = null;
+      setIsLoadingTranscript(false);
+      setIsScrollSettling(false);
+      return;
+    }
+    let cancelled = false;
+    // The console is emptied before the read starts, not after it finishes.
+    // The transcript is read from the database, so for as long as the read
+    // takes the previous chat's messages would still be on screen — the old
+    // conversation flashing under the new one as the two swapped. Clearing
+    // here means the console shows a clean loading state and only ever
+    // shows one conversation at a time.
+    setMessages([]);
+    setUndoTarget(null);
+    setMeter(null);
+    // The scroll position belongs to the chat that was on screen, so it does
+    // not carry over — but it is not moved here either. The container has no
+    // scrollable content at this point, so there is nowhere to scroll to, and
+    // writing a scroll offset now only fights the scroll-to-end that follows
+    // the load. The transcript is put at its end in one go, once it has
+    // landed, rather than in steps that show as a jump.
+    isNearBottomRef.current = true;
+    setIsLoadingTranscript(true);
+    setIsScrollSettling(true);
+    invoke<StoredAgentMessage[]>("get_agent_session", {
+      sessionId: session.id,
+    })
+      .then((rows) => {
+        if (cancelled) return;
+        // The reload has to merge with whatever is still in flight for this
+        // session, not replace it. An assistant reply is only written to the
+        // database once the turn ends, so a reload that lands mid-generation
+        // reads back a transcript without it — replacing the local state
+        // with that copy is what left the console empty when switching to
+        // another chat and back mid-generation.
+        const inFlight = inFlightMessagesRef.current
+          .filter((entry) => entry.sessionId === session.id)
+          .map((entry) => entry.message);
+        // The streaming reply renders on its own, below the transcript, so it
+        // is kept out of the message list and restored as the tail instead.
+        const { settled, tail } = splitStreamingTail(inFlight);
+        setMessages(mergeTranscript(rows.map(storedToChat), settled));
+        if (tail) restoreTail(tail);
+        setIsLoadingTranscript(false);
+        // A loaded transcript opens at its end, not its start: the reply the
+        // user came back for is the last one, and scrolling to the bottom
+        // before the DOM has grown to fit it lands short of the true end.
+        pendingScrollToEndRef.current = true;
+        setLoadedTranscriptCount((count) => count + 1);
+      })
+      .catch((error) => {
+        if (!cancelled) {
+          setMessages([
+            {
+              id: `err_${Date.now()}`,
+              role: "assistant",
+              content: `Could not load session: ${String(error)}`,
+              isError: true,
+            },
+          ]);
+          setIsLoadingTranscript(false);
+          // The transcript never arrived, so there is no scroll to settle.
+          // Releasing the hold here keeps anchoring from staying off for the
+          // rest of the session.
+          setIsScrollSettling(false);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [session?.id]);
+
+  // Smooth auto-scroll ONLY when visible height changes (not on hidden collapsed thinking tokens!).
+  const visibleContentLen = visibleStreamingMsg?.content.length ?? 0;
+  const visibleToolCount = visibleStreamingMsg?.toolCalls?.length ?? 0;
+  const hasAnyThinking = Boolean(visibleStreamingMsg?.thinking);
+
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (el && isNearBottomRef.current) {
+      el.scrollTop = bottomScrollTop(el.scrollHeight, el.clientHeight);
+    }
+  }, [
+    messages.length,
+    visibleContentLen,
+    visibleToolCount,
+    hasAnyThinking,
+    pendingApprovals.length,
+  ]);
+
+  // Pin a freshly loaded transcript to its end.
+  //
+  // The effect above only fires when the visible height changes, and loading a
+  // transcript changes the height all at once — so by the time it runs, the
+  // list is already at its final height and the scroll is correct. This effect
+  // covers the case where the messages arrive before the DOM has laid them
+  // out: the scroll then lands short, and the browser has not yet grown the
+  // container. A second pass on the next frame catches it.
+  //
+  // It is keyed on the load counter, not the message count: two transcripts
+  // can hold the same number of messages, and the second one still has to open
+  // at its end.
+  //
+  // The scroll is made in one go, at the end of the load, and the browser's
+  // own scroll anchoring is held off until it has settled. The two were
+  // running at once: the browser adjusts the offset to compensate for the
+  // transcript changing height, while the console moves the offset to the end
+  // of the transcript. Each one undid the other, and the view jumped on the
+  // way in — the glitch at the end of a chat opening.
+  useLayoutEffect(() => {
+    if (!pendingScrollToEndRef.current) return;
+
+    const el = scrollRef.current;
+    if (!el) return;
+
+    // Scroll before the browser paints, so the transcript never shows at its
+    // top first. Reading scrollHeight forces layout, so this is accurate for
+    // everything already in the DOM; the frame pass below catches late growth.
+    el.scrollTop = bottomScrollTop(el.scrollHeight, el.clientHeight);
+    isNearBottomRef.current = true;
+
+    // The scroll is made once, on the next frame, and it stays there.
+    //
+    // It used to be made twice: once immediately and once on the next frame.
+    // The immediate pass landed short, because the messages had not been laid
+    // out yet, and the frame pass corrected it — so the view moved twice, and
+    // the second move read as a jump. Waiting for the frame means the scroll
+    // is made once, against the final height, and it stays there.
+    //
+    // The transcript is pinned to the bottom of the body, so a conversation
+    // that fits on the screen needs no scroll at all. This is for the ones
+    // that do not: it puts the last reply in view and leaves it there.
+    const frame = requestAnimationFrame(() => {
+      const current = scrollRef.current;
+      if (!current) return;
+      current.scrollTop = bottomScrollTop(current.scrollHeight, current.clientHeight);
+      isNearBottomRef.current = true;
+      // The transcript is at its end and the browser is no longer adjusting
+      // the offset underneath it, so anchoring can take over again. The hold
+      // has to outlive the load itself: it is cleared in the render that puts
+      // the messages in the DOM, but this scroll happens after that render.
+      setIsScrollSettling(false);
+    });
+
+    pendingScrollToEndRef.current = false;
+    return () => cancelAnimationFrame(frame);
+  }, [loadedTranscriptCount]);
+
+  function handleScroll() {
+    const el = scrollRef.current;
+    if (!el) return;
+    isNearBottomRef.current = isNearBottom(
+      el.scrollHeight,
+      el.scrollTop,
+      el.clientHeight
+    );
+  }
+
+  const handleStop = useCallback(async () => {
+    const reqId = activeRequestIdRef.current;
+    if (reqId === null) return;
+    setIsStopping(true);
+    try {
+      await invoke("cancel_agent_chat", { requestId: reqId });
+    } catch {
+      // Ignore if turn already finished.
+    }
+  }, []);
+
+  // Escape stops an active generation or closes the undo confirmation dialog.
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      if (undoTarget && !isUndoing) {
+        setUndoTarget(null);
+      } else if (isStreaming) {
+        void handleStop();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [isStreaming, undoTarget, isUndoing, handleStop]);
+
+  // Reset view when switching between Chat and Code when no session is selected.
+  useEffect(() => {
+    if (!session) {
+      setMessages([]);
+      setMeter(null);
+      setUndoTarget(null);
+    }
+  }, [mode, workspace?.path, session]);
+
+  // Compute how many file edits will be reverted for the active Undo alert modal.
+  const pendingUndoEdits = useMemo(() => {
+    if (!undoTarget) return [];
+    const idx = messages.findIndex((m) => m.id === undoTarget.id);
+    if (idx < 0) return [];
+    return collectFileUndoEntries(messages.slice(idx));
+  }, [undoTarget, messages]);
+
+  const handleConfirmUndo = useCallback(async () => {
+    if (!undoTarget || isUndoing) return;
+    if (mode === "code" && !workspace) return;
+    const idx = messages.findIndex((m) => m.id === undoTarget.id);
+    if (idx < 0) {
+      setUndoTarget(null);
+      return;
+    }
+
+    setIsUndoing(true);
+    const slice = messages.slice(idx);
+    const edits = mode === "code" ? collectFileUndoEntries(slice) : [];
+
+    try {
+      if (edits.length > 0 && workspace) {
+        await invoke("restore_agent_files", {
+          workspace: workspace.path,
+          edits,
+        });
+      }
+
+      if (session) {
+        let fromId = undoTarget.dbId;
+        if (fromId === undefined) {
+          // Fallback: resolve stored row id if this message was created earlier in the session.
+          const stored = await invoke<StoredAgentMessage[]>(
+            "get_agent_session",
+            { sessionId: session.id }
+          ).catch(() => [] as StoredAgentMessage[]);
+          if (stored[idx]) {
+            fromId = stored[idx].id;
+          }
+        }
+        if (fromId !== undefined) {
+          await invoke("delete_agent_messages_from", {
+            sessionId: session.id,
+            fromId,
+          });
+        }
+      }
+
+      setMessages((prev) => prev.slice(0, idx));
+      setInput(undoTarget.content);
+      setUndoTarget(null);
+      onTurnCompleted(edits.length > 0);
+    } catch (error) {
+      setUndoTarget(null);
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: `err_${Date.now()}`,
+          role: "assistant",
+          content: `Undo failed: ${
+            error instanceof Error ? error.message : String(error)
+          }`,
+          isError: true,
+        },
+      ]);
+    } finally {
+      setIsUndoing(false);
+    }
+  }, [mode, undoTarget, workspace, isUndoing, messages, session, onTurnCompleted]);
+
+  // Clear pending attachments if switching to a non-vision model.
+  useEffect(() => {
+    if (!supportsVision) {
+      setAttachments([]);
+    }
+  }, [supportsVision]);
+
+  const handleAddAttachments = useCallback((files: FileList | File[]) => {
+    const MAX_BYTES = 8 * 1024 * 1024;
+    const list = Array.from(files)
+      .filter((f) => f.type.startsWith("image/") && f.size <= MAX_BYTES)
+      .slice(0, 4);
+
+    for (const file of list) {
+      const reader = new FileReader();
+      reader.onload = () => {
+        if (typeof reader.result !== "string") return;
+        const dataUrl = reader.result;
+        setAttachments((prev) => {
+          if (prev.length >= 4) return prev;
+          return [
+            ...prev,
+            {
+              id: `att_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+              name: file.name || "image.png",
+              dataUrl,
+              mimeType: file.type,
+            },
+          ];
+        });
+      };
+      reader.readAsDataURL(file);
+    }
+  }, []);
+
+  const handleRemoveAttachment = useCallback((id: string) => {
+    setAttachments((prev) => prev.filter((a) => a.id !== id));
+  }, []);
+
+  const appendSystemNote = useCallback((markdown: string) => {
+    setMessages((prev) => [
+      ...prev,
+      {
+        id: `sys_${Date.now()}_${Math.random()}`,
+        role: "system",
+        content: markdown,
+      },
+    ]);
+  }, []);
+
+  const sendPrompt = useCallback(
+    async (rawText: string) => {
+      const trimmed = rawText.trim();
+      if (!trimmed || isStreaming) return;
+      if (mode === "code" && !workspace) return;
+
+      // 1. Handle slash commands locally in Code mode (or /clear in Chat mode).
+      const parsed =
+        mode === "code"
+          ? parseSlashCommand(trimmed)
+          : trimmed === "/clear" || trimmed === "/new"
+          ? ({ kind: "clear" } as const)
+          : null;
+      if (parsed) {
+        setInput("");
+        switch (parsed.kind) {
+          case "profile":
+            onSelectProfile(parsed.profile);
+            appendSystemNote(
+              `Switched Harness profile to **${parsed.profile}**.`
+            );
+            return;
+          case "think": {
+            onSelectThinkingPolicy(parsed.policy);
+            appendSystemNote(
+              parsed.policy.kind === "auto"
+                ? "Thinking effort set to **Auto** — the harness decides per turn whether to reason, and how hard."
+                : `Thinking effort set to **${parsed.policy.level}**.`
+            );
+            return;
+          }
+          case "playbook":
+            onToggleInspector("harness");
+            return;
+          case "permissions":
+            onToggleInspector("harness");
+            return;
+          case "diff":
+            onToggleInspector("changes");
+            return;
+          case "clear":
+            onNewSession();
+            return;
+          case "help": {
+            const helpMd = [
+              "**Harness Slash Commands**",
+              ...SLASH_COMMANDS.map(
+                (c) => `- \`${c.usage}\` — ${c.description}`
+              ),
+            ].join("\n");
+            appendSystemNote(helpMd);
+            return;
+          }
+          case "error":
+            appendSystemNote(parsed.message);
+            return;
+          case "compact":
+            return sendPrompt(
+              "Use `manage_context` to compact older rounds into a concise summary and pin the key facts, then briefly confirm what was kept."
+            );
+          case "probe":
+            return sendPrompt(
+              `Use \`probe_approaches\` to evaluate 2–3 distinct strategies in parallel for this task, compare their tradeoffs against the codebase, and recommend the best path:\n\n${parsed.task}`
+            );
+        }
+      }
+
+      const [providerId, ...modelParts] = selectedModelKey.split("::");
+      const modelId = modelParts.join("::");
+      if (!providerId || !modelId) {
+        appendSystemNote(
+          "No model selected. Start local **Ollama** or add an OpenAI-compatible provider in **Settings**."
+        );
+        return;
+      }
+
+      setInput("");
+      const attachedImages =
+        supportsVision && attachments.length > 0
+          ? attachments.map((a) => a.dataUrl)
+          : undefined;
+      setAttachments([]);
+
+      const isBrandNewSession = session === null;
+      let activeSession = session;
+      if (!activeSession) {
+        const created = await onEnsureSession(trimmed);
+        if (!created) return;
+        justCreatedSessionIdRef.current = created.id;
+        activeSession = created;
+      }
+
+      const userMsg: ChatMessage = {
+        id: `u_${Date.now()}`,
+        role: "user",
+        content: trimmed,
+        images: attachedImages,
+      };
+      const nextHistory = [...messages, userMsg];
+      setMessages(nextHistory);
+
+      // Persist user message (Rust `agent_chat` persists the assistant reply).
+      let userDbId: number | undefined;
+      try {
+        userDbId = await invoke<number>("append_agent_message", {
+          sessionId: activeSession.id,
+          role: "user",
+          content: trimmed,
+          toolCalls: null,
+        });
+        if (userDbId !== undefined) {
+          setMessages((prev) =>
+            prev.map((m) =>
+              m.id === userMsg.id ? { ...m, dbId: userDbId } : m
+            )
+          );
+        }
+      } catch {
+        // Non-fatal; continue turn.
+      }
+
+      // Prepare throttled streaming state.
+      const reqId = nextRequestId++;
+      const currentSessionId = activeSession.id;
+      activeRequestIdRef.current = reqId;
+      setIsStopping(false);
+      setIsStreaming(true);
+      onRunningSessionChange(currentSessionId);
+      // The reply is only persisted once the turn ends, so keep it aside for
+      // the transcript reload to merge back in.
+      streamingSessionIdRef.current = currentSessionId;
+      beginTurn();
+      inFlightMessagesRef.current = [
+        { sessionId: currentSessionId, message: userMsg },
+      ];
+
+      const channel = new Channel<AgentEvent>();
+      channel.onmessage = (event) => {
+        switch (event.kind) {
+          case "content":
+            appendContent(event.text);
+            break;
+          case "thinking":
+            appendThinking(event.text);
+            break;
+          case "toolCall":
+            upsertTool(event.call);
+            break;
+          case "toolResult":
+            upsertTool(event.call);
+            break;
+          case "fileApprovalRequest":
+            onAppendApproval({
+              kind: "file",
+              id: event.id,
+              requestId: reqId,
+              sessionId: currentSessionId,
+              path: event.path,
+              operation: event.operation,
+              diff: event.diff,
+            });
+            break;
+          case "commandApprovalRequest":
+            onAppendApproval({
+              kind: "command",
+              id: event.id,
+              requestId: reqId,
+              sessionId: currentSessionId,
+              command: event.command,
+              cwd: event.cwd,
+            });
+            break;
+          case "meterUpdate":
+            setMeter(event.meter);
+            break;
+        }
+      };
+
+      let hadWorkspaceMutation = false;
+
+      try {
+        const apiMessages = nextHistory
+          .filter((m) => m.role === "user" || m.role === "assistant")
+          .map((m) => ({
+            role: m.role,
+            content: m.content,
+            ...(m.images && m.images.length > 0 ? { images: m.images } : {}),
+          }));
+
+        const response = await invoke<AgentChatResponse>("agent_chat", {
+          requestId: reqId,
+          sessionId: currentSessionId,
+          model: modelId,
+          provider: providerId,
+          messages: apiMessages,
+          workspace: workspace?.path ?? "",
+          enableTools: true,
+          thinkingPolicy,
+          commandMode,
+          harnessProfile,
+          onEvent: channel,
+        });
+
+        const finalContent = response.content || streamContentRef.current;
+        const finalThinking = response.thinking || streamThinkingRef.current;
+        const finalTools =
+          response.toolCalls.length > 0
+            ? response.toolCalls
+            : streamToolsRef.current;
+
+        hadWorkspaceMutation = finalTools.some(
+          (t) =>
+            t.name === "write_file" ||
+            t.name === "edit_file" ||
+            t.name === "run_command"
+        );
+
+        // Reload stored messages so new assistant _undo metadata & dbIds are synced cleanly.
+        const reloaded = await invoke<StoredAgentMessage[]>(
+          "get_agent_session",
+          { sessionId: currentSessionId }
+        ).catch(() => null);
+
+        // The user may have switched to another chat while the turn was
+        // running. Writing this transcript into the console would then replace
+        // the other session's messages with this one's, so the result is only
+        // applied when this session is still the one on screen.
+        const stillViewing = activeSessionIdRef.current === currentSessionId;
+
+        if (reloaded && reloaded.length > 0) {
+          const mapped = reloaded.map(storedToChat);
+          // Preserve inline thinking on the latest assistant message for immediate inspection.
+          if (finalThinking && mapped.length > 0) {
+            const last = mapped[mapped.length - 1];
+            if (last.role === "assistant") {
+              last.thinking = finalThinking;
+            }
+          }
+          if (response.cancelled && !finalContent && finalTools.length === 0) {
+            mapped.push({
+              id: `a_${Date.now()}`,
+              role: "assistant",
+              content: "*(Stopped)*",
+              thinking: finalThinking || undefined,
+              model: selectedModelKey,
+            });
+          } else if (
+            response.cancelled &&
+            mapped.length > 0 &&
+            mapped[mapped.length - 1].role === "assistant"
+          ) {
+            mapped[mapped.length - 1].content = `${mapped[mapped.length - 1].content}\n\n*(Stopped)*`;
+          }
+          if (stillViewing) {
+            setMessages(mapped);
+          }
+        } else {
+          const assistantMsg: ChatMessage = {
+            id: `a_${Date.now()}`,
+            role: "assistant",
+            content: response.cancelled
+              ? finalContent
+                ? `${finalContent}\n\n*(Stopped)*`
+                : "*(Stopped)*"
+              : finalContent,
+            thinking: finalThinking || undefined,
+            toolCalls: finalTools.length > 0 ? finalTools : undefined,
+            model: selectedModelKey,
+          };
+          if (stillViewing) {
+            setMessages((prev) => [...prev, assistantMsg]);
+          }
+        }
+
+        if (stillViewing) {
+          endTurn();
+        }
+
+        if (isBrandNewSession && !response.cancelled) {
+          void invoke<string>("generate_agent_session_title", {
+            sessionId: currentSessionId,
+            model: modelId,
+            provider: providerId,
+            prompt: trimmed,
+          })
+            .then(() => onTurnCompleted(false))
+            .catch(() => {});
+        }
+      } catch (error) {
+        endTurn();
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: `err_${Date.now()}`,
+            role: "assistant",
+            content: error instanceof Error ? error.message : String(error),
+            isError: true,
+          },
+        ]);
+      } finally {
+        activeRequestIdRef.current = null;
+        // The reply is persisted now, so it no longer needs to be merged
+        // back in by a transcript reload.
+        inFlightMessagesRef.current = inFlightMessagesRef.current.filter(
+          (entry) => entry.sessionId !== currentSessionId
+        );
+        if (streamingSessionIdRef.current === currentSessionId) {
+          streamingSessionIdRef.current = null;
+        }
+        setIsStopping(false);
+        setIsStreaming(false);
+        onRunningSessionChange(null);
+        onClearApprovals();
+        onTurnCompleted(hadWorkspaceMutation);
+      }
+    },
+    [
+      mode,
+      isStreaming,
+      workspace,
+      selectedModelKey,
+      supportsVision,
+      attachments,
+      session,
+      messages,
+      commandMode,
+      harnessProfile,
+      thinkingPolicy,
+      onEnsureSession,
+      onSelectProfile,
+      onToggleInspector,
+      onNewSession,
+      onRunningSessionChange,
+      onAppendApproval,
+      onClearApprovals,
+      onTurnCompleted,
+      appendSystemNote,
+      beginTurn,
+      appendContent,
+      appendThinking,
+      upsertTool,
+      streamContentRef,
+      streamThinkingRef,
+      streamToolsRef,
+      endTurn,
+    ]
+  );
+
+  const needsWorkspaceSelection = mode === "code" && !workspace;
+
+  return (
+    <section className="console-shell">
+      <ConsoleTopbar
+        mode={mode}
+        sessionTitle={session?.title ?? null}
+        workspace={workspace}
+        graphStats={graphStats}
+        isBuildingGraph={isBuildingGraph}
+        inspectorOpen={inspectorOpen}
+        pendingApprovalCount={pendingApprovals.length}
+        onRebuildGraph={onRebuildGraph}
+        onToggleInspector={onToggleInspector}
+        onOpenPalette={onOpenPalette}
+        onAddWorkspace={onAddWorkspace}
+      />
+
+      <div
+        className={`console-stream ${isScrollSettling ? "no-anchor" : ""} ${
+          isScrollSettling && !isLoadingTranscript ? "is-settling" : ""
+        }`}
+        ref={scrollRef}
+        onScroll={handleScroll}
+      >
+        {/*
+          The body is keyed on the mode, so switching modes remounts it and
+          the two modes do not share state.
+
+          The key deliberately does not cover the session. Opening a different
+          chat within the same mode is a normal navigation, and remounting the
+          whole transcript for it would throw away the scroll position for no
+          reason. There is no entrance animation on the body either — a chat
+          that is open should simply be there.
+        */}
+        <div className="console-mode-body" key={mode}>
+        {needsWorkspaceSelection ? (
+          <div className="console-empty">
+            <div className="console-empty-icon">
+              <Folder size={22} />
+            </div>
+            <h1>Select a workspace folder</h1>
+            <p>
+              Open any local project directory to unlock the Coding Harness,
+              deterministic Tree-Sitter Code Graph, and evolving playbook.
+            </p>
+            <div className="console-ws-picker-empty">
+              <button
+                type="button"
+                className="primary-button"
+                onClick={onAddWorkspace}
+              >
+                <FolderPlus size={15} />
+                <span>Add workspace folder</span>
+              </button>
+              {workspaces.length > 0 && (
+                <div className="console-recent-ws-list">
+                  {workspaces.slice(0, 4).map((ws) => (
+                    <button
+                      key={ws.path}
+                      type="button"
+                      className="secondary-button"
+                      onClick={() => onSelectWorkspace(ws.path)}
+                    >
+                      <Folder size={13} />
+                      <span>{ws.name}</span>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+        ) : isLoadingTranscript ? (
+          <div className="console-empty console-loading">
+            <div className="console-empty-icon">
+              <Loader2 size={22} className="spin" />
+            </div>
+            <h1>Loading conversation</h1>
+          </div>
+        ) : messages.length === 0 && !visibleStreamingMsg ? (
+          <div className="console-empty">
+            <div className="console-empty-icon">
+              <img src="/orbit-icon.svg" alt="" className="brand-icon-img" />
+            </div>
+            <h1>
+              {mode === "chat"
+                ? "Private Chat"
+                : workspace?.name ?? "ORBIT Harness"}
+            </h1>
+            <p>
+              {mode === "chat"
+                ? "Ask anything privately offline with Ollama or your connected API models."
+                : "Adaptive Harness ready with deterministic Tree-Sitter Code Graph, self-managed context, and evolving playbook."}
+            </p>
+          </div>
+        ) : (
+          <div className="console-messages">
+            {messages.map((msg) => (
+              <MessageItem
+                key={msg.id}
+                message={msg}
+                canUndo={!isStreaming}
+                sessionModel={session?.model}
+                onRequestUndo={
+                  msg.role === "user" ? (target) => setUndoTarget(target) : undefined
+                }
+              />
+            ))}
+            {visibleStreamingMsg && (
+              <MessageItem
+                message={visibleStreamingMsg}
+                isStreaming
+                animate
+                sessionModel={session?.model}
+              />
+            )}
+            {pendingApprovals.map((approval) => (
+              <ApprovalCard
+                key={approval.id}
+                approval={approval}
+                onResolve={onResolveApproval}
+              />
+            ))}
+          </div>
+        )}
+        </div>
+      </div>
+
+      <div className="console-dock">
+        {mode === "code" && (
+          <ResourceMeter meter={meter} isStreaming={isStreaming} />
+        )}
+        <Composer
+          mode={mode}
+          value={input}
+          isStreaming={isStreaming}
+          isStopping={isStopping}
+          disabled={needsWorkspaceSelection}
+          placeholder={
+            mode === "chat"
+              ? "Message ORBIT..."
+              : needsWorkspaceSelection
+              ? "Select a workspace folder above to start coding..."
+              : `Work in ${workspace?.name ?? "workspace"} — type / for commands or @ for files...`
+          }
+          workspaceFiles={workspaceFiles}
+          models={models}
+          selectedModelKey={selectedModelKey}
+          supportsVision={supportsVision}
+          attachments={attachments}
+          harnessProfile={harnessProfile}
+          commandMode={commandMode}
+          thinkingPolicy={thinkingPolicy}
+          onSelectModel={onSelectModel}
+          onSelectProfile={onSelectProfile}
+          onSelectThinkingPolicy={onSelectThinkingPolicy}
+          onOpenHarnessSettings={onToggleInspector}
+          onAddAttachments={handleAddAttachments}
+          onRemoveAttachment={handleRemoveAttachment}
+          onChange={setInput}
+          onSubmit={(text) => void sendPrompt(text)}
+          onStop={() => void handleStop()}
+        />
+      </div>
+
+      {undoTarget && (
+        <div
+          className="modal-backdrop"
+          role="alertdialog"
+          aria-modal="true"
+          aria-labelledby="undo-dialog-title"
+          onClick={(e) => {
+            if (e.target === e.currentTarget && !isUndoing) {
+              setUndoTarget(null);
+            }
+          }}
+        >
+          <div className="undo-alert-card">
+            <div className="undo-alert-header">
+              <span className="undo-alert-icon">
+                <AlertTriangle size={16} />
+              </span>
+              <h3 id="undo-dialog-title">Undo from this message?</h3>
+            </div>
+            <p className="undo-alert-body">
+              {mode === "chat" ? (
+                <>
+                  This will remove this message and all subsequent replies from
+                  the chat.
+                </>
+              ) : (
+                <>
+                  This will remove this question and all subsequent replies from
+                  the session, and <strong>revert any file changes</strong> made
+                  by the agent since this turn.
+                  {pendingUndoEdits.length > 0 && (
+                    <>
+                      {" "}
+                      (<strong>{pendingUndoEdits.length}</strong> file edit
+                      {pendingUndoEdits.length === 1 ? "" : "s"} will be
+                      reverted on disk.)
+                    </>
+                  )}
+                </>
+              )}
+            </p>
+            <div className="undo-alert-actions">
+              <button
+                type="button"
+                className="secondary-button"
+                disabled={isUndoing}
+                onClick={() => setUndoTarget(null)}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="undo-confirm-btn"
+                disabled={isUndoing}
+                onClick={() => void handleConfirmUndo()}
+              >
+                {isUndoing
+                  ? "Reverting..."
+                  : mode === "chat"
+                  ? "Undo"
+                  : "Undo & revert files"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </section>
+  );
+}

@@ -1,6 +1,6 @@
 [package]
 name = "orbit"
-version = "0.1.7"
+version = "0.2.1"
 description = "A Tauri App"
 authors = ["Avishek Dutta"]
 edition = "2024"
@@ -15,7 +15,7 @@ name = "orbit_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]
-tauri-build = { version = "2", features = [] }
+tauri-build = { version = "2", features = ["codegen"] }
 
 [dependencies]
 tauri = { version = "2", features = [] }
@@ -25,21 +25,20 @@ serde_json = "1"
 sqlx = { version = "0.9.1", default-features = false, features = ["sqlite", "runtime-tokio"] }
 reqwest = { version = "0.13", features = ["json"] }
 tauri-plugin-dialog = "2"
-tauri-plugin-sql = { version = "2", features = ["sqlite"] }
 tauri-plugin-updater = "2"
 tauri-plugin-process = "2"
-encoding_rs = "0.8"
-pdf-extract = "0.12"
-roxmltree = "0.21"
-zip = { version = "2.4", default-features = false, features = ["deflate"] }
-notify = "8"
 tempfile = "3"
+tokio = { version = "1", features = ["sync", "macros", "time"] }
 tree-sitter = "0.25"
 tree-sitter-language = "0.1"
 tree-sitter-rust = "0.24"
 tree-sitter-typescript = "0.23"
 tree-sitter-javascript = "0.23"
 tree-sitter-python = "0.23"
+zip = "4"
+roxmltree = "0.20"
+pdf-extract = "0.7"
+encoding_rs = "0.8"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

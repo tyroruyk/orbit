@@ -1,14 +1,14 @@
 //! Tauri commands for the coding agent.
 
 use std::path::PathBuf;
-use std::sync::Arc;
 
 use serde::Serialize;
 use serde_json::{Value, json};
 use sqlx::SqlitePool;
 use tauri::ipc::Channel;
-use tauri_plugin_sql::{DbInstances, DbPool};
+use crate::db::DbState;
 
+use crate::agent::autocompact::{self, AutoCompactPolicy};
 use crate::agent::memory::{self, ProjectMemory};
 use crate::agent::permissions::PermissionSet;
 use crate::agent::providers::{self, ExternalProviderConfig, PublicExternalProviderConfig};
@@ -16,24 +16,22 @@ use crate::agent::sessions::{self, AgentSession, StoredAgentMessage};
 use crate::agent::subagents::{self, AgentDefinition};
 use crate::agent::workspace::Workspace;
 use crate::agent::{self, AgentEvent, AgentMessage, AgentState, CommandMode};
-use crate::code_graph::{self, CodeGraphData};
+use crate::code_graph;
 use crate::providers::openai::OpenAiProvider;
 
 /// Resolve the shared SQLite pool.
-async fn pool_for(instances: &DbInstances) -> Result<SqlitePool, String> {
-    let instances = instances.0.read().await;
-    match instances.get("sqlite:orbit.db") {
-        Some(DbPool::Sqlite(pool)) => Ok(pool.clone()),
-        _ => Err("The local SQLite database is not loaded.".into()),
-    }
+fn pool_for(db: &DbState) -> SqlitePool {
+    db.pool.clone()
 }
 
-/// The state that the frontend needs to render an agent session.
+/// Lightweight workspace graph counts returned to the frontend topbar.
+///
+/// The full graph stays in Rust/SQLite so megabytes of node/edge JSON are never
+/// serialized across IPC into the WebView UI thread.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentWorkspaceInfo {
     pub workspace: String,
-    pub graph: Option<CodeGraphData>,
     pub symbols: usize,
     pub files: usize,
 }
@@ -41,21 +39,20 @@ pub struct AgentWorkspaceInfo {
 /// Build (or reuse) the code knowledge graph for a workspace.
 #[tauri::command]
 pub async fn build_agent_graph(
-    instances: tauri::State<'_, DbInstances>,
+    db: tauri::State<'_, DbState>,
     workspace: String,
     force: Option<bool>,
 ) -> Result<AgentWorkspaceInfo, String> {
-    let pool = pool_for(&instances).await?;
+    let pool = pool_for(&db);
     let root = PathBuf::from(workspace.trim());
     let resolved = Workspace::new(&root)?;
-    let graph =
-        code_graph::build_code_graph(&pool, resolved.root(), force.unwrap_or(false)).await?;
+    let (files, symbols) =
+        code_graph::ensure_code_graph_stats(&pool, resolved.root(), force.unwrap_or(false)).await?;
 
     Ok(AgentWorkspaceInfo {
         workspace: resolved.display_root(),
-        files: graph.file_count,
-        symbols: graph.symbol_count,
-        graph: Some(graph),
+        files,
+        symbols,
     })
 }
 
@@ -67,7 +64,7 @@ pub async fn build_agent_graph(
 #[allow(clippy::too_many_arguments)]
 pub async fn agent_chat(
     state: tauri::State<'_, AgentState>,
-    instances: tauri::State<'_, DbInstances>,
+    db: tauri::State<'_, DbState>,
     request_id: u64,
     session_id: String,
     model: String,
@@ -75,36 +72,62 @@ pub async fn agent_chat(
     messages: Vec<AgentMessage>,
     workspace: String,
     enable_tools: Option<bool>,
-    enable_thinking: Option<bool>,
+    thinking_policy: Option<agent::thinking::ThinkingPolicy>,
     command_mode: Option<CommandMode>,
     harness_profile: Option<agent::HarnessProfile>,
     on_event: Channel<AgentEvent>,
 ) -> Result<agent::AgentChatResponse, String> {
-    let pool = pool_for(&instances).await?;
-    let resolved = Workspace::new(&PathBuf::from(workspace.trim()))?;
+    let pool = pool_for(&db);
 
-    // Load the graph so the agent can query it. A missing graph is not fatal:
-    // the textual tools still work.
-    let graph = code_graph::load_code_graph(&pool, &code_graph::scope_id_for(resolved.root()))
-        .await
-        .unwrap_or(None);
+    // A chat may or may not be attached to a folder. "No workspace" is a
+    // legitimate state — a plain question with nothing to read — so the
+    // capabilities are graded rather than switched on and off together.
+    //
+    //   * no workspace → no tools, no memory: there is nothing to act on.
+    //   * a workspace   → tools, workspace memory, and the code graph.
+    //
+    // The graph is safe to load for a folder of notes: it simply finds no
+    // source files, and its tools return empty.
+    let has_workspace = !workspace.trim().is_empty();
+    let resolved = if has_workspace {
+        Workspace::new(&PathBuf::from(workspace.trim()))?
+    } else {
+        Workspace::new(&db.default_workspace)?
+    };
 
-    let enable_tools = enable_tools.unwrap_or(true);
-    let enable_thinking = enable_thinking.unwrap_or(true);
+    // Load the graph so the agent can query it.
+    let graph = if has_workspace {
+        code_graph::load_code_graph(&pool, &code_graph::scope_id_for(resolved.root()))
+            .await
+            .unwrap_or(None)
+    } else {
+        None
+    };
+
+    let enable_tools = if has_workspace {
+        enable_tools.unwrap_or(true)
+    } else {
+        false
+    };
+    let thinking_policy = thinking_policy.unwrap_or_default();
     let command_mode = command_mode.unwrap_or_default();
     let harness_profile = harness_profile.unwrap_or_default();
     let provider = provider.unwrap_or_else(|| "ollama".to_string());
 
-    // Load the project's standing instructions + active playbook lessons so the
-    // agent works to the user's conventions instead of re-deriving them every session.
+    // Load the project's standing instructions + active playbook lessons.
     let workspace_key = resolved.display_root();
-    let mut project_memory = memory::resolve(&pool, resolved.root(), &workspace_key)
-        .await
-        .ok()
-        .filter(|resolved| !resolved.content.trim().is_empty())
-        .map(|resolved| resolved.content);
+    let mut project_memory = if has_workspace {
+        memory::resolve(&pool, resolved.root(), &workspace_key)
+            .await
+            .ok()
+            .filter(|resolved| !resolved.content.trim().is_empty())
+            .map(|resolved| resolved.content)
+    } else {
+        None
+    };
 
-    if let Ok(active_entries) = agent::playbook::list_active_entries(&pool, &workspace_key).await
+    if has_workspace
+        && let Ok(active_entries) = agent::playbook::list_active_entries(&pool, &workspace_key).await
         && let Some(playbook_block) = agent::playbook::format_active_playbook(&active_entries)
     {
         match &mut project_memory {
@@ -120,6 +143,14 @@ pub async fn agent_chat(
 
     // The permission rules decide what the agent may do without asking.
     let permissions = memory::load_permissions(&pool, &workspace_key)
+        .await
+        .unwrap_or_default();
+
+    // The auto-compact policy is a stored workspace setting, so it is loaded
+    // here rather than passed in from the frontend: it has to apply to every
+    // turn, including subagent turns and `/compact` turns, and the frontend is
+    // not a trusted source for it.
+    let auto_compact = agent::autocompact::load_auto_compact(&pool, &workspace_key)
         .await
         .unwrap_or_default();
 
@@ -140,15 +171,24 @@ pub async fn agent_chat(
     let inner_messages = messages.clone();
     let inner_on_event = on_event.clone();
     let inner_session_id = session_id.clone();
+    let inner_auto_compact = auto_compact.clone();
+    let inner_pool = pool.clone();
 
-    // The cancellation flag is registered under the request id the frontend
-    // sent, so `cancel_agent_chat` can find it.
-    let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // The cancellation token is registered under the request id the frontend
+    // sent, so `cancel_agent_chat` can immediately wake and abort the turn.
+    let cancelled = agent::CancelToken::default();
     if let Ok(mut active) = state.active_chats.lock() {
-        active.insert(request_id, Arc::clone(&cancelled));
+        active.insert(request_id, cancelled.clone());
+    }
+    // The session is registered too, so archiving or deleting it can be
+    // refused while this turn is still writing to its transcript.
+    if !session_id.trim().is_empty()
+        && let Ok(mut running) = state.active_chat_sessions.lock()
+    {
+        running.insert(request_id, session_id.trim().to_string());
     }
 
-    let turn_cancelled = Arc::clone(&cancelled);
+    let turn_cancelled = cancelled.clone();
     let handle = tauri::async_runtime::spawn(async move {
         agent::run_agent_turn(
             &inner_state,
@@ -158,11 +198,13 @@ pub async fn agent_chat(
             &provider,
             &inner_messages,
             enable_tools,
-            enable_thinking,
+            thinking_policy,
             command_mode,
             harness_profile,
             project_memory.as_deref(),
             &permissions,
+            &inner_auto_compact,
+            Some(&inner_pool),
             &inner_on_event,
             Some(&turn_cancelled),
             request_id,
@@ -178,6 +220,9 @@ pub async fn agent_chat(
     let joined = handle.await;
     if let Ok(mut active) = state.active_chats.lock() {
         active.remove(&request_id);
+    }
+    if let Ok(mut running) = state.active_chat_sessions.lock() {
+        running.remove(&request_id);
     }
 
     let result = joined.map_err(|error| format!("The agent turn ended unexpectedly: {error}"))?;
@@ -202,6 +247,7 @@ pub async fn agent_chat(
             "assistant",
             &response.content,
             tool_calls.as_ref(),
+            Some(&model),
         )
         .await;
     }
@@ -228,10 +274,10 @@ pub async fn agent_chat(
 /// List all evolving playbook entries for a workspace.
 #[tauri::command]
 pub async fn list_agent_playbook(
-    instances: tauri::State<'_, DbInstances>,
+    db: tauri::State<'_, DbState>,
     workspace: String,
 ) -> Result<Vec<agent::playbook::PlaybookEntry>, String> {
-    let pool = pool_for(&instances).await?;
+    let pool = pool_for(&db);
     let resolved = Workspace::new(&PathBuf::from(workspace.trim()))?;
     agent::playbook::list_entries(&pool, &resolved.display_root()).await
 }
@@ -239,21 +285,21 @@ pub async fn list_agent_playbook(
 /// Update the status (`proposed` | `active` | `rejected`) of a playbook entry.
 #[tauri::command]
 pub async fn set_agent_playbook_status(
-    instances: tauri::State<'_, DbInstances>,
+    db: tauri::State<'_, DbState>,
     id: String,
     status: String,
 ) -> Result<(), String> {
-    let pool = pool_for(&instances).await?;
+    let pool = pool_for(&db);
     agent::playbook::set_entry_status(&pool, &id, &status).await
 }
 
 /// Delete a playbook entry permanently.
 #[tauri::command]
 pub async fn delete_agent_playbook_entry(
-    instances: tauri::State<'_, DbInstances>,
+    db: tauri::State<'_, DbState>,
     id: String,
 ) -> Result<(), String> {
-    let pool = pool_for(&instances).await?;
+    let pool = pool_for(&db);
     agent::playbook::delete_entry(&pool, &id).await
 }
 
@@ -318,9 +364,9 @@ pub fn cancel_agent_chat(
     request_id: u64,
 ) -> Result<(), String> {
     if let Ok(mut active) = state.active_chats.lock()
-        && let Some(flag) = active.remove(&request_id)
+        && let Some(token) = active.remove(&request_id)
     {
-        flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        token.cancel();
     }
 
     release_approvals_for(&state, request_id);
@@ -346,47 +392,82 @@ fn release_approvals_for(state: &AgentState, request_id: u64) {
 }
 
 /// List the sessions for a workspace.
+///
+/// Archived sessions are left out unless `include_archived` is set, so the
+/// active list holds only the sessions the user is working in.
+///
+/// A `mode` narrows the list to one mode's sessions. Chat and Code keep
+/// separate lists, and the caller asks for the mode it is showing.
 #[tauri::command]
 pub async fn list_agent_sessions(
-    instances: tauri::State<'_, DbInstances>,
+    db: tauri::State<'_, DbState>,
     workspace: Option<String>,
+    include_archived: Option<bool>,
+    mode: Option<String>,
 ) -> Result<Vec<AgentSession>, String> {
-    let pool = pool_for(&instances).await?;
-    sessions::list_sessions(&pool, workspace.as_deref()).await
+    let pool = pool_for(&db);
+    // A mode of "code" is the mode a session gets when it does not say
+    // otherwise, so the normalisation matches how the rows were written.
+    let mode = mode.as_deref().map(normalize_session_mode);
+    sessions::list_sessions_for_mode(
+        &pool,
+        workspace.as_deref(),
+        include_archived.unwrap_or(false),
+        mode,
+    )
+    .await
 }
 
 /// Load the messages in a session.
 #[tauri::command]
 pub async fn get_agent_session(
-    instances: tauri::State<'_, DbInstances>,
+    db: tauri::State<'_, DbState>,
     session_id: String,
 ) -> Result<Vec<StoredAgentMessage>, String> {
-    let pool = pool_for(&instances).await?;
+    let pool = pool_for(&db);
     sessions::list_messages(&pool, session_id.trim()).await
+}
+
+/// Normalise a session mode to one of the two the app knows.
+///
+/// Anything unrecognised is a code session, which is what every session was
+/// before the mode was recorded.
+pub fn normalize_session_mode(mode: &str) -> &str {
+    match mode.trim().to_ascii_lowercase().as_str() {
+        "chat" => "chat",
+        _ => "code",
+    }
 }
 
 /// Create a new session.
 #[tauri::command]
 pub async fn create_agent_session(
-    instances: tauri::State<'_, DbInstances>,
+    db: tauri::State<'_, DbState>,
     title: Option<String>,
     workspace: String,
     model: Option<String>,
+    mode: Option<String>,
 ) -> Result<AgentSession, String> {
-    let pool = pool_for(&instances).await?;
+    let pool = pool_for(&db);
     let id = sessions::new_session_id();
     let title = title
         .map(|value| sessions::derive_title(&value))
         .unwrap_or_else(|| "New session".into());
     let model = model.unwrap_or_default();
+    // A chat can hold a workspace too, so the session records which mode it
+    // belongs to. Absent the mode, it is a code session.
+    let mode = normalize_session_mode(mode.as_deref().unwrap_or("code")).to_string();
 
-    sessions::insert_session(&pool, &id, &title, workspace.trim(), &model).await?;
+    sessions::insert_session(&pool, &id, &title, workspace.trim(), &model, &mode).await?;
 
     Ok(AgentSession {
         id,
         title,
         workspace: workspace.trim().to_string(),
         model,
+        mode,
+        archived: false,
+        archived_at: None,
         created_at: String::new(),
         updated_at: String::new(),
     })
@@ -395,11 +476,11 @@ pub async fn create_agent_session(
 /// Rename a session.
 #[tauri::command]
 pub async fn rename_agent_session(
-    instances: tauri::State<'_, DbInstances>,
+    db: tauri::State<'_, DbState>,
     session_id: String,
     title: String,
 ) -> Result<(), String> {
-    let pool = pool_for(&instances).await?;
+    let pool = pool_for(&db);
     sessions::rename_session(&pool, session_id.trim(), &sessions::derive_title(&title)).await
 }
 
@@ -408,7 +489,7 @@ pub async fn rename_agent_session(
 #[tauri::command]
 pub async fn generate_agent_session_title(
     state: tauri::State<'_, AgentState>,
-    instances: tauri::State<'_, DbInstances>,
+    db: tauri::State<'_, DbState>,
     session_id: String,
     model: String,
     provider: Option<String>,
@@ -421,7 +502,7 @@ pub async fn generate_agent_session_title(
         return Err("Missing session_id, model, or prompt.".into());
     }
 
-    let pool = pool_for(&instances).await?;
+    let pool = pool_for(&db);
     refresh_external_provider(&pool, &state).await;
 
     let provider_id = provider.unwrap_or_else(|| "ollama".to_string());
@@ -441,7 +522,8 @@ pub async fn generate_agent_session_title(
             }),
         ],
         tools: Vec::new(),
-        think: Some(false),
+        // A title is a lookup, not a reasoning task: it must not think.
+        think: Some(crate::providers::ReasoningEffort::Off),
         num_ctx: 2048,
         temperature: 0.3,
         keep_alive: "15m",
@@ -486,12 +568,12 @@ pub async fn generate_agent_session_title(
 /// Update the workspace or model for a session.
 #[tauri::command]
 pub async fn update_agent_session(
-    instances: tauri::State<'_, DbInstances>,
+    db: tauri::State<'_, DbState>,
     session_id: String,
     workspace: Option<String>,
     model: Option<String>,
 ) -> Result<(), String> {
-    let pool = pool_for(&instances).await?;
+    let pool = pool_for(&db);
     sessions::update_session(
         &pool,
         session_id.trim(),
@@ -502,26 +584,65 @@ pub async fn update_agent_session(
 }
 
 /// Delete a session and its messages.
+///
+/// A session with a turn in flight is not deleted: the turn is still writing
+/// to it, and deleting it underneath would lose the reply the user is waiting
+/// for.
 #[tauri::command]
 pub async fn delete_agent_session(
-    instances: tauri::State<'_, DbInstances>,
+    state: tauri::State<'_, AgentState>,
+    db: tauri::State<'_, DbState>,
     session_id: String,
 ) -> Result<(), String> {
-    let pool = pool_for(&instances).await?;
-    sessions::delete_session(&pool, session_id.trim()).await
+    let session_id = session_id.trim().to_string();
+    if state.is_session_running(&session_id) {
+        return Err("This session is still running. Stop it before deleting.".into());
+    }
+
+    let pool = pool_for(&db);
+    sessions::delete_session(&pool, &session_id).await
+}
+
+/// Archive a session, hiding it from the active list without losing it.
+///
+/// A session with a turn in flight is not archived: the turn is still writing
+/// to it, and filing it away mid-run would hide a reply that is still coming.
+#[tauri::command]
+pub async fn archive_agent_session(
+    state: tauri::State<'_, AgentState>,
+    db: tauri::State<'_, DbState>,
+    session_id: String,
+) -> Result<(), String> {
+    let session_id = session_id.trim().to_string();
+    if state.is_session_running(&session_id) {
+        return Err("This session is still running. Stop it before archiving.".into());
+    }
+
+    let pool = pool_for(&db);
+    sessions::set_session_archived(&pool, &session_id, true).await
+}
+
+/// Bring an archived session back into the active list.
+#[tauri::command]
+pub async fn unarchive_agent_session(
+    db: tauri::State<'_, DbState>,
+    session_id: String,
+) -> Result<(), String> {
+    let pool = pool_for(&db);
+    sessions::set_session_archived(&pool, session_id.trim(), false).await
 }
 
 /// Append a user message to a session, so the transcript is complete even if
 /// the turn is interrupted.
 #[tauri::command]
 pub async fn append_agent_message(
-    instances: tauri::State<'_, DbInstances>,
+    db: tauri::State<'_, DbState>,
     session_id: String,
     role: String,
     content: String,
     tool_calls: Option<Value>,
 ) -> Result<i64, String> {
-    let pool = pool_for(&instances).await?;
+    let pool = pool_for(&db);
     if !matches!(role.as_str(), "user" | "assistant" | "system") {
         return Err("Unsupported message role.".into());
     }
@@ -531,6 +652,7 @@ pub async fn append_agent_message(
         &role,
         &content,
         tool_calls.as_ref(),
+        None,
     )
     .await
 }
@@ -541,11 +663,11 @@ pub async fn append_agent_message(
 /// retried, from the user's question to the assistant's answer.
 #[tauri::command]
 pub async fn delete_agent_messages_from(
-    instances: tauri::State<'_, DbInstances>,
+    db: tauri::State<'_, DbState>,
     session_id: String,
     from_id: i64,
 ) -> Result<(), String> {
-    let pool = pool_for(&instances).await?;
+    let pool = pool_for(&db);
     sessions::delete_messages_from(&pool, session_id.trim(), from_id).await
 }
 
@@ -660,39 +782,98 @@ pub fn agent_message_to_json(message: StoredAgentMessage) -> Value {
     json!({ "role": message.role, "content": message.content })
 }
 
+/// Index a workspace so its documents become searchable.
+///
+/// The index is a SQLite FTS5 table in ORBIT's own database. Indexing walks
+/// the folder, extracts text from the documents it finds, and stores one row
+/// per file.
+#[tauri::command]
+pub async fn index_agent_workspace(
+    db: tauri::State<'_, DbState>,
+    workspace: String,
+) -> Result<crate::search::IndexSummary, String> {
+    let pool = pool_for(&db);
+    let resolved = Workspace::new(&PathBuf::from(workspace.trim()))?;
+    crate::search::index_workspace(&pool, &resolved.display_root(), resolved.root()).await
+}
+
+/// Full-text search across a workspace's indexed documents.
+#[tauri::command]
+pub async fn search_agent_workspace(
+    db: tauri::State<'_, DbState>,
+    workspace: String,
+    query: String,
+    limit: Option<usize>,
+) -> Result<Vec<crate::search::SearchHit>, String> {
+    let pool = pool_for(&db);
+    let resolved = Workspace::new(&PathBuf::from(workspace.trim()))?;
+    crate::search::search_workspace(
+        &pool,
+        &resolved.display_root(),
+        &query,
+        limit.unwrap_or(50),
+    )
+    .await
+}
+
+/// A digest of what is in an indexed workspace, for the Summary panel.
+#[tauri::command]
+pub async fn summarize_agent_index(
+    db: tauri::State<'_, DbState>,
+    workspace: String,
+) -> Result<crate::search::WorkspaceSummary, String> {
+    let pool = pool_for(&db);
+    let resolved = Workspace::new(&PathBuf::from(workspace.trim()))?;
+    crate::search::summarize_workspace(&pool, &resolved.display_root()).await
+}
+
+/// Whether this SQLite build can do full-text search at all.
+///
+/// ORBIT links the system SQLite rather than bundling its own, so a platform
+/// without FTS5 would otherwise fail every search with a raw SQL error.
+#[tauri::command]
+pub async fn get_agent_search_capability(
+    db: tauri::State<'_, DbState>,
+) -> Result<bool, String> {
+    let pool = pool_for(&db);
+    Ok(crate::search::fts5_available(&pool).await)
+}
+
 /// Get the project memory for a workspace.
 ///
 /// The workspace is resolved and canonicalised first, so the memory is keyed by the
 /// same path the agent sees rather than by whatever string the frontend passed.
 #[tauri::command]
 pub async fn get_agent_project_memory(
-    instances: tauri::State<'_, DbInstances>,
+    db: tauri::State<'_, DbState>,
     workspace: String,
 ) -> Result<ProjectMemory, String> {
-    let pool = pool_for(&instances).await?;
+    let pool = pool_for(&db);
     let resolved = Workspace::new(&PathBuf::from(workspace.trim()))?;
     memory::resolve(&pool, resolved.root(), &resolved.display_root()).await
 }
 
-/// Save the project memory for a workspace.
+/// Save the project memory for a workspace and return the resolved state.
 #[tauri::command]
 pub async fn set_agent_project_memory(
-    instances: tauri::State<'_, DbInstances>,
+    db: tauri::State<'_, DbState>,
     workspace: String,
     content: String,
-) -> Result<(), String> {
-    let pool = pool_for(&instances).await?;
+) -> Result<ProjectMemory, String> {
+    let pool = pool_for(&db);
     let resolved = Workspace::new(&PathBuf::from(workspace.trim()))?;
-    memory::save(&pool, &resolved.display_root(), &content).await
+    let key = resolved.display_root();
+    memory::save(&pool, &key, &content).await?;
+    memory::resolve(&pool, resolved.root(), &key).await
 }
 
 /// Get the permission rules for a workspace.
 #[tauri::command]
 pub async fn get_agent_permissions(
-    instances: tauri::State<'_, DbInstances>,
+    db: tauri::State<'_, DbState>,
     workspace: String,
 ) -> Result<PermissionSet, String> {
-    let pool = pool_for(&instances).await?;
+    let pool = pool_for(&db);
     let resolved = Workspace::new(&PathBuf::from(workspace.trim()))?;
     memory::load_permissions(&pool, &resolved.display_root()).await
 }
@@ -700,13 +881,40 @@ pub async fn get_agent_permissions(
 /// Save the permission rules for a workspace.
 #[tauri::command]
 pub async fn set_agent_permissions(
-    instances: tauri::State<'_, DbInstances>,
+    db: tauri::State<'_, DbState>,
     workspace: String,
     permissions: PermissionSet,
 ) -> Result<(), String> {
-    let pool = pool_for(&instances).await?;
+    let pool = pool_for(&db);
     let resolved = Workspace::new(&PathBuf::from(workspace.trim()))?;
     memory::save_permissions(&pool, &resolved.display_root(), &permissions).await
+}
+
+/// Get the auto-compact policy for a workspace.
+#[tauri::command]
+pub async fn get_agent_auto_compact(
+    db: tauri::State<'_, DbState>,
+    workspace: String,
+) -> Result<AutoCompactPolicy, String> {
+    let pool = pool_for(&db);
+    let resolved = Workspace::new(&PathBuf::from(workspace.trim()))?;
+    autocompact::load_auto_compact(&pool, &resolved.display_root()).await
+}
+
+/// Save the auto-compact policy for a workspace.
+///
+/// The policy is normalized before it is stored, so a value outside the
+/// allowed range cannot be written even if it arrives from an untrusted
+/// caller.
+#[tauri::command]
+pub async fn set_agent_auto_compact(
+    db: tauri::State<'_, DbState>,
+    workspace: String,
+    policy: AutoCompactPolicy,
+) -> Result<AutoCompactPolicy, String> {
+    let pool = pool_for(&db);
+    let resolved = Workspace::new(&PathBuf::from(workspace.trim()))?;
+    autocompact::save_auto_compact(&pool, &resolved.display_root(), &policy).await
 }
 
 /// List the subagents available for a workspace.
@@ -743,9 +951,9 @@ async fn refresh_external_provider(pool: &SqlitePool, state: &AgentState) {
 /// List all configured external OpenAI-compatible providers (without API keys).
 #[tauri::command]
 pub async fn list_external_providers(
-    instances: tauri::State<'_, DbInstances>,
+    db: tauri::State<'_, DbState>,
 ) -> Result<Vec<providers::PublicExternalProviderConfig>, String> {
-    let pool = pool_for(&instances).await?;
+    let pool = pool_for(&db);
     let configs = providers::list_external_providers(&pool).await?;
     Ok(configs
         .iter()
@@ -756,14 +964,14 @@ pub async fn list_external_providers(
 /// Create or update a named external OpenAI-compatible provider.
 #[tauri::command]
 pub async fn upsert_external_provider(
-    instances: tauri::State<'_, DbInstances>,
+    db: tauri::State<'_, DbState>,
     state: tauri::State<'_, AgentState>,
     provider_id: String,
     base_url: String,
     api_key: Option<String>,
     model: Option<String>,
 ) -> Result<providers::PublicExternalProviderConfig, String> {
-    let pool = pool_for(&instances).await?;
+    let pool = pool_for(&db);
     let validated_id = providers::validate_provider_name(&provider_id)?;
     let existing = providers::load_external_provider_by_id(&pool, &validated_id)
         .await
@@ -791,11 +999,11 @@ pub async fn upsert_external_provider(
 /// Remove a named external OpenAI-compatible provider.
 #[tauri::command]
 pub async fn delete_external_provider(
-    instances: tauri::State<'_, DbInstances>,
+    db: tauri::State<'_, DbState>,
     state: tauri::State<'_, AgentState>,
     provider_id: String,
 ) -> Result<(), String> {
-    let pool = pool_for(&instances).await?;
+    let pool = pool_for(&db);
     providers::delete_external_provider(&pool, &provider_id).await?;
     refresh_external_provider(&pool, &state).await;
     Ok(())
@@ -804,9 +1012,9 @@ pub async fn delete_external_provider(
 /// Get the external provider config, without the API key.
 #[tauri::command]
 pub async fn get_external_provider(
-    instances: tauri::State<'_, DbInstances>,
+    db: tauri::State<'_, DbState>,
 ) -> Result<PublicExternalProviderConfig, String> {
-    let pool = pool_for(&instances).await?;
+    let pool = pool_for(&db);
     let config = providers::load_external_provider(&pool).await?;
     Ok(PublicExternalProviderConfig::from(&config))
 }
@@ -818,13 +1026,13 @@ pub async fn get_external_provider(
 /// Passing an empty key explicitly — as the "clear" button does — removes it.
 #[tauri::command]
 pub async fn set_external_provider(
-    instances: tauri::State<'_, DbInstances>,
+    db: tauri::State<'_, DbState>,
     state: tauri::State<'_, AgentState>,
     base_url: String,
     api_key: Option<String>,
     model: Option<String>,
 ) -> Result<PublicExternalProviderConfig, String> {
-    let pool = pool_for(&instances).await?;
+    let pool = pool_for(&db);
     let existing = providers::load_external_provider(&pool)
         .await
         .unwrap_or_default();
@@ -851,10 +1059,10 @@ pub async fn set_external_provider(
 /// Remove the external provider config.
 #[tauri::command]
 pub async fn clear_external_provider(
-    instances: tauri::State<'_, DbInstances>,
+    db: tauri::State<'_, DbState>,
     state: tauri::State<'_, AgentState>,
 ) -> Result<(), String> {
-    let pool = pool_for(&instances).await?;
+    let pool = pool_for(&db);
     providers::clear_external_provider(&pool).await?;
     refresh_external_provider(&pool, &state).await;
     Ok(())
@@ -901,42 +1109,58 @@ pub fn sort_agent_models(models: &mut [AgentModel]) {
 /// down.
 #[tauri::command]
 pub async fn list_agent_models(
-    instances: tauri::State<'_, DbInstances>,
+    db: tauri::State<'_, DbState>,
     state: tauri::State<'_, AgentState>,
 ) -> Result<Vec<AgentModel>, String> {
-    let pool = pool_for(&instances).await?;
+    let pool = pool_for(&db);
     refresh_external_provider(&pool, &state).await;
 
-    let mut models = Vec::new();
+    let timeout_dur = std::time::Duration::from_millis(3200);
+    let mut tasks = Vec::new();
 
-    // The local Ollama service.
-    if let Ok(local) = state.provider.list_models().await {
-        for id in local {
-            models.push(AgentModel {
-                label: id.clone(),
-                id,
-                provider: "ollama".to_string(),
-            });
-        }
-    }
-
-    // All configured external OpenAI-compatible providers.
-    for (provider_id, external) in state.external_providers_snapshot() {
-        if let Ok(remote) = external.list_models().await {
-            for id in remote {
-                models.push(AgentModel {
+    // Probe local Ollama and all external providers concurrently so one slow
+    // remote endpoint never blocks app startup or local model listing.
+    let local_provider = std::sync::Arc::clone(&state.provider);
+    tasks.push(tokio::spawn(async move {
+        let mut out = Vec::new();
+        if let Ok(Ok(local)) = tokio::time::timeout(timeout_dur, local_provider.list_models()).await
+        {
+            for id in local {
+                out.push(AgentModel {
                     label: id.clone(),
                     id,
-                    provider: provider_id.clone(),
+                    provider: "ollama".to_string(),
                 });
             }
         }
+        out
+    }));
+
+    for (provider_id, external) in state.external_providers_snapshot() {
+        tasks.push(tokio::spawn(async move {
+            let mut out = Vec::new();
+            if let Ok(Ok(remote)) = tokio::time::timeout(timeout_dur, external.list_models()).await
+            {
+                for id in remote {
+                    out.push(AgentModel {
+                        label: id.clone(),
+                        id,
+                        provider: provider_id.clone(),
+                    });
+                }
+            }
+            out
+        }));
     }
 
-    // The local models come first, then the external ones, and each group is
-    // alphabetical.
-    sort_agent_models(&mut models);
+    let mut models = Vec::new();
+    for task in tasks {
+        if let Ok(mut batch) = task.await {
+            models.append(&mut batch);
+        }
+    }
 
+    sort_agent_models(&mut models);
     Ok(models)
 }
 
@@ -946,9 +1170,9 @@ pub async fn list_agent_models(
 /// rather than an error — the model dropdown simply stays as it was.
 #[tauri::command]
 pub async fn list_external_provider_models(
-    instances: tauri::State<'_, DbInstances>,
+    db: tauri::State<'_, DbState>,
 ) -> Result<Vec<String>, String> {
-    let pool = pool_for(&instances).await?;
+    let pool = pool_for(&db);
     let config = providers::load_external_provider(&pool).await?;
     if !config.is_configured() {
         return Ok(Vec::new());
@@ -970,12 +1194,12 @@ pub async fn list_external_provider_models(
 /// key from an unreachable host.
 #[tauri::command]
 pub async fn test_external_provider(
-    instances: tauri::State<'_, DbInstances>,
+    db: tauri::State<'_, DbState>,
     provider_id: Option<String>,
     base_url: Option<String>,
     api_key: Option<String>,
 ) -> Result<Vec<String>, String> {
-    let pool = pool_for(&instances).await?;
+    let pool = pool_for(&db);
     let stored = match provider_id
         .as_deref()
         .map(str::trim)
@@ -1009,10 +1233,129 @@ pub async fn test_external_provider(
     provider.list_models().await
 }
 
+/// Fork an existing agent session with a copy of its message history.
+#[tauri::command]
+pub async fn fork_agent_session(
+    db: tauri::State<'_, DbState>,
+    session_id: String,
+) -> Result<AgentSession, String> {
+    let pool = pool_for(&db);
+    sessions::fork_session(&pool, session_id.trim()).await
+}
+
+/// Probe a model's capabilities using `AgentState`'s in-memory cache.
+#[tauri::command]
+pub async fn get_model_capabilities(
+    state: tauri::State<'_, AgentState>,
+    provider: String,
+    model: String,
+) -> Result<crate::providers::ModelCapabilities, String> {
+    let backend = state.provider_for_id(&provider);
+    Ok(backend.capabilities(&model).await)
+}
+
+/// Lightweight workspace file entry for the Inspector Files tab and `@file` mentions.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceFileEntry {
+    pub path: String,
+    pub name: String,
+    pub is_dir: bool,
+    pub size: u64,
+}
+
+/// List files in a workspace (bounded, skips heavy build/VCS directories).
+#[tauri::command]
+pub async fn list_workspace_files(
+    workspace: String,
+    limit: Option<usize>,
+) -> Result<Vec<WorkspaceFileEntry>, String> {
+    let root = PathBuf::from(workspace.trim());
+    let resolved = Workspace::new(&root)?;
+    let max_entries = limit.unwrap_or(500).min(2000);
+    let root_path = resolved.root().to_path_buf();
+
+    tauri::async_runtime::spawn_blocking(move || {
+        const SKIP_DIRS: &[&str] = &[
+            ".git",
+            "node_modules",
+            "target",
+            "dist",
+            "build",
+            ".next",
+            ".venv",
+            "venv",
+            "__pycache__",
+            ".cache",
+            "coverage",
+        ];
+        let mut results = Vec::new();
+        let mut stack = vec![root_path.clone()];
+
+        while let Some(dir) = stack.pop() {
+            if results.len() >= max_entries {
+                break;
+            }
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            let mut children: Vec<_> = entries.flatten().collect();
+            children.sort_by_key(|e| e.file_name());
+
+            for entry in children {
+                if results.len() >= max_entries {
+                    break;
+                }
+                let Ok(file_type) = entry.file_type() else {
+                    continue;
+                };
+                if file_type.is_symlink() {
+                    continue;
+                }
+                let name = entry.file_name().to_string_lossy().to_string();
+                let path = entry.path();
+                let rel = path
+                    .strip_prefix(&root_path)
+                    .unwrap_or(&path)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+
+                if file_type.is_dir() {
+                    if SKIP_DIRS.contains(&name.as_str()) {
+                        continue;
+                    }
+                    stack.push(path);
+                } else if file_type.is_file() {
+                    let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                    results.push(WorkspaceFileEntry {
+                        path: rel,
+                        name,
+                        is_dir: false,
+                        size,
+                    });
+                }
+            }
+        }
+        results.sort_by(|a, b| a.path.cmp(&b.path));
+        Ok(results)
+    })
+    .await
+    .map_err(|error| format!("File listing failed: {error}"))?
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::mpsc;
+
+    #[test]
+    fn an_unknown_session_mode_falls_back_to_code() {
+        assert_eq!(normalize_session_mode("chat"), "chat");
+        assert_eq!(normalize_session_mode("CHAT"), "chat");
+        assert_eq!(normalize_session_mode(" code "), "code");
+        assert_eq!(normalize_session_mode("nonsense"), "code");
+        assert_eq!(normalize_session_mode(""), "code");
+    }
 
     #[test]
     fn cancelling_a_turn_releases_only_that_turn_s_approvals() {

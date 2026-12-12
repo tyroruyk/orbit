@@ -8,6 +8,7 @@
 //! asked again. What differs is the context — instead of retrieved document
 //! passages, the agent gets the code graph.
 
+pub mod autocompact;
 pub mod commands;
 pub mod context;
 pub mod diff;
@@ -19,6 +20,7 @@ pub mod probe;
 pub mod providers;
 pub mod sessions;
 pub mod subagents;
+pub mod thinking;
 pub mod tools;
 pub mod workspace;
 
@@ -28,6 +30,7 @@ use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sqlx::SqlitePool;
 use tauri::ipc::Channel;
 
 use crate::code_graph::CodeGraphData;
@@ -127,6 +130,23 @@ pub enum CommandMode {
     Rules,
 }
 
+/// Trace of a single tool invocation executed during an agent turn.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolExecutionTrace {
+    pub id: String,
+    pub name: String,
+    pub arguments: Value,
+    pub summary: String,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+}
+
 /// Events streamed to the frontend while the agent works.
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
@@ -138,10 +158,10 @@ pub enum AgentEvent {
         text: String,
     },
     ToolCall {
-        call: crate::tools::ToolExecutionTrace,
+        call: ToolExecutionTrace,
     },
     ToolResult {
-        call: crate::tools::ToolExecutionTrace,
+        call: ToolExecutionTrace,
     },
     CommandApprovalRequest {
         id: String,
@@ -169,6 +189,9 @@ pub struct AgentMessage {
     pub content: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_calls: Option<Value>,
+    /// Optional base64 data URLs or raw base64 strings for multimodal models.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub images: Option<Vec<String>>,
 }
 
 impl AgentMessage {
@@ -176,6 +199,11 @@ impl AgentMessage {
         let mut object = json!({ "role": self.role, "content": self.content });
         if let Some(tool_calls) = &self.tool_calls {
             object["tool_calls"] = tool_calls.clone();
+        }
+        if let Some(images) = &self.images
+            && !images.is_empty()
+        {
+            object["images"] = json!(images);
         }
         object
     }
@@ -187,7 +215,7 @@ impl AgentMessage {
 pub struct AgentChatResponse {
     pub content: String,
     pub thinking: String,
-    pub tool_calls: Vec<crate::tools::ToolExecutionTrace>,
+    pub tool_calls: Vec<ToolExecutionTrace>,
     pub cancelled: bool,
     /// A summary of the code graph that grounded the answer.
     pub graph_summary: Option<GraphSummary>,
@@ -214,6 +242,39 @@ pub struct GraphSummary {
 /// subagents, which can produce the same fallback call id.
 pub type ApprovalKey = (u64, String);
 
+/// Race-free cancellation token for aborting in-flight LLM streams and subprocesses immediately.
+#[derive(Clone, Default)]
+pub struct CancelToken {
+    flag: Arc<AtomicBool>,
+    notify: Arc<tokio::sync::Notify>,
+}
+
+impl CancelToken {
+    pub fn cancel(&self) {
+        self.flag.store(true, Ordering::Relaxed);
+        self.notify.notify_waiters();
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.flag.load(Ordering::Relaxed)
+    }
+
+    pub fn flag(&self) -> &Arc<AtomicBool> {
+        &self.flag
+    }
+
+    pub async fn cancelled(&self) {
+        if self.is_cancelled() {
+            return;
+        }
+        let notified = self.notify.notified();
+        if self.is_cancelled() {
+            return;
+        }
+        notified.await;
+    }
+}
+
 /// Shared state for running agent turns.
 ///
 /// The provider and the maps are held in `Arc`s so the whole state can be
@@ -231,13 +292,19 @@ pub struct AgentState {
     ///
     /// Each entry carries the flag the turn checks between rounds, so the
     /// stop button actually stops the turn.
-    pub active_chats: Arc<Mutex<std::collections::HashMap<u64, Arc<AtomicBool>>>>,
+    pub active_chats: Arc<Mutex<std::collections::HashMap<u64, CancelToken>>>,
     /// The approvals the agent is waiting on.
     pub pending_approvals:
         Arc<Mutex<std::collections::HashMap<ApprovalKey, std::sync::mpsc::Sender<bool>>>>,
     /// Tools the user chose "Allow for this session" on, keyed by session id.
     pub session_allowed_tools:
         Arc<Mutex<std::collections::HashMap<String, std::collections::HashSet<String>>>>,
+    /// The session each running turn belongs to, keyed by request id.
+    ///
+    /// This is what lets a command refuse to archive or delete a session that
+    /// has a turn in flight: the transcript would otherwise keep changing
+    /// under a session the user believes is put away.
+    pub active_chat_sessions: Arc<Mutex<std::collections::HashMap<u64, String>>>,
 }
 
 impl Default for AgentState {
@@ -248,6 +315,7 @@ impl Default for AgentState {
             active_chats: Arc::new(Mutex::new(std::collections::HashMap::new())),
             pending_approvals: Arc::new(Mutex::new(std::collections::HashMap::new())),
             session_allowed_tools: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            active_chat_sessions: Arc::new(Mutex::new(std::collections::HashMap::new())),
         }
     }
 }
@@ -278,6 +346,22 @@ impl AgentState {
             .lock()
             .ok()
             .and_then(|guard| guard.get(session).map(|set| set.contains(tool_name)))
+            .unwrap_or(false)
+    }
+
+    /// Whether a turn is currently running for `session_id`.
+    ///
+    /// Used to stop a session from being archived or deleted while it is still
+    /// writing to its transcript.
+    pub fn is_session_running(&self, session_id: &str) -> bool {
+        let session = session_id.trim();
+        if session.is_empty() {
+            return false;
+        }
+        self.active_chat_sessions
+            .lock()
+            .ok()
+            .map(|guard| guard.values().any(|id| id == session))
             .unwrap_or(false)
     }
     /// The provider for a turn, resolved by provider id (e.g. `"ollama"`,
@@ -521,13 +605,15 @@ pub async fn run_agent_turn(
     provider_id: &str,
     messages: &[AgentMessage],
     enable_tools: bool,
-    enable_thinking: bool,
+    thinking_policy: thinking::ThinkingPolicy,
     command_mode: CommandMode,
     harness_profile: HarnessProfile,
     project_memory: Option<&str>,
     permissions: &PermissionSet,
+    auto_compact: &autocompact::AutoCompactPolicy,
+    pool: Option<&SqlitePool>,
     on_event: &Channel<AgentEvent>,
-    cancelled: Option<&AtomicBool>,
+    cancelled: Option<&CancelToken>,
     request_id: u64,
     session_id: &str,
 ) -> Result<AgentChatResponse, String> {
@@ -546,15 +632,23 @@ pub async fn run_agent_turn(
     let agents = subagents::load_agents(workspace.root());
     let resolved_profile = harness_profile.resolve(provider_id);
 
-    let mut conversation: Vec<Value> = vec![json!({
-        "role": "system",
-        "content": build_system_prompt_for_profile(
+    let system_prompt = if enable_tools {
+        build_system_prompt_for_profile(
             resolved_profile,
             &workspace.display_root(),
             graph,
             project_memory,
             &agents,
-        ),
+        )
+    } else {
+        "You are ORBIT, a helpful, concise, private AI assistant. \
+         Answer clearly and directly, using Markdown formatting when helpful."
+            .to_string()
+    };
+
+    let mut conversation: Vec<Value> = vec![json!({
+        "role": "system",
+        "content": system_prompt,
     })];
     for message in messages {
         conversation.push(message.to_json());
@@ -578,7 +672,7 @@ pub async fn run_agent_turn(
         graph,
         model: &model,
         provider,
-        enable_thinking,
+        thinking_policy,
         command_mode,
         permissions,
         agents: &agents,
@@ -589,6 +683,8 @@ pub async fn run_agent_turn(
         request_id,
         session_id: session_id.to_string(),
         agent_scope: "main".to_string(),
+        auto_compact,
+        pool,
     };
 
     run_loop(
@@ -622,12 +718,28 @@ pub async fn run_agent_turn(
 struct LoopState {
     content: String,
     thinking: String,
-    tool_calls: Vec<crate::tools::ToolExecutionTrace>,
+    tool_calls: Vec<ToolExecutionTrace>,
 }
 
 /// Whether the user asked for the turn to stop.
-fn is_cancelled(cancelled: Option<&AtomicBool>) -> bool {
-    cancelled.is_some_and(|flag| flag.load(Ordering::Relaxed))
+fn is_cancelled(cancelled: Option<&CancelToken>) -> bool {
+    cancelled.is_some_and(CancelToken::is_cancelled)
+}
+
+/// The text of the most recent user message in the conversation.
+///
+/// This is what the thinking classifier reads. It is the *last* user message
+/// rather than the whole conversation because the last message is the request
+/// being answered right now; earlier messages are context that the model
+/// already has.
+fn latest_user_prompt(conversation: &[Value]) -> &str {
+    conversation
+        .iter()
+        .rev()
+        .find(|message| message.get("role").and_then(Value::as_str) == Some("user"))
+        .and_then(|message| message.get("content"))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
 }
 
 /// Everything a tool loop needs that does not change between rounds.
@@ -661,7 +773,7 @@ struct LoopContext<'a> {
     /// The flag the user sets to stop the turn.
     ///
     /// Checked between rounds and before each tool call.
-    cancelled: Option<&'a AtomicBool>,
+    cancelled: Option<&'a CancelToken>,
     /// The request id of the turn this loop belongs to.
     ///
     /// Approvals are keyed by it, so cancelling one turn does not release
@@ -669,8 +781,12 @@ struct LoopContext<'a> {
     request_id: u64,
     /// The session id this turn belongs to, used for "Allow for session" approvals.
     session_id: String,
-    /// Whether step-by-step thinking/reasoning is enabled for this turn.
-    enable_thinking: bool,
+    /// How much reasoning this turn asks for.
+    ///
+    /// The policy is a decision *input*, not the decision: the level is
+    /// resolved once, before the first round, and then held for the whole
+    /// turn so a request does not change depth halfway through.
+    thinking_policy: thinking::ThinkingPolicy,
     /// A namespace for the tool call ids this loop generates.
     ///
     /// A tool call id identifies an approval, so two loops that generate the
@@ -678,6 +794,16 @@ struct LoopContext<'a> {
     /// and a subagent both number their calls from zero, so the id has to
     /// carry which agent produced it.
     agent_scope: String,
+    /// Whether the harness compacts the conversation on its own.
+    ///
+    /// A subagent inherits the policy: a subagent that reads many files
+    /// overflows the same way, and it is the same loop.
+    auto_compact: &'a autocompact::AutoCompactPolicy,
+    /// The database pool, for the tools that read ORBIT's own indexes.
+    ///
+    /// The `search_workspace` tool needs the FTS5 index, which lives in the
+    /// same SQLite database as everything else.
+    pool: Option<&'a SqlitePool>,
 }
 
 impl<'a> LoopContext<'a> {
@@ -729,6 +855,19 @@ async fn run_loop_inner<'a>(
     let turn_meter = meter::TurnMeter::new(max_rounds, AGENT_NUM_CTX);
     let mut context_pins = context::ContextPins::default();
 
+    // How much reasoning this turn asks for. Decided once, before the first
+    // round, from the user's latest request: a turn does not get deeper or
+    // shallower halfway through, so the model sees a consistent depth.
+    let thinking_level = context.thinking_policy.decide(&thinking::ThinkingRequest {
+        prompt: latest_user_prompt(&conversation),
+        has_tools: attach_tools,
+        supports_thinking: capabilities.supports_thinking,
+    });
+
+    // How much compaction this turn has already done, and whether it has
+    // given up.
+    let mut auto_compact_state = autocompact::AutoCompactState::default();
+
     let mut hit_round_limit = false;
 
     for round in 0..max_rounds {
@@ -736,6 +875,20 @@ async fn run_loop_inner<'a>(
         if is_cancelled(context.cancelled) {
             break;
         }
+
+        // The pre-flight compaction. This is the only place where compacting
+        // prevents an overflow: once the meter reports 90%, the request that
+        // caused it has already gone out.
+        compact_if_over_threshold(
+            context.on_event,
+            &context.agent_scope,
+            context.auto_compact,
+            &mut conversation,
+            &context_pins,
+            &mut auto_compact_state,
+            round,
+            AGENT_NUM_CTX,
+        );
 
         let meter_snapshot = turn_meter.snapshot(round, &conversation, loop_state.tool_calls.len());
         let _ = context.on_event.send(AgentEvent::MeterUpdate {
@@ -751,7 +904,7 @@ async fn run_loop_inner<'a>(
                 Vec::new()
             },
             think: if capabilities.supports_thinking {
-                Some(context.enable_thinking)
+                Some(thinking_level)
             } else {
                 None
             },
@@ -776,7 +929,23 @@ async fn run_loop_inner<'a>(
             StreamChunk::ToolCall(call) => round_tool_calls.push(call),
         });
 
-        context.provider.chat_stream(request, &mut sink).await?;
+        if let Some(token) = context.cancelled {
+            tokio::select! {
+                biased;
+                _ = token.cancelled() => {
+                    break;
+                }
+                res = context.provider.chat_stream(request, &mut sink) => {
+                    res?;
+                }
+            }
+        } else {
+            context.provider.chat_stream(request, &mut sink).await?;
+        }
+
+        if is_cancelled(context.cancelled) {
+            break;
+        }
 
         if round_tool_calls.is_empty() || !attach_tools {
             break;
@@ -838,7 +1007,7 @@ async fn run_loop_inner<'a>(
 
             let outcome = if call.name == "manage_context" {
                 let started = std::time::Instant::now();
-                let running_trace = crate::tools::ToolExecutionTrace {
+                let running_trace = ToolExecutionTrace {
                     id: call_id.clone(),
                     name: call.name.clone(),
                     arguments: call.arguments.clone(),
@@ -880,7 +1049,7 @@ async fn run_loop_inner<'a>(
                     if let (Some(undo), Some(obj)) = (&outcome.undo, arguments.as_object_mut()) {
                         obj.insert("_undo".to_string(), undo.clone());
                     }
-                    crate::tools::ToolExecutionTrace {
+                    ToolExecutionTrace {
                         id: call_id.clone(),
                         name: call.name.clone(),
                         arguments,
@@ -891,7 +1060,7 @@ async fn run_loop_inner<'a>(
                         duration_ms: Some(outcome.duration_ms),
                     }
                 }
-                Err(error) => crate::tools::ToolExecutionTrace {
+                Err(error) => ToolExecutionTrace {
                     id: call_id.clone(),
                     name: call.name.clone(),
                     arguments: call.arguments.clone(),
@@ -930,6 +1099,20 @@ async fn run_loop_inner<'a>(
                 &tool_content,
             ));
         }
+
+        // The post-round compaction. A round that dumped a large file can
+        // push the conversation over the threshold, and this catches it
+        // before the next request goes out.
+        compact_if_over_threshold(
+            context.on_event,
+            &context.agent_scope,
+            context.auto_compact,
+            &mut conversation,
+            &context_pins,
+            &mut auto_compact_state,
+            round,
+            AGENT_NUM_CTX,
+        );
     }
 
     if hit_round_limit && !is_cancelled(context.cancelled) {
@@ -941,6 +1124,48 @@ async fn run_loop_inner<'a>(
     }
 
     Ok(())
+}
+
+/// Compact the conversation when it is over the workspace's threshold.
+///
+/// The compaction is announced to the frontend as a synthetic `manage_context`
+/// trace, so it renders through the same card as a model-driven compaction.
+///
+/// The trace is deliberately *not* pushed into `loop_state.tool_calls`: that
+/// vector is persisted to the transcript, and the card would then reappear on
+/// every reload, attached to a turn that happened minutes ago. It behaves
+/// like a transient status instead.
+fn compact_if_over_threshold(
+    on_event: &Channel<AgentEvent>,
+    agent_scope: &str,
+    policy: &autocompact::AutoCompactPolicy,
+    conversation: &mut Vec<Value>,
+    pins: &context::ContextPins,
+    state: &mut autocompact::AutoCompactState,
+    round: usize,
+    context_limit: usize,
+) {
+    let outcome =
+        autocompact::try_auto_compact(conversation, pins, policy, state, context_limit);
+
+    let autocompact::CompactionOutcome::Compacted {
+        removed_messages,
+        freed_tokens,
+        ..
+    } = outcome
+    else {
+        return;
+    };
+
+    let trace = autocompact::auto_compact_trace(
+        agent_scope,
+        round,
+        policy.threshold_percent,
+        removed_messages,
+        freed_tokens,
+    );
+
+    let _ = on_event.send(AgentEvent::ToolResult { call: trace });
 }
 
 /// A tool call that failed, with enough detail to report it.
@@ -1050,7 +1275,7 @@ async fn run_tool_call(
                 .state
                 .is_tool_allowed_for_session(&context.session_id, &call.name) => {}
         Gate::Ask => {
-            let awaiting_trace = crate::tools::ToolExecutionTrace {
+            let awaiting_trace = ToolExecutionTrace {
                 id: call_id.to_string(),
                 name: call.name.clone(),
                 arguments: call.arguments.clone(),
@@ -1125,7 +1350,7 @@ async fn run_tool_call(
             "Command rejected by user.".to_string()
         })
     } else {
-        let start_trace = crate::tools::ToolExecutionTrace {
+        let start_trace = ToolExecutionTrace {
             id: call_id.to_string(),
             name: call.name.clone(),
             arguments: call.arguments.clone(),
@@ -1156,10 +1381,10 @@ async fn run_tool_call(
             result
         } else if call.name == "run_command" {
             let ws = context.workspace.clone();
-            let name = call.name.clone();
             let args = call.arguments.clone();
+            let flag = context.cancelled.map(|t| Arc::clone(t.flag()));
             tauri::async_runtime::spawn_blocking(move || {
-                tools::execute_tool(&ws, None, &name, &args)
+                tools::run_command_cancellable(&ws, &args, flag.as_deref())
             })
             .await
             .map_err(|error| format!("Command task failed: {error}"))
@@ -1168,6 +1393,14 @@ async fn run_tool_call(
             run_delegate(context, &call.arguments).await
         } else if call.name == "probe_approaches" {
             run_probe_approaches(context, &call.arguments).await
+        } else if call.name == "search_workspace" {
+            match context.pool {
+                Some(pool) => {
+                    let workspace_key = context.workspace.display_root();
+                    tools::search_workspace(pool, &workspace_key, &call.arguments).await
+                }
+                None => Err("Workspace search is not available in this session.".to_string()),
+            }
         } else {
             tools::execute_tool(
                 context.workspace,
@@ -1300,7 +1533,7 @@ async fn run_delegate(
         model: context.model,
         // The subagent talks to the same backend as its parent.
         provider: Arc::clone(&context.provider),
-        enable_thinking: context.enable_thinking,
+        thinking_policy: context.thinking_policy,
         // A subagent inherits the parent's gate. It does not get a wider one:
         // a deny rule that blocks the caller blocks the callee too, and the
         // same approval mode applies.
@@ -1327,6 +1560,8 @@ async fn run_delegate(
         // generate the same fallback id and overwrite each other's pending
         // approval.
         agent_scope: format!("{}/{}", context.agent_scope, definition.name),
+        auto_compact: context.auto_compact,
+        pool: context.pool,
     };
 
     run_loop(
@@ -1440,8 +1675,15 @@ async fn run_probe_approaches(
             cancelled: context.cancelled,
             request_id: context.request_id,
             session_id: context.session_id.clone(),
-            enable_thinking: false,
+            // A probe is one of several parallel explorations. It has to be
+            // cheap: it is looking for one answer, not reasoning about the
+            // whole problem.
+            thinking_policy: thinking::ThinkingPolicy::Fixed {
+                level: thinking::ThinkingLevel::Off,
+            },
             agent_scope: format!("{}/probe-{}", context.agent_scope, index + 1),
+            auto_compact: context.auto_compact,
+        pool: context.pool,
         };
 
         let outcome = run_loop(
@@ -1480,6 +1722,166 @@ mod tests {
 
     fn gate(permissions: &PermissionSet, mode: CommandMode, tool: &str, args: &Value) -> Gate {
         decide(permissions, mode, tool, args)
+    }
+
+    /// A conversation with three user turns and a bulky tool output in the
+    /// first one.
+    fn conversation_for_compaction() -> Vec<Value> {
+        vec![
+            json!({ "role": "system", "content": "sys" }),
+            json!({ "role": "user", "content": "first request" }),
+            json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{
+                    "id": "c1",
+                    "type": "function",
+                    "function": { "name": "read_file", "arguments": "{\"path\":\"a.rs\"}" }
+                }]
+            }),
+            json!({
+                "role": "tool",
+                "tool_call_id": "c1",
+                "name": "read_file",
+                "content": "x".repeat(8_000),
+            }),
+            json!({ "role": "user", "content": "second request" }),
+            json!({ "role": "user", "content": "third request" }),
+        ]
+    }
+
+    #[test]
+    fn an_over_threshold_conversation_is_compacted_and_announced() {
+        // The channel hands the callback the serialized event, so the test
+        // captures the JSON and reads it back.
+        let payloads: Arc<std::sync::Mutex<Vec<String>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = Arc::clone(&payloads);
+        let channel: Channel<AgentEvent> = Channel::new(move |body| {
+            if let tauri::ipc::InvokeResponseBody::Json(text) = body {
+                sink.lock().unwrap().push(text);
+            }
+            Ok(())
+        });
+
+        let policy = autocompact::AutoCompactPolicy {
+            enabled: true,
+            threshold_percent: 50,
+        };
+        let pins = context::ContextPins::default();
+        let mut state = autocompact::AutoCompactState::default();
+        let mut conversation = conversation_for_compaction();
+
+        compact_if_over_threshold(
+            &channel,
+            "main",
+            &policy,
+            &mut conversation,
+            &pins,
+            &mut state,
+            2,
+            500,
+        );
+
+        // The conversation shrank.
+        assert!(conversation.len() < 6);
+        assert_eq!(state.compactions, 1);
+
+        // The synthetic trace reached the frontend.
+        let payloads = payloads.lock().unwrap();
+        let trace = payloads
+            .iter()
+            .filter_map(|text| serde_json::from_str::<Value>(text).ok())
+            .filter(|value| value["kind"] == "toolResult")
+            .map(|value| value["call"].clone())
+            .next()
+            .expect("a tool result event");
+
+        assert_eq!(trace["name"], "manage_context");
+        assert_eq!(trace["summary"], "Context: compact_history");
+        assert_eq!(trace["id"], "main/auto-compact/2");
+        assert_eq!(trace["arguments"]["auto"], true);
+        assert!(trace["arguments"]["freed_tokens"].as_u64().unwrap() > 0);
+    }
+
+    #[test]
+    fn an_under_threshold_conversation_is_left_alone() {
+        let channel: Channel<AgentEvent> = Channel::new(|_| Ok(()));
+
+        let policy = autocompact::AutoCompactPolicy {
+            enabled: true,
+            threshold_percent: 75,
+        };
+        let pins = context::ContextPins::default();
+        let mut state = autocompact::AutoCompactState::default();
+        let mut conversation = conversation_for_compaction();
+        let before = conversation.len();
+
+        compact_if_over_threshold(
+            &channel,
+            "main",
+            &policy,
+            &mut conversation,
+            &pins,
+            &mut state,
+            0,
+            1_000_000,
+        );
+
+        assert_eq!(conversation.len(), before);
+        assert_eq!(state.compactions, 0);
+    }
+
+    #[test]
+    fn a_disabled_policy_leaves_the_conversation_alone() {
+        let channel: Channel<AgentEvent> = Channel::new(|_| Ok(()));
+
+        let pins = context::ContextPins::default();
+        let mut state = autocompact::AutoCompactState::default();
+        let mut conversation = conversation_for_compaction();
+        let before = conversation.len();
+
+        compact_if_over_threshold(
+            &channel,
+            "main",
+            &autocompact::AutoCompactPolicy::default(),
+            &mut conversation,
+            &pins,
+            &mut state,
+            0,
+            1,
+        );
+
+        assert_eq!(conversation.len(), before);
+        assert_eq!(state.compactions, 0);
+    }
+
+    #[test]
+    fn a_session_with_a_running_turn_is_reported_as_running() {
+        let state = AgentState::default();
+        assert!(!state.is_session_running("s1"));
+
+        state
+            .active_chat_sessions
+            .lock()
+            .unwrap()
+            .insert(7, "s1".to_string());
+
+        assert!(state.is_session_running("s1"));
+        assert!(!state.is_session_running("s2"));
+    }
+
+    #[test]
+    fn a_blank_session_id_is_never_running() {
+        let state = AgentState::default();
+        state
+            .active_chat_sessions
+            .lock()
+            .unwrap()
+            .insert(7, "s1".to_string());
+
+        assert!(!state.is_session_running(""));
+        assert!(!state.is_session_running("   "));
     }
 
     #[test]
@@ -1870,7 +2272,30 @@ mod tests {
         let capabilities = ModelCapabilities {
             supports_thinking: true,
             supports_tools: false,
+            supports_vision: false,
         };
         assert!(!capabilities.supports_tools);
+    }
+
+    #[tokio::test]
+    async fn cancel_token_aborts_pending_future_immediately() {
+        let token = CancelToken::default();
+        let trigger = token.clone();
+
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            trigger.cancel();
+        });
+
+        let started = std::time::Instant::now();
+        let aborted = tokio::select! {
+            biased;
+            _ = token.cancelled() => true,
+            _ = tokio::time::sleep(std::time::Duration::from_secs(10)) => false,
+        };
+
+        assert!(aborted);
+        assert!(token.is_cancelled());
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
     }
 }

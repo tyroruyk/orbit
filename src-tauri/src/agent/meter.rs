@@ -9,6 +9,12 @@ use std::time::Instant;
 use serde::Serialize;
 use serde_json::Value;
 
+/// The context usage, as a percentage, at which a turn is considered tight.
+pub const LOW_BUDGET_CONTEXT_PERCENT: u8 = 80;
+
+/// The number of rounds left at which a turn is considered nearly over.
+pub const LOW_BUDGET_ROUNDS_LEFT: usize = 2;
+
 /// A point-in-time snapshot of resource usage for an active agent turn.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -27,6 +33,12 @@ pub struct MeterSnapshot {
     pub tool_calls: usize,
     /// Elapsed wall-clock time since the turn started, in milliseconds.
     pub elapsed_ms: u64,
+    /// True when the turn is close to one of its limits.
+    ///
+    /// The frontend shows a warning when this is set, so it has to be
+    /// computed here: the frontend cannot derive it, because only the
+    /// backend knows the context window the model was actually given.
+    pub low_budget: bool,
 }
 
 impl MeterSnapshot {
@@ -48,11 +60,11 @@ impl MeterSnapshot {
         );
 
         let rounds_left = self.max_rounds.saturating_sub(self.round);
-        if self.context_percent >= 80 && rounds_left <= 2 {
+        if self.context_percent >= LOW_BUDGET_CONTEXT_PERCENT && rounds_left <= LOW_BUDGET_ROUNDS_LEFT {
             line.push_str(" | LOW_BUDGET: wrap up and summarize now");
-        } else if self.context_percent >= 80 {
+        } else if self.context_percent >= LOW_BUDGET_CONTEXT_PERCENT {
             line.push_str(" | HIGH_CONTEXT: avoid large file reads");
-        } else if rounds_left <= 2 {
+        } else if rounds_left <= LOW_BUDGET_ROUNDS_LEFT {
             line.push_str(" | LOW_ROUNDS: finish remaining steps and report");
         }
 
@@ -91,6 +103,9 @@ impl TurnMeter {
             ((estimated_tokens.saturating_mul(100)) / self.context_limit).min(100) as u8
         };
 
+        let rounds_left = self.max_rounds.saturating_sub(round_index.saturating_add(1));
+        let low_budget = context_percent >= LOW_BUDGET_CONTEXT_PERCENT || rounds_left <= LOW_BUDGET_ROUNDS_LEFT;
+
         MeterSnapshot {
             round: round_index.saturating_add(1),
             max_rounds: self.max_rounds,
@@ -99,6 +114,7 @@ impl TurnMeter {
             context_percent,
             tool_calls,
             elapsed_ms: self.started_at.elapsed().as_millis() as u64,
+            low_budget,
         }
     }
 }
@@ -153,6 +169,7 @@ mod tests {
             context_percent: 26,
             tool_calls: 4,
             elapsed_ms: 12_400,
+            low_budget: false,
         };
         assert_eq!(
             normal.format_for_model(),
@@ -177,5 +194,53 @@ mod tests {
             ..normal
         };
         assert!(both.format_for_model().contains("LOW_BUDGET"));
+    }
+
+    #[test]
+    fn reports_low_budget_when_the_context_or_the_rounds_run_out() {
+        let meter = TurnMeter::new(25, 16_384);
+
+        // Plenty of context and plenty of rounds left.
+        let roomy = meter.snapshot(
+            0,
+            &[json!({ "role": "system", "content": "short" })],
+            0,
+        );
+        assert!(!roomy.low_budget);
+
+        // The context is nearly full.
+        let heavy = meter.snapshot(
+            0,
+            &[json!({ "role": "system", "content": "x".repeat(60_000) })],
+            0,
+        );
+        assert!(heavy.low_budget);
+
+        // The rounds are nearly spent.
+        let late = meter.snapshot(
+            23,
+            &[json!({ "role": "system", "content": "short" })],
+            0,
+        );
+        assert!(late.low_budget);
+    }
+
+    #[test]
+    fn serializes_low_budget_as_camel_case() {
+        let snapshot = MeterSnapshot {
+            round: 1,
+            max_rounds: 25,
+            estimated_tokens: 100,
+            context_limit: 16_384,
+            context_percent: 10,
+            tool_calls: 0,
+            elapsed_ms: 5,
+            low_budget: true,
+        };
+
+        let value = serde_json::to_value(&snapshot).expect("snapshot should serialize");
+        assert_eq!(value.get("lowBudget"), Some(&serde_json::json!(true)));
+        assert!(value.get("low_budget").is_none());
+        assert_eq!(value.get("contextLimit"), Some(&serde_json::json!(16_384)));
     }
 }

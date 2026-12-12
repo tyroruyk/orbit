@@ -3,12 +3,12 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>ORBIT: private AI for your files and codebase</title>
-<meta name="description" content="ORBIT is an offline-first desktop app that indexes your files, answers questions with local Ollama models, and includes a permission-gated coding agent. No account, no telemetry.">
-<meta property="og:title" content="ORBIT: private AI for your files and codebase">
-<meta property="og:description" content="Search, chat with, and graph your own files. Everything stays on your machine.">
-<meta property="og:image" content="screenshots/2-chat.png">
-<link rel="icon" type="image/svg+xml" href="icon.svg">
+<title>ORBIT: Open Recursive Base for Intelligent Tooling</title>
+<meta name="description" content="ORBIT — Open Recursive Base for Intelligent Tooling — is a local-first private AI workspace: one light, fast agent for code, notes, research, or whatever you're working on. Runs on local Ollama or any OpenAI-compatible API. Everything lives in one SQLite file on your machine. No account, no telemetry, MIT.">
+<meta property="og:title" content="ORBIT: Open Recursive Base for Intelligent Tooling">
+<meta property="og:description" content="Your private AI workspace. Fully offline. One light, fast agent for code, notes, research, or whatever you're working on. Everything stays on your machine.">
+<meta property="og:image" content="screenshots/4-agent.png">
+<link rel="icon" type="image/svg+xml" href="orbit-icon.svg">
 <style>
 :root{color-scheme:dark;--bg:#09090f;--card:#101018;--line:#24243a;--text:#ecebf5;--mute:#9391ab;--violet:#6a58e8;--violet-d:#7b6af0;--soft:#25203b;--ink:#14112a;--tile:#25203b;--light:#c3b8ff;
 --serif:"Iowan Old Style","Palatino Linotype",Palatino,Georgia,serif;--sans:ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,Arial,sans-serif;--mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
@@ -29,6 +29,8 @@ code{font-family:var(--mono);font-size:.86em;background:#1c1a2e;color:var(--ligh
 nav{display:flex;align-items:center;justify-content:space-between;height:76px}
 .logo{display:flex;align-items:center;gap:12px;text-decoration:none;font-weight:700;letter-spacing:.16em;font-size:18px}
 .logo svg{width:36px;height:36px}
+.logo-exp{margin-left:10px;font-weight:500;font-size:11.5px;letter-spacing:.04em;color:var(--mute);text-transform:uppercase}
+@media(max-width:940px){.logo-exp{display:none}}
 nav ul{display:flex;align-items:center;gap:6px;list-style:none;margin:0;padding:0;font-size:15px}
 nav ul a{text-decoration:none;color:var(--mute);padding:8px 14px;border-radius:99px}
 nav ul a:hover{background:#181826;color:var(--text)}
@@ -85,6 +87,10 @@ pre{margin:0;background:#0d0a1c;border:1px solid #2d2750;border-radius:20px;padd
 .deny{color:#ff8a8a}.ask{color:#ffd37a}.allow{color:#7fe0a8}.c{color:#8d8ba6}
 .dark .cap{color:#8d8ba6}.dark code{background:#25203b;color:var(--light)}
 @media(max-width:860px){.dark{grid-template-columns:1fr;padding:36px 24px;border-radius:28px}}
+/* harness + code graph */
+.meter{font:13.5px/1.9 var(--mono);background:#0d0a1c;border:1px solid #2d2750;border-radius:16px;padding:16px 20px;color:#9f9cbb;margin:30px 0 0;overflow-x:auto;white-space:pre}
+.meter b{color:#7fe0a8;font-weight:600}
+.card code{font-size:.84em}
 /* downloads */
 .dl{display:grid;grid-template-columns:repeat(auto-fit,minmax(250px,1fr));gap:20px;margin-top:34px}
 .dl>div{background:var(--card);border:1px solid var(--line);border-radius:24px;padding:24px}
@@ -100,35 +106,37 @@ footer .wrap{display:flex;flex-wrap:wrap;gap:12px 28px;justify-content:space-bet
 </style>
 </head>
 <body>
-<svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs><g id="spark"><rect width="1024" height="1024" rx="220" fill="#25203b"/><g transform="translate(512 512) scale(22) translate(-12 -12)" fill="none" stroke="#c3b8ff" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M11.017 2.814a1 1 0 0 1 1.966 0l1.051 5.558a2 2 0 0 0 1.594 1.594l5.558 1.051a1 1 0 0 1 0 1.966l-5.558 1.051a2 2 0 0 0-1.594 1.594l-1.051 5.558a1 1 0 0 1-1.966 0l-1.051-5.558a2 2 0 0 0-1.594-1.594l-5.558-1.051a1 1 0 0 1 0-1.966l5.558-1.051a2 2 0 0 0 1.594-1.594z"/><path d="M20 2v4"/><path d="M22 4h-4"/><circle cx="4" cy="20" r="2"/></g></g><symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></symbol><symbol id="i-message" viewBox="0 0 24 24"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></symbol><symbol id="i-scan" viewBox="0 0 24 24"><path d="M3 7V5a2 2 0 0 1 2-2h2M17 3h2a2 2 0 0 1 2 2v2M21 17v2a2 2 0 0 1-2 2h-2M7 21H5a2 2 0 0 1-2-2v-2M7 12h10"/></symbol><symbol id="i-calc" viewBox="0 0 24 24"><rect x="4" y="2" width="16" height="20" rx="2"/><path d="M8 6h8M16 14v4M16 10h.01M12 10h.01M8 10h.01M12 14h.01M8 14h.01M12 18h.01M8 18h.01"/></symbol><symbol id="i-graph" viewBox="0 0 24 24"><circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><path d="m8.6 13.5 6.8 4M15.4 6.5l-6.8 4"/></symbol><symbol id="i-library" viewBox="0 0 24 24"><path d="m16 6 4 14M12 6v14M8 8v12M4 4v16"/></symbol><symbol id="i-bot" viewBox="0 0 24 24"><path d="M12 8V4H8"/><rect x="4" y="8" width="16" height="12" rx="2"/><path d="M2 14h2M20 14h2M15 13v2M9 13v2"/></symbol><symbol id="i-shield" viewBox="0 0 24 24"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/><path d="m9 12 2 2 4-4"/></symbol><symbol id="i-download" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3"/></symbol><symbol id="i-laptop" viewBox="0 0 24 24"><path d="M20 16V7a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v9m16 0H4m16 0 1.28 2.55a1 1 0 0 1-.9 1.45H3.62a1 1 0 0 1-.9-1.45L4 16"/></symbol><symbol id="i-monitor" viewBox="0 0 24 24"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4"/></symbol><symbol id="i-terminal" viewBox="0 0 24 24"><path d="m4 17 6-6-6-6M12 19h8"/></symbol><symbol id="i-lock" viewBox="0 0 24 24"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></symbol><symbol id="i-check" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="m9 12 2 2 4-4"/></symbol><symbol id="i-ban" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="m4.9 4.9 14.2 14.2"/></symbol><symbol id="i-github" viewBox="0 0 24 24"><path d="M15 22v-4a4.8 4.8 0 0 0-1-3.5c3 0 6-2 6-5.5.08-1.25-.27-2.48-1-3.5.28-1.15.28-2.35 0-3.5 0 0-1 0-3 1.5-2.64-.5-5.36-.5-8 0C6 2 5 2 5 2c-.3 1.15-.3 2.35 0 3.5A5.4 5.4 0 0 0 4 9c0 3.5 3 5.5 6 5.5-.39.49-.68 1.05-.85 1.65-.17.6-.22 1.23-.15 1.85v4M9 18c-4.51 2-5-2-7-2"/></symbol><symbol id="i-arrow" viewBox="0 0 24 24"><path d="M5 12h14M13 6l6 6-6 6"/></symbol></defs></svg>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs><g id="spark"><defs><linearGradient id="orbitGrad" x1="0.1" y1="0" x2="0.9" y2="1"><stop offset="0" stop-color="#e2dcff"/><stop offset="1" stop-color="#7c6cf0"/></linearGradient></defs><rect width="1024" height="1024" rx="220" fill="#14111f"/><path d="M768.8 428.5A270 270 0 1 1 595.4 255.2" fill="none" stroke="url(#orbitGrad)" stroke-width="110" stroke-linecap="round"/><rect x="434" y="470" width="36" height="84" rx="18" fill="#f1eeff"/><rect x="554" y="470" width="36" height="84" rx="18" fill="#f1eeff"/><circle cx="703" cy="321" r="36" fill="#7ef0c8"/></g><symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></symbol><symbol id="i-message" viewBox="0 0 24 24"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></symbol><symbol id="i-scan" viewBox="0 0 24 24"><path d="M3 7V5a2 2 0 0 1 2-2h2M17 3h2a2 2 0 0 1 2 2v2M21 17v2a2 2 0 0 1-2 2h-2M7 21H5a2 2 0 0 1-2-2v-2M7 12h10"/></symbol><symbol id="i-calc" viewBox="0 0 24 24"><rect x="4" y="2" width="16" height="20" rx="2"/><path d="M8 6h8M16 14v4M16 10h.01M12 10h.01M8 10h.01M12 14h.01M8 14h.01M12 18h.01M8 18h.01"/></symbol><symbol id="i-graph" viewBox="0 0 24 24"><circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><path d="m8.6 13.5 6.8 4M15.4 6.5l-6.8 4"/></symbol><symbol id="i-brain" viewBox="0 0 24 24"><path d="M9.5 2A2.5 2.5 0 0 1 12 4.5v15a2.5 2.5 0 0 1-4.96.44 2.5 2.5 0 0 1-2.96-3.08 3 3 0 0 1-.34-5.58 2.5 2.5 0 0 1 1.32-4.24 2.5 2.5 0 0 1 4.44-.04z"/><path d="M14.5 2A2.5 2.5 0 0 0 12 4.5v15a2.5 2.5 0 0 0 4.96.44 2.5 2.5 0 0 0 2.96-3.08 3 3 0 0 0 .34-5.58 2.5 2.5 0 0 0-1.32-4.24 2.5 2.5 0 0 0-4.44-.04z"/></symbol><symbol id="i-library" viewBox="0 0 24 24"><path d="m16 6 4 14M12 6v14M8 8v12M4 4v16"/></symbol><symbol id="i-bot" viewBox="0 0 24 24"><path d="M12 8V4H8"/><rect x="4" y="8" width="16" height="12" rx="2"/><path d="M2 14h2M20 14h2M15 13v2M9 13v2"/></symbol><symbol id="i-shield" viewBox="0 0 24 24"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/><path d="m9 12 2 2 4-4"/></symbol><symbol id="i-download" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3"/></symbol><symbol id="i-laptop" viewBox="0 0 24 24"><path d="M20 16V7a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v9m16 0H4m16 0 1.28 2.55a1 1 0 0 1-.9 1.45H3.62a1 1 0 0 1-.9-1.45L4 16"/></symbol><symbol id="i-monitor" viewBox="0 0 24 24"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4"/></symbol><symbol id="i-terminal" viewBox="0 0 24 24"><path d="m4 17 6-6-6-6M12 19h8"/></symbol><symbol id="i-lock" viewBox="0 0 24 24"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></symbol><symbol id="i-check" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="m9 12 2 2 4-4"/></symbol><symbol id="i-ban" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="m4.9 4.9 14.2 14.2"/></symbol><symbol id="i-github" viewBox="0 0 24 24"><path d="M15 22v-4a4.8 4.8 0 0 0-1-3.5c3 0 6-2 6-5.5.08-1.25-.27-2.48-1-3.5.28-1.15.28-2.35 0-3.5 0 0-1 0-3 1.5-2.64-.5-5.36-.5-8 0C6 2 5 2 5 2c-.3 1.15-.3 2.35 0 3.5A5.4 5.4 0 0 0 4 9c0 3.5 3 5.5 6 5.5-.39.49-.68 1.05-.85 1.65-.17.6-.22 1.23-.15 1.85v4M9 18c-4.51 2-5-2-7-2"/></symbol><symbol id="i-arrow" viewBox="0 0 24 24"><path d="M5 12h14M13 6l6 6-6 6"/></symbol></defs></svg>
 
 <div class="heroband">
  <div class="wrap">
   <nav aria-label="Main">
-    <a class="logo" href="#top"><svg viewBox="0 0 1024 1024" aria-hidden="true"><use href="#spark"/></svg>ORBIT</a>
+    <a class="logo" href="#top"><svg viewBox="0 0 1024 1024" aria-hidden="true"><use href="#spark"/></svg>ORBIT<span class="logo-exp">Open Recursive Base for Intelligent Tooling</span></a>
     <ul>
       <li><a href="#features">Features</a></li>
+      <li><a href="#agent">Control</a></li>
+      <li><a href="#harness">Harness</a></li>
+      <li><a href="#graph">Code graph</a></li>
       <li><a href="#screens">Screenshots</a></li>
-      <li><a href="#agent">Coding agent</a></li>
       <li><a href="https://github.com/tyroruyk/orbit">GitHub</a></li>
       <li><a class="pill" href="#download">Download</a></li>
     </ul>
   </nav>
   <header class="hero" id="top">
     <div>
-      <h1>Your files and your code, answered by AI that never leaves your machine.</h1>
-      <p class="lead">ORBIT indexes your folders, searches them instantly, and lets local Ollama models answer with citations. A coding agent works only inside the folder you choose. No account, no telemetry, open source.</p>
+      <h1>Your private AI workspace. Fully offline.</h1>
+      <p class="lead">One light, fast agent workspace for code, notes, research, or whatever you're working on. No account, no telemetry. It runs on local Ollama, or bring any OpenAI-compatible API — and every file change waits for your approval, line by line.</p>
       <div class="cta">
         <a class="btn" id="dl-main" href="https://github.com/tyroruyk/orbit/releases/latest"><svg class="ic" aria-hidden="true"><use href="#i-download"/></svg><span class="bt"><span id="dl-label">Download ORBIT</span><small id="dl-sub">Latest release on GitHub</small></span></a>
         <a class="btn ghost" href="https://github.com/tyroruyk/orbit"><svg class="ic" aria-hidden="true"><use href="#i-github"/></svg>View on GitHub</a>
       </div>
-      <p class="note" id="dl-note">Free and MIT licensed. Chat needs <a href="https://ollama.com/">Ollama</a> installed separately. <a href="#download">Other platforms</a></p>
+      <p class="note" id="dl-note">Free and MIT licensed. Chat and the agent both need a model: <a href="https://ollama.com/">Ollama</a> on loopback, or any OpenAI-compatible server. <a href="#download">Other platforms</a></p>
     </div>
     <div class="orbit" aria-hidden="true">
       <div class="core"><svg viewBox="0 0 1024 1024"><use href="#spark"/></svg></div>
       <div class="ring" style="--i:22%;--t:26s"><span>notes.md</span><span class="b">main.rs</span></div>
-      <div class="ring" style="--i:8%;--t:40s"><span>thesis.pdf</span><span class="b">budget.xlsx</span></div>
-      <div class="ring" style="--i:-4%;--t:58s"><span>scan.png</span><span class="b">slides.pptx</span></div>
+      <div class="ring" style="--i:8%;--t:40s"><span>app.tsx</span><span class="b">lib.rs</span></div>
+      <div class="ring" style="--i:-4%;--t:58s"><span>graph.json</span><span class="b">playbook.md</span></div>
     </div>
   </header>
  </div>
@@ -136,26 +144,17 @@ footer .wrap{display:flex;flex-wrap:wrap;gap:12px 28px;justify-content:space-bet
 
 <div class="wrap">
   <ul class="trust">
-    <li><span class="tile"><svg class="ic" aria-hidden="true"><use href="#i-shield"/></svg></span><div>No account, no telemetry<span>Index and chats stay local</span></div></li>
-    <li><span class="tile"><svg class="ic" aria-hidden="true"><use href="#i-laptop"/></svg></span><div>Works offline<span>Runs on your own Ollama models</span></div></li>
-    <li><span class="tile"><svg class="ic" aria-hidden="true"><use href="#i-github"/></svg></span><div>Open source<span>MIT licensed, built in Rust</span></div></li>
+    <li><span class="tile"><svg class="ic" aria-hidden="true"><use href="#i-shield"/></svg></span><div>Private by design<span>No account, no telemetry, no cloud calls</span></div></li>
+    <li><span class="tile"><svg class="ic" aria-hidden="true"><use href="#i-laptop"/></svg></span><div>Works offline<span>Loopback Ollama, or a server you host</span></div></li>
+    <li><span class="tile"><svg class="ic" aria-hidden="true"><use href="#i-github"/></svg></span><div>Open source<span>MIT licensed, Rust and Tauri 2</span></div></li>
   </ul>
 </div>
 
 <section id="features">
   <div class="wrap">
-    <h2>Search it, ask it, graph it.</h2>
-    <p class="lead">Everything lives in one SQLite file on your computer that you can open, inspect, or delete.</p>
-    <div class="grid"><article class="card"><span class="tile"><svg class="ic" aria-hidden="true"><use href="#i-search"/></svg></span><h3>Instant file search</h3><p>Full-text search across filenames, paths, and the text inside PDF, DOCX, XLSX, PPTX, and RTF. Accent-insensitive, and it works with scripts like বাংলা.</p></article><article class="card"><span class="tile"><svg class="ic" aria-hidden="true"><use href="#i-message"/></svg></span><h3>Chat with citations</h3><p>Pick a Knowledge Base and ask. ORBIT finds passages with hybrid keyword and semantic search, then cites them so you can open the exact file.</p></article><article class="card"><span class="tile"><svg class="ic" aria-hidden="true"><use href="#i-scan"/></svg></span><h3>OCR for scans</h3><p>Scanned PDFs and images inside DOCX and PPTX are read with your system's Tesseract, so they become searchable too.</p></article><article class="card"><span class="tile"><svg class="ic" aria-hidden="true"><use href="#i-calc"/></svg></span><h3>Exact math and units</h3><p>Models hand arithmetic, conversions, and date questions to built-in tools, so 0.1 + 0.2 is exactly 0.3. Every call shows on a card.</p></article><article class="card"><span class="tile"><svg class="ic" aria-hidden="true"><use href="#i-graph"/></svg></span><h3>Knowledge graph</h3><p>See how your files connect through shared topics. Filter by Knowledge Base and inspect the passages behind each link.</p></article><article class="card"><span class="tile"><svg class="ic" aria-hidden="true"><use href="#i-library"/></svg></span><h3>Knowledge Bases</h3><p>Group files for a course, client, or project without moving them. Turn on Strict KB to answer only from those sources.</p></article></div>
-  </div>
-</section>
-
-<section id="screens" style="padding-top:0">
-  <div class="wrap">
-    <h2>See it working.</h2>
-    <div class="tabs" role="tablist" aria-label="Screenshots" id="tabs"></div>
-    <div class="shot" id="shot" role="tabpanel"></div>
-    <p class="cap" id="cap"></p>
+    <h2>Two workspaces. Whatever you're working on.</h2>
+    <p class="lead">Chat for thinking and drafting. Point it at a folder for work that touches files — a codebase, a notes directory, a pile of research. Chat and Code each keep their own folder and their own conversation, so a research pile can stay open while a codebase sits in the other mode. Everything lives in one SQLite file on your computer that you can open, inspect, or delete, including the run history the agent writes.</p>
+    <div class="grid"><article class="card"><span class="tile"><svg class="ic" aria-hidden="true"><use href="#i-library"/></svg></span><h3>A Default Workspace, ready now</h3><p>ORBIT ships with a workspace pinned at the top of the rail, so your first turn needs no setup. Add any folder beside it — a project, a notes directory, a research pile — and your folders stay in recently-opened order.</p></article><article class="card"><span class="tile"><svg class="ic" aria-hidden="true"><use href="#i-message"/></svg></span><h3>Two modes, two conversations</h3><p>Chat and Code each remember their own folder and their own transcript. Switch modes and both come back exactly as you left them — including the files you can mention and the graph they build.</p></article><article class="card"><span class="tile"><svg class="ic" aria-hidden="true"><use href="#i-search"/></svg></span><h3>Sessions that persist</h3><p>Agent sessions and transcripts are stored in SQLite, so a conversation survives closing the app. Fork a session to branch it, or archive it to file it away without losing it.</p></article><article class="card"><span class="tile"><svg class="ic" aria-hidden="true"><use href="#i-scan"/></svg></span><h3>One database, one owner</h3><p>Every write goes through Rust and a single SQLite pool. There is no second database bridge, so a transaction is always on one connection.</p></article><article class="card"><span class="tile"><svg class="ic" aria-hidden="true"><use href="#i-calc"/></svg></span><h3>Permission rules that mean it</h3><p>Deny, then ask, then allow. A broad deny always beats a narrow allow, and a rule that cannot be parsed is rejected rather than quietly doing nothing.</p></article><article class="card"><span class="tile"><svg class="ic" aria-hidden="true"><use href="#i-search"/></svg></span><h3>Search what is inside, not just what is named</h3><p>Full-text search over the whole workspace, ranked by relevance. It reads inside PDFs, Word documents, and spreadsheets, and it folds accents — <code>cafe</code> finds <code>Café</code>. The model searches the same index.</p></article><article class="card"><span class="tile"><svg class="ic" aria-hidden="true"><use href="#i-graph"/></svg></span><h3>An incremental code graph</h3><p>When your work happens to be code, the graph is rebuilt from only the files that changed, not the whole workspace. Symbols, callers, callees, and paths, parsed rather than guessed.</p></article><article class="card"><span class="tile"><svg class="ic" aria-hidden="true"><use href="#i-bot"/></svg></span><h3>Bring any model</h3><p>Local Ollama on loopback with proxies bypassed, or any OpenAI-compatible server: LM Studio, vLLM, llama.cpp, Groq, Together, OpenAI.</p></article></div>
   </div>
 </section>
 
@@ -163,9 +162,9 @@ footer .wrap{display:flex;flex-wrap:wrap;gap:12px 28px;justify-content:space-bet
   <div class="wrap">
    <div class="dark">
     <div>
-      <h2>A coding agent on a short leash.</h2>
-      <p class="lead">Point it at a folder. ORBIT parses your code with tree-sitter into a graph of definitions, callers, and callees. No model is involved, so the facts come from your source.</p>
-      <ul><li><svg class="ic" aria-hidden="true"><use href="#i-check"/></svg><span><b>Diff before write</b> You see exactly what changes, and approve it, before anything touches disk.</span></li><li><svg class="ic" aria-hidden="true"><use href="#i-lock"/></svg><span><b>Confined to your workspace</b> Paths that escape it, or that are symlinks, are refused.</span></li><li><svg class="ic" aria-hidden="true"><use href="#i-shield"/></svg><span><b>Deny, then ask, then allow</b> A broad deny rule can never be overridden by a narrower allow.</span></li><li><svg class="ic" aria-hidden="true"><use href="#i-ban"/></svg><span><b>No delete, move, or rename</b> Those tools do not exist, so they cannot be called.</span></li><li><svg class="ic" aria-hidden="true"><use href="#i-bot"/></svg><span><b>Bring any model</b> Local Ollama, or an OpenAI-compatible server you configure.</span></li></ul>
+      <h2>You stay in control.</h2>
+      <p class="lead">Point it at a folder. It reads, searches, edits, and runs commands there, and nowhere else. Every write shows you a diff first. Permission rules use the same syntax as Claude Code, and a broad deny always beats a narrow allow.</p>
+      <ul><li><svg class="ic" aria-hidden="true"><use href="#i-check"/></svg><span><b>Diff before write</b> You see exactly what changes, and approve it, before anything touches disk.</span></li><li><svg class="ic" aria-hidden="true"><use href="#i-lock"/></svg><span><b>Confined to your workspace</b> Paths that escape it, or that are symlinks, are refused. There is no delete, move, or rename tool to call.</span></li><li><svg class="ic" aria-hidden="true"><use href="#i-shield"/></svg><span><b>Deny, then ask, then allow</b> Rules match first-wins in that order, so a broad deny can never be overridden by a narrower allow.</span></li><li><svg class="ic" aria-hidden="true"><use href="#i-terminal"/></svg><span><b>Tools with a floor</b> <code>read_file</code>, <code>list_dir</code>, <code>search_code</code>, <code>search_workspace</code>, <code>run_command</code>, <code>write_file</code>, <code>edit_file</code>, <code>delegate</code>, <code>manage_context</code>, <code>probe_approaches</code>, plus the graph tools. They act on whatever the folder holds, not only source code.</span></li><li><svg class="ic" aria-hidden="true"><use href="#i-bot"/></svg><span><b>Bring any model</b> Ollama on <code>127.0.0.1:11434</code> with proxies bypassed, or any OpenAI-compatible server: LM Studio, vLLM, llama.cpp, Groq, Together, OpenAI.</span></li></ul>
     </div>
     <div>
 <pre><span class="c"># Same syntax as Claude Code</span>
@@ -177,9 +176,63 @@ footer .wrap{display:flex;flex-wrap:wrap;gap:12px 28px;justify-content:space-bet
 
 <span class="c"># sudo rm x, env FOO=1 rm x, $(rm) x
 # are all matched as: rm x</span></pre>
-      <p class="cap" style="margin-top:16px">Reads <code>CLAUDE.md</code> or <code>AGENTS.md</code> from your project root. Supports Rust, TypeScript, JavaScript, and Python.</p>
+      <p class="cap" style="margin-top:16px">Reads <code>CLAUDE.md</code>, <code>AGENTS.md</code>, and <code>.orbit/CLAUDE.md</code> from your project read-only. Custom subagents live in <code>.orbit/agents/*.md</code>.</p>
     </div>
    </div>
+  </div>
+</section>
+
+<section id="harness" style="padding-top:0">
+  <div class="wrap">
+    <h2>Adaptive harness.</h2>
+    <p class="lead">Profiles tuned to your model, from small local ones to frontier. FreeHand runs free and fast. Harness² is the composed layer on top: budgets, meters, memory, and the ability to ask a few probes before it commits to an answer. Pick Auto, Hybrid, FreeHand, or Guided per session.</p>
+    <div class="grid">
+      <article class="card"><span class="tile"><svg class="ic" aria-hidden="true"><use href="#i-calc"/></svg></span><h3>Live resource meter</h3><p>A <code>[METER]</code> line on every turn: round budget, context percentage, tool calls made, and elapsed time. You can see when it is running out of room.</p></article>
+      <article class="card"><span class="tile"><svg class="ic" aria-hidden="true"><use href="#i-brain"/></svg></span><h3>Thinking that decides for itself</h3><p>The harness decides whether a request needs reasoning and how hard — off, low, medium, or high — and holds that for the whole turn. A lookup costs nothing; an architecture question gets the depth it needs. Override it any time.</p></article>
+      <article class="card"><span class="tile"><svg class="ic" aria-hidden="true"><use href="#i-library"/></svg></span><h3>Self-managed context</h3><p>The agent calls <code>manage_context</code> itself: <code>drop_tool_output</code>, <code>compact_history</code>, <code>pin_note</code>, <code>list_pins</code>. Pinned facts survive compaction instead of being re-derived.</p></article>
+      <article class="card"><span class="tile"><svg class="ic" aria-hidden="true"><use href="#i-scan"/></svg></span><h3>Propose, probe, compose</h3><p><code>probe_approaches</code> investigates two or three candidate approaches in isolated read-only probes, then compares their findings side by side before writing anything.</p></article>
+      <article class="card"><span class="tile"><svg class="ic" aria-hidden="true"><use href="#i-bot"/></svg></span><h3>Evolving workspace playbook</h3><p>When a build and test command verifies cleanly, ORBIT mines it into SQLite as a playbook entry. You approve or dismiss each one in the Inspector.</p></article>
+      <article class="card"><span class="tile"><svg class="ic" aria-hidden="true"><use href="#i-message"/></svg></span><h3>Subagents in their own context</h3><p><code>delegate</code> hands a self-contained task to a subagent that reads and runs tools in its own window, and returns only a report. <code>explore</code> and <code>plan</code> ship built in.</p></article>
+    </div>
+    <p class="meter"><span class="c"># what the agent sees about itself</span>
+[METER] round=9/25 | ctx=14.6k/16.4k (89%) | tools=17 | elapsed=163.2s | <b>HIGH_CONTEXT: avoid large file reads</b></p>
+  </div>
+</section>
+
+<section id="graph" style="padding-top:0">
+  <div class="wrap">
+   <div class="dark">
+    <div>
+      <h2>A code graph that never guesses.</h2>
+      <p class="lead">When your workspace holds source code, ORBIT parses it with tree-sitter into a Code Knowledge Graph of definitions, callers, and callees. No model is involved, so the facts come from your source and cost nothing to look up.</p>
+      <ul><li><svg class="ic" aria-hidden="true"><use href="#i-search"/></svg><span><b>Ask for a symbol, not a string</b> <code>find_symbol</code> returns the definition site, signature, and file, so nobody has to grep and hope.</span></li><li><svg class="ic" aria-hidden="true"><use href="#i-graph"/></svg><span><b>Know what a change touches</b> <code>get_callers</code> and <code>get_callees</code> walk the graph in either direction before the agent edits a function.</span></li><li><svg class="ic" aria-hidden="true"><use href="#i-message"/></svg><span><b>Explain, then query</b> <code>explain_symbol</code> bundles a site with its callers and callees; <code>query_graph</code> takes a plain-English question; <code>find_path</code> returns the shortest chain between two symbols.</span></li><li><svg class="ic" aria-hidden="true"><use href="#i-check"/></svg><span><b>Deterministic, every time</b> The same question gets the same answer, because the graph is parsed, not prompted. Zero tokens spent.</span></li></ul>
+    </div>
+    <div>
+<pre><span class="c"># structural navigation, no LLM</span>
+<span class="ask">find_symbol</span>("PermissionSet::evaluate")
+  src-tauri/src/agent/permissions.rs
+  pub fn evaluate(&amp;self, tool: &amp;str, arguments: &amp;Value) -&gt; Decision
+
+<span class="allow">get_callers</span>("PermissionSet::evaluate")
+  ...
+
+<span class="allow">query_graph</span>("who decides if a tool call is allowed?")
+  → PermissionSet::evaluate, Rule::parse, Decision
+
+<span class="allow">find_path</span>("Agent::run", "PermissionSet::evaluate")
+  Agent::run → PermissionSet::evaluate</pre>
+      <p class="cap" style="margin-top:16px">Languages: <b style="color:#fff">Rust, TypeScript/TSX, JavaScript, Python</b>. Indexing is local, incremental, and skips what it cannot parse.</p>
+    </div>
+   </div>
+  </div>
+</section>
+
+<section id="screens" style="padding-top:0">
+  <div class="wrap">
+    <h2>See it working.</h2>
+    <div class="tabs" role="tablist" aria-label="Screenshots" id="tabs"></div>
+    <div class="shot" id="shot" role="tabpanel"></div>
+    <p class="cap" id="cap"></p>
   </div>
 </section>
 
@@ -194,16 +247,18 @@ footer .wrap{display:flex;flex-wrap:wrap;gap:12px 28px;justify-content:space-bet
     </div>
     <div class="info">
       <div><b>Installers are unsigned</b>macOS may say the app can't be verified: right-click, then Open. Windows SmartScreen may warn: More info, then Run anyway.</div>
-      <div><b>For chat</b>Install <a href="https://ollama.com/">Ollama</a> and pull a model, for example <code>ollama pull qwen3</code>. Optional: <code>ollama pull nomic-embed-text</code> for semantic retrieval.</div>
-      <div><b>For OCR</b>Install Tesseract, plus Poppler for scanned PDFs. macOS: <code>brew install tesseract poppler</code>. Ubuntu: <code>sudo apt install tesseract-ocr poppler-utils</code>.</div>
-      <div><b>Early development</b>ORBIT is v0.1.x. Chat history lasts for the current session only, and in-app file previews are not available yet.</div>
+      <div><b>For chat and the agent</b>Install <a href="https://ollama.com/">Ollama</a> and pull a model, for example <code>ollama pull qwen3</code>. Optional: <code>ollama pull nomic-embed-text</code> for semantic retrieval.</div>
+      <div><b>For workspace search</b>Full-text search needs an FTS5-enabled SQLite, which macOS and most Linux distributions ship. OCR for scanned PDFs needs Tesseract and Poppler.</div>
+      <div><b>For the code graph</b>Indexing is local and needs nothing extra. Rust, TypeScript/TSX, JavaScript, and Python are parsed with tree-sitter; everything else is skipped.</div>
+      <div><b>Updater built in</b>ORBIT can update itself in place from inside the app once a newer release is published.</div>
+      <div><b>Early development</b>This is v0.2.1. Sessions and their transcripts persist in SQLite, and can be forked or archived. The code graph, the permission rules, and the auto-compact policy are per-workspace.</div>
     </div>
   </div>
 </section>
 
 <footer>
   <div class="wrap">
-    <span>ORBIT is MIT licensed. Created by Avishek Dutta.</span>
+    <span>ORBIT v0.2.1 is MIT licensed. Created by Avishek Dutta.</span>
     <span><a href="https://github.com/tyroruyk/orbit">GitHub</a> · <a href="https://github.com/tyroruyk/orbit/issues">Report an issue</a> · <a href="https://tyroruyk.github.io/">Website</a></span>
   </div>
 </footer>
@@ -213,11 +268,11 @@ footer .wrap{display:flex;flex-wrap:wrap;gap:12px 28px;justify-content:space-bet
 
   /* ---- screenshots (edit file names/captions here) ---- */
   var shots=[
-    {t:"File Search",f:"screenshots/1-search.png",c:"Ranked results across filenames, paths, and document text."},
-    {t:"Chat",f:"screenshots/2-chat.png",c:"The chat view: pick a local model, a Knowledge Base, response depth, Tools, and Think."},
-    {t:"Knowledge Graph",f:"screenshots/3-graph.png",c:"Files and concepts connected by shared topics."},
-    {t:"Coding Agent",f:"screenshots/4-agent.png",c:"The agent proposes a change and waits for your approval of the diff."},
-    {t:"Privacy settings",f:"screenshots/5-settings.png",c:"Storage management and the privacy badge showing what, if anything, is external."}
+    {t:"Agent",f:"screenshots/4-agent.png",c:"The agent proposes a change and waits for your approval of the diff."},
+    {t:"Workspaces",f:"screenshots/1-workspaces.png",c:"The Default Workspace pinned at the top of the rail, with your project folders beside it."},
+    {t:"Code graph",f:"screenshots/3-graph.png",c:"The incremental code knowledge graph: definitions, callers, and callees parsed from your source."},
+    {t:"Sessions",f:"screenshots/2-sessions.png",c:"Agent sessions grouped by day, with fork, archive, and restore in the rail."},
+    {t:"Storage",f:"screenshots/5-settings.png",c:"Storage management and the privacy badge showing what, if anything, is external."}
   ];
   var tabs=document.getElementById("tabs"),shot=document.getElementById("shot"),cap=document.getElementById("cap");
   function show(i){

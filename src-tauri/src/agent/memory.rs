@@ -220,7 +220,7 @@ pub async fn save(pool: &SqlitePool, workspace: &str, content: &str) -> Result<(
 /// Claude Code's convention and `AGENTS.md` is the cross-tool convention, so both
 /// are honoured.
 pub fn discover(workspace_root: &Path) -> Option<(String, String)> {
-    const CANDIDATES: [&str; 3] = ["CLAUDE.md", "AGENTS.md", ".orbit/CLAUDE.md"];
+    const CANDIDATES: [&str; 4] = ["ORBIT.md", "CLAUDE.md", "AGENTS.md", ".orbit/CLAUDE.md"];
 
     for candidate in CANDIDATES {
         let path = workspace_root.join(candidate);

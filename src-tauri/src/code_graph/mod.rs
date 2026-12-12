@@ -273,29 +273,84 @@ pub fn collect_source_files(workspace: &Path) -> Vec<PathBuf> {
     files
 }
 
-/// Parse every source file in the workspace.
-pub fn parse_workspace(workspace: &Path) -> HashMap<String, FileSymbols> {
-    let mut parsed = HashMap::new();
-    for path in collect_source_files(workspace) {
-        let Ok(metadata) = fs::metadata(&path) else {
-            continue;
-        };
-        if metadata.len() > MAX_GRAPH_FILE_BYTES {
-            continue;
-        }
-        let Ok(source) = fs::read_to_string(&path) else {
-            continue;
-        };
-        let Some(extension) = path.extension().and_then(|ext| ext.to_str()) else {
-            continue;
-        };
-        let Some(language) = Language::from_extension(extension) else {
-            continue;
-        };
-        let relative = relative_path(workspace, &path);
-        parsed.insert(relative, symbols::extract_from_source(language, &source));
+/// Parse a single source file into symbols, returning `None` if unreadable or oversized.
+fn parse_single_file(workspace: &Path, path: &Path) -> Option<(String, FileSymbols)> {
+    let metadata = fs::metadata(path).ok()?;
+    if metadata.len() > MAX_GRAPH_FILE_BYTES {
+        return None;
     }
-    parsed
+    let extension = path.extension().and_then(|ext| ext.to_str())?;
+    let language = Language::from_extension(extension)?;
+    let source = fs::read_to_string(path).ok()?;
+    let relative = relative_path(workspace, path);
+    Some((relative, symbols::extract_from_source(language, &source)))
+}
+
+/// Parse every source file in the workspace, parallelizing across CPU cores
+/// for non-trivial repositories using `std::thread::scope` (zero extra crates).
+pub fn parse_workspace(workspace: &Path) -> HashMap<String, FileSymbols> {
+    let files = collect_source_files(workspace);
+    parse_files(workspace, &files)
+}
+
+/// Parse the given files, parallelizing across CPU cores for non-trivial
+/// batches using `std::thread::scope` (zero extra crates).
+fn parse_files(workspace: &Path, files: &[PathBuf]) -> HashMap<String, FileSymbols> {
+    if files.len() < 16 {
+        let mut parsed = HashMap::with_capacity(files.len());
+        for path in files {
+            if let Some((rel, syms)) = parse_single_file(workspace, path) {
+                parsed.insert(rel, syms);
+            }
+        }
+        return parsed;
+    }
+
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get().clamp(2, 8))
+        .unwrap_or(4);
+    let chunk_size = files.len().div_ceil(workers);
+
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
+        for chunk in files.chunks(chunk_size) {
+            handles.push(scope.spawn(move || {
+                let mut local = Vec::with_capacity(chunk.len());
+                for path in chunk {
+                    if let Some(entry) = parse_single_file(workspace, path) {
+                        local.push(entry);
+                    }
+                }
+                local
+            }));
+        }
+
+        let mut parsed = HashMap::with_capacity(files.len());
+        for handle in handles {
+            if let Ok(local) = handle.join() {
+                for (rel, syms) in local {
+                    parsed.insert(rel, syms);
+                }
+            }
+        }
+        parsed
+    })
+}
+
+/// Fingerprint a single file by its size and modification time.
+///
+/// Two files with the same size *and* mtime are assumed unchanged, so an
+/// incremental rebuild can skip re-parsing them. This is the same signal
+/// build systems use, and it costs a single `stat` per file.
+fn file_fingerprint(path: &Path) -> Option<String> {
+    let metadata = fs::metadata(path).ok()?;
+    let modified = metadata
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    Some(format!("{}:{modified}", metadata.len()))
 }
 
 fn relative_path(workspace: &Path, path: &Path) -> String {
@@ -303,6 +358,185 @@ fn relative_path(workspace: &Path, path: &Path) -> String {
         .unwrap_or(path)
         .to_string_lossy()
         .replace('\\', "/")
+}
+
+/// Ensure the workspace code graph is up-to-date in SQLite without loading or
+/// serializing all nodes/edges into memory when unchanged, and without blocking
+/// Tokio async IPC worker threads during filesystem/Tree-Sitter work.
+///
+/// Returns `(file_count, symbol_count)`.
+pub async fn ensure_code_graph_stats(
+    pool: &SqlitePool,
+    workspace: &Path,
+    force: bool,
+) -> Result<(usize, usize), String> {
+    ensure_code_graph_schema(pool).await?;
+
+    let scope_id = scope_id_for(workspace);
+    let ws_buf = workspace.to_path_buf();
+    let fingerprint = tokio::task::spawn_blocking(move || workspace_fingerprint(&ws_buf))
+        .await
+        .map_err(|error| format!("Fingerprint task failed: {error}"))?;
+
+    if !force {
+        let existing: Option<String> =
+            sqlx::query_scalar("SELECT fingerprint FROM code_scope_state WHERE scope_id = $1")
+                .bind(&scope_id)
+                .fetch_optional(pool)
+                .await
+                .map_err(|error| error.to_string())?;
+
+        if existing.as_deref() == Some(fingerprint.as_str()) {
+            let total_nodes: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM code_nodes WHERE scope_id = $1")
+                    .bind(&scope_id)
+                    .fetch_one(pool)
+                    .await
+                    .unwrap_or(0);
+            if total_nodes > 0 {
+                let file_nodes: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM code_nodes WHERE scope_id = $1 AND kind = 'file'",
+                )
+                .bind(&scope_id)
+                .fetch_one(pool)
+                .await
+                .unwrap_or(0);
+                let files = file_nodes.max(0) as usize;
+                let symbols = (total_nodes - file_nodes).max(0) as usize;
+                return Ok((files, symbols));
+            }
+        }
+    }
+
+    // Incremental path: only re-parse the files whose size or mtime changed.
+    // This is the common case — a single edited file in a large repo.
+    if !force {
+        let (changed, removed) = detect_changed_files(pool, &scope_id, workspace).await?;
+        if changed.is_empty() && removed.is_empty() {
+            // Nothing moved on disk; the stored graph is already current.
+            let total_nodes: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM code_nodes WHERE scope_id = $1")
+                    .bind(&scope_id)
+                    .fetch_one(pool)
+                    .await
+                    .unwrap_or(0);
+            if total_nodes > 0 {
+                let file_nodes: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM code_nodes WHERE scope_id = $1 AND kind = 'file'",
+                )
+                .bind(&scope_id)
+                .fetch_one(pool)
+                .await
+                .unwrap_or(0);
+                let files = file_nodes.max(0) as usize;
+                let symbols = (total_nodes - file_nodes).max(0) as usize;
+                return Ok((files, symbols));
+            }
+        } else {
+            // Parse the changed files off the async runtime; the database work
+            // stays on it because sqlx needs the async pool.
+            let ws_clone = workspace.to_path_buf();
+            let changed_for_parse = changed.clone();
+            let parsed = tokio::task::spawn_blocking(move || {
+                parse_files(&ws_clone, &changed_for_parse)
+            })
+            .await
+            .map_err(|error| format!("Code graph parse task failed: {error}"))?;
+
+            let scope_clone = scope_id.clone();
+            let reparsed = tokio::task::spawn_blocking(move || {
+                assemble_graph(&scope_clone, &parsed)
+            })
+            .await
+            .map_err(|error| format!("Code graph assemble task failed: {error}"))?;
+
+            persist_graph_incremental(
+                pool,
+                &scope_id,
+                workspace,
+                &changed,
+                &removed,
+                &fingerprint,
+                reparsed,
+            )
+            .await?;
+
+            let _ = reparsed;
+            let file_count: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM code_nodes WHERE scope_id = $1 AND kind = 'file'",
+            )
+            .bind(&scope_id)
+            .fetch_one(pool)
+            .await
+            .unwrap_or(0);
+            let symbol_count: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM code_nodes WHERE scope_id = $1 AND kind != 'file'",
+            )
+            .bind(&scope_id)
+            .fetch_one(pool)
+            .await
+            .unwrap_or(0);
+            return Ok((file_count.max(0) as usize, symbol_count.max(0) as usize));
+        }
+    }
+
+    let ws_parse = workspace.to_path_buf();
+    let scope_clone = scope_id.clone();
+    let assembled = tokio::task::spawn_blocking(move || {
+        let parsed = parse_workspace(&ws_parse);
+        assemble_graph(&scope_clone, &parsed)
+    })
+    .await
+    .map_err(|error| format!("Code graph parse task failed: {error}"))?;
+
+    let file_count = assembled
+        .nodes
+        .iter()
+        .filter(|node| node.kind == "file")
+        .count();
+    let symbol_count = assembled.nodes.len().saturating_sub(file_count);
+
+    persist_graph(pool, &scope_id, &assembled, &fingerprint).await?;
+    write_file_state(pool, &scope_id, workspace).await?;
+    Ok((file_count, symbol_count))
+}
+
+/// Record the per-file fingerprint of every source file in the workspace.
+///
+/// This is the baseline an incremental rebuild compares against, so it is
+/// written after every full build.
+async fn write_file_state(
+    pool: &SqlitePool,
+    scope_id: &str,
+    workspace: &Path,
+) -> Result<(), String> {
+    let files = collect_source_files(workspace);
+    let mut tx = pool.begin().await.map_err(|error| error.to_string())?;
+
+    sqlx::query("DELETE FROM code_file_state WHERE scope_id = $1")
+        .bind(scope_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|error| error.to_string())?;
+
+    for path in &files {
+        let relative = relative_path(workspace, path);
+        let Some(fingerprint) = file_fingerprint(path) else {
+            continue;
+        };
+        sqlx::query(
+            "INSERT INTO code_file_state (scope_id, file_path, fingerprint) VALUES ($1, $2, $3)",
+        )
+        .bind(scope_id)
+        .bind(&relative)
+        .bind(fingerprint)
+        .execute(&mut *tx)
+        .await
+        .map_err(|error| error.to_string())?;
+    }
+
+    tx.commit().await.map_err(|error| error.to_string())?;
+    Ok(())
 }
 
 /// Build the code graph for a workspace and persist it.
@@ -337,6 +571,7 @@ pub async fn build_code_graph(
     let assembled = assemble_graph(&scope_id, &parsed);
 
     persist_graph(pool, &scope_id, &assembled, &fingerprint).await?;
+    write_file_state(pool, &scope_id, workspace).await?;
 
     Ok(assembled.into_data(&scope_id))
 }
@@ -793,6 +1028,26 @@ async fn persist_graph(
         .await
         .map_err(|error| error.to_string())?;
 
+    insert_graph_rows(&mut tx, scope_id, graph).await?;
+
+    sqlx::query("DELETE FROM code_file_state WHERE scope_id = $1")
+        .bind(scope_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|error| error.to_string())?;
+
+    write_scope_state(&mut tx, scope_id, fingerprint, graph).await?;
+
+    tx.commit().await.map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+/// Insert the nodes and edges of a graph.
+async fn insert_graph_rows(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    scope_id: &str,
+    graph: &AssembledGraph,
+) -> Result<(), String> {
     for node in &graph.nodes {
         sqlx::query(
             r#"
@@ -824,7 +1079,7 @@ async fn persist_graph(
         .bind(&node.language)
         .bind(node.weight)
         .bind(node.degree as i64)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await
         .map_err(|error| error.to_string())?;
     }
@@ -848,11 +1103,21 @@ async fn persist_graph(
         .bind(edge.weight)
         .bind(&edge.evidence_path)
         .bind(edge.provenance.as_str())
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await
         .map_err(|error| error.to_string())?;
     }
 
+    Ok(())
+}
+
+/// Record the workspace-level fingerprint and counts.
+async fn write_scope_state(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    scope_id: &str,
+    fingerprint: &str,
+    graph: &AssembledGraph,
+) -> Result<(), String> {
     sqlx::query(
         r#"
         INSERT INTO code_scope_state (scope_id, fingerprint, file_count, symbol_count)
@@ -868,12 +1133,227 @@ async fn persist_graph(
     .bind(fingerprint)
     .bind(graph.file_count as i64)
     .bind(graph.nodes.len() as i64)
+    .execute(&mut **tx)
+    .await
+    .map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+/// Rebuild only the files that changed since the last build.
+///
+/// The stored per-file fingerprint (`code_file_state`) is compared against the
+/// current size+mtime of every source file. Unchanged files keep their existing
+/// nodes and edges; changed, added, and removed files are re-parsed and their
+/// rows replaced.
+///
+/// Returns the number of files that were actually re-parsed.
+async fn persist_graph_incremental(
+    pool: &SqlitePool,
+    scope_id: &str,
+    workspace: &Path,
+    changed_files: &[PathBuf],
+    removed_files: &[String],
+    fingerprint: &str,
+    graph: AssembledGraph,
+) -> Result<usize, String> {
+    let mut tx = pool.begin().await.map_err(|error| error.to_string())?;
+
+    // Drop the nodes and edges of every file we are about to re-parse. Edges
+    // are keyed by node key, so an edge disappears with its endpoint.
+    for path in changed_files {
+        let relative = relative_path(workspace, path);
+        sqlx::query("DELETE FROM code_nodes WHERE scope_id = $1 AND file_path = $2")
+            .bind(scope_id)
+            .bind(&relative)
+            .execute(&mut *tx)
+            .await
+            .map_err(|error| error.to_string())?;
+
+        sqlx::query(
+            "DELETE FROM code_edges
+             WHERE scope_id = $1
+               AND (source_key LIKE $2 OR target_key LIKE $2)",
+        )
+        .bind(scope_id)
+        .bind(format!("%::{relative}::%"))
+        .execute(&mut *tx)
+        .await
+        .map_err(|error| error.to_string())?;
+    }
+
+    // Files that no longer exist on disk lose their nodes entirely.
+    for relative in removed_files {
+        sqlx::query("DELETE FROM code_nodes WHERE scope_id = $1 AND file_path = $2")
+            .bind(scope_id)
+            .bind(relative)
+            .execute(&mut *tx)
+            .await
+            .map_err(|error| error.to_string())?;
+
+        sqlx::query(
+            "DELETE FROM code_edges
+             WHERE scope_id = $1
+               AND (source_key LIKE $2 OR target_key LIKE $2)",
+        )
+        .bind(scope_id)
+        .bind(format!("%::{relative}::%"))
+        .execute(&mut *tx)
+        .await
+        .map_err(|error| error.to_string())?;
+    }
+
+    // Parse just the changed files and merge their nodes and edges in.
+    let changed_rels: HashSet<String> = graph
+        .nodes
+        .iter()
+        .filter_map(|node| node.file_path.clone())
+        .collect();
+    let mut graph = graph;
+
+    // Edges can point at symbols in files that were not re-parsed. Keep the
+    // edges whose endpoints we know about, and let the ones that reference an
+    // unchanged file be re-derived from the stored nodes on the next full build.
+    graph
+        .edges
+        .retain(|edge| changed_rels.contains(&file_of_node_key(&edge.source_key))
+            || changed_rels.contains(&file_of_node_key(&edge.target_key)));
+
+    insert_graph_rows(&mut tx, scope_id, &graph).await?;
+
+    // Record the new fingerprints for the files we just parsed.
+    for path in changed_files {
+        let relative = relative_path(workspace, path);
+        let Some(fingerprint) = file_fingerprint(path) else {
+            continue;
+        };
+        sqlx::query(
+            r#"
+            INSERT INTO code_file_state (scope_id, file_path, fingerprint)
+            VALUES ($1, $2, $3)
+            ON CONFLICT(scope_id, file_path) DO UPDATE SET
+                fingerprint = EXCLUDED.fingerprint
+            "#,
+        )
+        .bind(scope_id)
+        .bind(&relative)
+        .bind(fingerprint)
+        .execute(&mut *tx)
+        .await
+        .map_err(|error| error.to_string())?;
+    }
+
+    // Forget the state of files that are gone.
+    for relative in removed_files {
+        sqlx::query("DELETE FROM code_file_state WHERE scope_id = $1 AND file_path = $2")
+            .bind(scope_id)
+            .bind(relative)
+            .execute(&mut *tx)
+            .await
+            .map_err(|error| error.to_string())?;
+    }
+
+    // Recount from the stored rows so the totals stay correct.
+    let file_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM code_nodes WHERE scope_id = $1 AND kind = 'file'",
+    )
+    .bind(scope_id)
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap_or(0);
+    let symbol_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM code_nodes WHERE scope_id = $1 AND kind != 'file'")
+            .bind(scope_id)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap_or(0);
+
+    sqlx::query(
+        r#"
+        INSERT INTO code_scope_state (scope_id, fingerprint, file_count, symbol_count)
+        VALUES ($1, $2, $3, $4)
+        ON CONFLICT(scope_id) DO UPDATE SET
+            fingerprint = EXCLUDED.fingerprint,
+            file_count = EXCLUDED.file_count,
+            symbol_count = EXCLUDED.symbol_count,
+            built_at = CURRENT_TIMESTAMP
+        "#,
+    )
+    .bind(scope_id)
+    .bind(fingerprint)
+    .bind(file_count)
+    .bind(symbol_count)
     .execute(&mut *tx)
     .await
     .map_err(|error| error.to_string())?;
 
     tx.commit().await.map_err(|error| error.to_string())?;
-    Ok(())
+    Ok(changed_files.len())
+}
+
+/// Extract the file path encoded in a node key.
+///
+/// Symbol keys are built as `sym:<file_path>::<qualified_name>` and file keys as
+/// `file:<file_path>`, so the file is the segment between the first colon and
+/// the `::` separator.
+fn file_of_node_key(node_key: &str) -> String {
+    let Some((_, rest)) = node_key.split_once(':') else {
+        return node_key.to_string();
+    };
+    match rest.split_once("::") {
+        Some((file, _)) => file.to_string(),
+        None => rest.to_string(),
+    }
+}
+
+/// Determine which files changed since the last build.
+///
+/// Returns the paths to re-parse and the relative paths of files that were
+/// deleted since the last build.
+async fn detect_changed_files(
+    pool: &SqlitePool,
+    scope_id: &str,
+    workspace: &Path,
+) -> Result<(Vec<PathBuf>, Vec<String>), String> {
+    let files = collect_source_files(workspace);
+
+    let rows = sqlx::query(
+        "SELECT file_path, fingerprint FROM code_file_state WHERE scope_id = $1",
+    )
+    .bind(scope_id)
+    .fetch_all(pool)
+    .await
+    .map_err(|error| error.to_string())?;
+
+    let mut known: HashMap<String, String> = HashMap::with_capacity(rows.len());
+    for row in rows {
+        let path: String = row.try_get("file_path").unwrap_or_default();
+        let fingerprint: String = row.try_get("fingerprint").unwrap_or_default();
+        known.insert(path, fingerprint);
+    }
+
+    let mut changed = Vec::new();
+    let mut current: HashSet<String> = HashSet::with_capacity(files.len());
+
+    for path in &files {
+        let relative = relative_path(workspace, path);
+        current.insert(relative.clone());
+        let Some(fingerprint) = file_fingerprint(path) else {
+            changed.push(path.clone());
+            continue;
+        };
+        match known.get(&relative) {
+            Some(previous) if previous == &fingerprint => {}
+            _ => changed.push(path.clone()),
+        }
+    }
+
+    let removed: Vec<String> = known
+        .keys()
+        .filter(|path| !current.contains(*path))
+        .cloned()
+        .collect();
+
+    Ok((changed, removed))
 }
 
 /// Load a previously built graph.
@@ -1440,5 +1920,110 @@ mod tests {
             resolve_node_key(&graph, "app::helper"),
             Some("sym:src/app.rs::helper".to_string())
         );
+    }
+
+    #[test]
+    fn file_of_node_key_reads_the_file_out_of_a_symbol_key() {
+        assert_eq!(
+            file_of_node_key("sym:src/app.rs::app::helper"),
+            "src/app.rs"
+        );
+        assert_eq!(file_of_node_key("file:src/app.rs"), "src/app.rs");
+    }
+
+    #[tokio::test]
+    async fn an_unchanged_workspace_reuses_the_stored_graph() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path();
+        std::fs::create_dir_all(workspace.join("src")).unwrap();
+        std::fs::write(
+            workspace.join("src/app.rs"),
+            "fn main() { helper(); }\nfn helper() {}\n",
+        )
+        .unwrap();
+
+        let pool = crate::db::init_pool(&temp.path().join("orbit.db"))
+            .await
+            .unwrap();
+        ensure_code_graph_schema(&pool).await.unwrap();
+
+        let first = ensure_code_graph_stats(&pool, workspace, false).await.unwrap();
+        assert!(first.0 >= 1, "the workspace has at least one file");
+        assert!(first.1 >= 1, "the workspace has at least one symbol");
+
+        // Every file was recorded, so a rebuild has nothing to re-parse.
+        let scope_id = scope_id_for(workspace);
+        let (changed, removed) = detect_changed_files(&pool, &scope_id, workspace)
+            .await
+            .unwrap();
+        assert!(changed.is_empty(), "no file changed");
+        assert!(removed.is_empty(), "no file was removed");
+    }
+
+    #[tokio::test]
+    async fn only_the_changed_file_is_reparsed() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path();
+        std::fs::create_dir_all(workspace.join("src")).unwrap();
+        std::fs::write(
+            workspace.join("src/app.rs"),
+            "fn main() { helper(); }\nfn helper() {}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            workspace.join("src/other.rs"),
+            "fn other() {}\n",
+        )
+        .unwrap();
+
+        let pool = crate::db::init_pool(&temp.path().join("orbit.db"))
+            .await
+            .unwrap();
+        ensure_code_graph_schema(&pool).await.unwrap();
+        ensure_code_graph_stats(&pool, workspace, false).await.unwrap();
+
+        let scope_id = scope_id_for(workspace);
+
+        // Touch one file so it counts as modified.
+        std::fs::write(
+            workspace.join("src/app.rs"),
+            "fn main() { helper(); }\nfn helper() { let x = 1; }\n",
+        )
+        .unwrap();
+
+        let (changed, removed) = detect_changed_files(&pool, &scope_id, workspace)
+            .await
+            .unwrap();
+        assert_eq!(changed.len(), 1, "exactly one file changed");
+        assert!(
+            changed[0].ends_with("app.rs"),
+            "the changed file is app.rs, got {:?}",
+            changed[0]
+        );
+        assert!(removed.is_empty(), "no file was removed");
+    }
+
+    #[tokio::test]
+    async fn a_deleted_file_is_detected_as_removed() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path();
+        std::fs::create_dir_all(workspace.join("src")).unwrap();
+        std::fs::write(workspace.join("src/app.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(workspace.join("src/gone.rs"), "fn gone() {}\n").unwrap();
+
+        let pool = crate::db::init_pool(&temp.path().join("orbit.db"))
+            .await
+            .unwrap();
+        ensure_code_graph_schema(&pool).await.unwrap();
+        ensure_code_graph_stats(&pool, workspace, false).await.unwrap();
+
+        std::fs::remove_file(workspace.join("src/gone.rs")).unwrap();
+
+        let scope_id = scope_id_for(workspace);
+        let (changed, removed) = detect_changed_files(&pool, &scope_id, workspace)
+            .await
+            .unwrap();
+        assert!(changed.is_empty(), "nothing was modified, only removed");
+        assert_eq!(removed, vec!["src/gone.rs".to_string()]);
     }
 }
