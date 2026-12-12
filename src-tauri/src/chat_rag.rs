@@ -1,17 +1,41 @@
-//! Folder-backed RAG retrieval and chat utility tools for Chat mode.
+//! Folder-backed Hybrid RAG retrieval and chat utility tools for Chat mode.
 //!
-//! When Chat mode is pointed at a local folder, Orbit retrieves relevant file
-//! excerpts from the workspace's SQLite FTS5 index before calling the model,
-//! returning clickable source citations and injecting grounded context into
-//! the system prompt (with optional strict folder-only grounding).
+//! When Chat mode is pointed at a local folder, ORBIT:
+//! 1. Ensures the folder's FTS5 file index (`workspace_files`) is populated.
+//! 2. Incrementally splits readable files into heading-aware overlapping chunks
+//!    indexed in SQLite FTS5 (`chat_file_chunks` / `chat_file_chunks_fts`).
+//! 3. Auto-detects an installed Ollama embedding model (e.g. `nomic-embed-text`,
+//!    `qwen3-embedding`, `bge-m3`, `mxbai-embed-large`) and caches L2-normalized
+//!    chunk embeddings in `chat_chunk_embeddings`.
+//! 4. Retrieves grounded context using:
+//!    - `full-context` mode for small folders (<= 8 files and <= 16k chars),
+//!    - `overview` mode for folder summary requests, or
+//!    - `hybrid` Reciprocal Rank Fusion (FTS5 BM25 + vector cosine similarity)
+//!      with adjacent-chunk merging (gracefully falling back to `lexical` FTS5
+//!      when no embedding model is available).
 
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use sqlx::{Row, SqlitePool};
 
 use crate::search;
+
+const OLLAMA_BASE_URL: &str = "http://127.0.0.1:11434";
+const CHUNK_TARGET_CHARS: usize = 1_000;
+const CHUNK_MAX_CHARS: usize = 1_400;
+const CHUNK_OVERLAP_CHARS: usize = 160;
+const RRF_K: f64 = 60.0;
+const SMALL_FOLDER_MAX_FILES: usize = 8;
+const SMALL_FOLDER_MAX_CHARS: usize = 16_000;
+const EMBED_BATCH_SIZE: usize = 32;
+const MAX_RETRIEVED_SOURCES: usize = 8;
+const MAX_OVERVIEW_SOURCES: usize = 10;
+const MAX_CONTEXT_CHARS: usize = 14_000;
+const MAX_MANIFEST_ENTRIES: usize = 60;
+const MAX_EXCERPT_CHARS: usize = 1_200;
 
 /// A single retrieved file excerpt cited in a Chat mode answer.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -20,6 +44,8 @@ pub struct ChatSource {
     pub path: String,
     pub name: String,
     pub excerpt: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub heading: String,
     pub match_type: String,
 }
 
@@ -31,13 +57,102 @@ pub struct ChatRetrievalResult {
     pub manifest: Vec<String>,
     pub total_files: usize,
     pub overview_requested: bool,
+    pub retrieval_mode: String,
+    pub embedding_model: Option<String>,
     pub retrieval_ms: u64,
 }
 
-const MAX_RETRIEVED_SOURCES: usize = 8;
-const MAX_OVERVIEW_SOURCES: usize = 10;
-const MAX_MANIFEST_ENTRIES: usize = 60;
-const MAX_EXCERPT_CHARS: usize = 1200;
+#[derive(Debug, Clone)]
+pub struct DocumentChunk {
+    pub chunk_index: usize,
+    pub heading: String,
+    pub content: String,
+}
+
+struct WorkspaceFileRow {
+    path: String,
+    name: String,
+    content: String,
+}
+
+#[derive(Clone)]
+struct ChunkCandidate {
+    file_name: String,
+    file_path: String,
+    chunk_index: usize,
+    heading: String,
+    content: String,
+    rrf_score: f64,
+    has_lexical: bool,
+    has_semantic: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct OllamaTagsResponse {
+    #[serde(default)]
+    models: Vec<OllamaTagModel>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OllamaTagModel {
+    name: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct OllamaEmbedResponse {
+    #[serde(default)]
+    embeddings: Vec<Vec<f32>>,
+}
+
+/// Ensure the hybrid RAG chunk and embedding tables exist. Idempotent.
+pub async fn ensure_chat_rag_schema(pool: &SqlitePool) -> Result<(), String> {
+    let statements = [
+        "CREATE TABLE IF NOT EXISTS chat_file_chunks (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            workspace TEXT NOT NULL,
+            file_path TEXT NOT NULL,
+            chunk_index INTEGER NOT NULL,
+            heading TEXT NOT NULL DEFAULT '',
+            content TEXT NOT NULL,
+            char_count INTEGER NOT NULL DEFAULT 0,
+            UNIQUE(workspace, file_path, chunk_index)
+        )",
+        "CREATE INDEX IF NOT EXISTS idx_chat_file_chunks_ws_path
+            ON chat_file_chunks (workspace, file_path)",
+        "CREATE VIRTUAL TABLE IF NOT EXISTS chat_file_chunks_fts USING fts5(
+            file_path,
+            heading,
+            content,
+            content='chat_file_chunks',
+            content_rowid='id',
+            tokenize=\"unicode61 remove_diacritics 2\"
+        )",
+        "CREATE TABLE IF NOT EXISTS chat_file_chunk_state (
+            workspace TEXT NOT NULL,
+            file_path TEXT NOT NULL,
+            content_hash TEXT NOT NULL,
+            PRIMARY KEY (workspace, file_path)
+        )",
+        "CREATE TABLE IF NOT EXISTS chat_chunk_embeddings (
+            chunk_id INTEGER NOT NULL,
+            model TEXT NOT NULL,
+            dims INTEGER NOT NULL,
+            vector BLOB NOT NULL,
+            PRIMARY KEY (chunk_id, model)
+        )",
+        "CREATE INDEX IF NOT EXISTS idx_chat_chunk_embeddings_model
+            ON chat_chunk_embeddings (model)",
+    ];
+
+    for sql in statements {
+        sqlx::query(sql)
+            .execute(pool)
+            .await
+            .map_err(|error| format!("Could not prepare chat RAG schema: {error}"))?;
+    }
+
+    Ok(())
+}
 
 fn clean_excerpt(raw: &str, max_chars: usize) -> String {
     let cleaned = raw.replace(['«', '»'], "");
@@ -50,10 +165,670 @@ fn clean_excerpt(raw: &str, max_chars: usize) -> String {
     out
 }
 
+fn content_signature(content: &str) -> String {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for byte in content.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("{hash:016x}:{}", content.len())
+}
+
+fn detect_heading_line(line: &str) -> Option<String> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.len() > 120 {
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix('#') {
+        let heading = rest.trim_start_matches('#').trim();
+        if !heading.is_empty() {
+            return Some(heading.chars().take(100).collect());
+        }
+    }
+    if (trimmed.starts_with("===") && trimmed.ends_with("==="))
+        || (trimmed.starts_with("---") && trimmed.ends_with("---"))
+    {
+        let cleaned = trimmed.trim_matches(|ch| ch == '=' || ch == '-' || ch == ' ');
+        if !cleaned.is_empty() {
+            return Some(cleaned.chars().take(100).collect());
+        }
+    }
+    None
+}
+
+fn split_oversized_block(block: &str, max_chars: usize) -> Vec<String> {
+    if block.chars().count() <= max_chars {
+        return vec![block.to_string()];
+    }
+    let mut parts = Vec::new();
+    let mut current = String::new();
+    for word in block.split_whitespace() {
+        if !current.is_empty() && current.chars().count() + word.chars().count() + 1 > max_chars {
+            parts.push(std::mem::take(&mut current));
+        }
+        if !current.is_empty() {
+            current.push(' ');
+        }
+        current.push_str(word);
+    }
+    if !current.is_empty() {
+        parts.push(current);
+    }
+    parts
+}
+
+fn trailing_overlap(text: &str, overlap_chars: usize) -> String {
+    let total = text.chars().count();
+    if total <= overlap_chars {
+        return text.trim().to_string();
+    }
+    let tail: String = text.chars().skip(total - overlap_chars).collect();
+    if let Some(idx) = tail.find(char::is_whitespace) {
+        tail[idx..].trim().to_string()
+    } else {
+        tail.trim().to_string()
+    }
+}
+
+/// Split document text into heading-aware, overlapping chunks.
+pub fn chunk_document(text: &str) -> Vec<DocumentChunk> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+
+    let mut chunks = Vec::new();
+    let mut current_heading = String::new();
+    let mut buffer = String::new();
+
+    let flush = |chunks: &mut Vec<DocumentChunk>, heading: &str, buffer: &mut String| {
+        let content = buffer.trim().to_string();
+        if content.is_empty() {
+            buffer.clear();
+            return;
+        }
+        let chunk_index = chunks.len();
+        chunks.push(DocumentChunk {
+            chunk_index,
+            heading: heading.to_string(),
+            content: content.clone(),
+        });
+        let overlap = trailing_overlap(&content, CHUNK_OVERLAP_CHARS);
+        buffer.clear();
+        if !overlap.is_empty() {
+            buffer.push_str(&overlap);
+        }
+    };
+
+    for raw_para in trimmed.split("\n\n") {
+        let para = raw_para.trim();
+        if para.is_empty() {
+            continue;
+        }
+        let first_line = para.lines().next().unwrap_or("");
+        if let Some(heading) = detect_heading_line(first_line) {
+            if buffer.chars().count() >= CHUNK_TARGET_CHARS / 2 {
+                flush(&mut chunks, &current_heading, &mut buffer);
+                buffer.clear();
+            }
+            current_heading = heading;
+        }
+
+        for piece in split_oversized_block(para, CHUNK_MAX_CHARS) {
+            let candidate_len = buffer.chars().count() + piece.chars().count() + 2;
+            if !buffer.is_empty() && candidate_len > CHUNK_TARGET_CHARS {
+                flush(&mut chunks, &current_heading, &mut buffer);
+            }
+            if !buffer.is_empty() {
+                buffer.push_str("\n\n");
+            }
+            buffer.push_str(&piece);
+        }
+    }
+
+    let final_content = buffer.trim().to_string();
+    if !final_content.is_empty() {
+        let is_duplicate_overlap = chunks
+            .last()
+            .map(|prev| prev.content.ends_with(&final_content))
+            .unwrap_or(false);
+        if !is_duplicate_overlap {
+            chunks.push(DocumentChunk {
+                chunk_index: chunks.len(),
+                heading: current_heading,
+                content: final_content,
+            });
+        }
+    }
+
+    chunks
+}
+
+fn is_stopword(word: &str) -> bool {
+    matches!(
+        word,
+        "a" | "an"
+            | "and"
+            | "are"
+            | "as"
+            | "at"
+            | "be"
+            | "by"
+            | "can"
+            | "could"
+            | "did"
+            | "do"
+            | "does"
+            | "for"
+            | "from"
+            | "how"
+            | "i"
+            | "in"
+            | "is"
+            | "it"
+            | "me"
+            | "my"
+            | "of"
+            | "on"
+            | "or"
+            | "please"
+            | "show"
+            | "tell"
+            | "that"
+            | "the"
+            | "their"
+            | "them"
+            | "these"
+            | "this"
+            | "those"
+            | "to"
+            | "was"
+            | "we"
+            | "were"
+            | "what"
+            | "when"
+            | "where"
+            | "which"
+            | "who"
+            | "why"
+            | "with"
+            | "would"
+            | "you"
+            | "your"
+    )
+}
+
+fn tokenize_search_words(text: &str) -> Vec<String> {
+    let mut terms = Vec::new();
+    let mut seen = HashSet::new();
+    for raw in text.split(|ch: char| !ch.is_alphanumeric() && ch != '_' && ch != '-') {
+        let cleaned = raw
+            .trim_matches(|ch: char| ch == '_' || ch == '-')
+            .to_lowercase();
+        if cleaned.chars().count() < 2 || is_stopword(&cleaned) {
+            continue;
+        }
+        if seen.insert(cleaned.clone()) {
+            terms.push(cleaned);
+        }
+    }
+    terms
+}
+
+fn extract_rag_terms(question: &str, prior_user_messages: &[String]) -> Vec<String> {
+    let mut terms = tokenize_search_words(question);
+    if terms.len() < 3 {
+        let mut seen: HashSet<String> = terms.iter().cloned().collect();
+        for msg in prior_user_messages.iter().rev().take(2) {
+            for t in tokenize_search_words(msg) {
+                if seen.insert(t.clone()) {
+                    terms.push(t);
+                    if terms.len() >= 10 {
+                        return terms;
+                    }
+                }
+            }
+        }
+    }
+    terms.truncate(10);
+    terms
+}
+
+fn build_strict_fts_query(terms: &[String]) -> Option<String> {
+    if terms.is_empty() {
+        return None;
+    }
+    let parts: Vec<String> = terms
+        .iter()
+        .take(6)
+        .map(|t| format!("\"{}\"*", t.replace('"', "")))
+        .collect();
+    Some(parts.join(" AND "))
+}
+
+fn build_relaxed_fts_query(terms: &[String]) -> Option<String> {
+    if terms.is_empty() {
+        return None;
+    }
+    let parts: Vec<String> = terms
+        .iter()
+        .take(8)
+        .map(|t| format!("\"{}\"*", t.replace('"', "")))
+        .collect();
+    Some(parts.join(" OR "))
+}
+
+fn normalize_l2(vec: &[f32]) -> Vec<f32> {
+    let norm: f32 = vec.iter().map(|v| v * v).sum::<f32>().sqrt();
+    if norm <= f32::EPSILON {
+        return vec.to_vec();
+    }
+    vec.iter().map(|v| v / norm).collect()
+}
+
+fn encode_f32_le(vec: &[f32]) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(vec.len() * 4);
+    for &v in vec {
+        bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    bytes
+}
+
+fn dot_product_le(query_norm: &[f32], blob: &[u8]) -> Option<f64> {
+    if blob.len() != query_norm.len() * 4 {
+        return None;
+    }
+    let mut sum = 0.0f64;
+    for (q, chunk) in query_norm.iter().zip(blob.chunks_exact(4)) {
+        let v = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        sum += f64::from(*q) * f64::from(v);
+    }
+    Some(sum)
+}
+
+fn merge_adjacent_content(left: &str, right: &str) -> String {
+    let l = left.trim_end();
+    let r = right.trim_start();
+    if l.is_empty() {
+        return r.to_string();
+    }
+    if r.is_empty() {
+        return l.to_string();
+    }
+    // Trim duplicated overlap if the start of `right` appears near the end of `left`.
+    let probe: String = r.chars().take(80).collect();
+    if probe.len() >= 24 {
+        if let Some(pos) = l.rfind(&probe) {
+            return format!("{}{}", &l[..pos], r);
+        }
+    }
+    format!("{l}\n\n{r}")
+}
+
+/// Detects an installed Ollama embedding model, preferring dedicated high-quality embedders.
+pub fn pick_best_embedding_model(models: &[String]) -> Option<String> {
+    const PRIORITY_FAMILIES: [&str; 8] = [
+        "nomic-embed",
+        "qwen3-embedding",
+        "bge-m3",
+        "mxbai-embed",
+        "snowflake-arctic-embed",
+        "embeddinggemma",
+        "all-minilm",
+        "granite-embedding",
+    ];
+
+    for family in PRIORITY_FAMILIES {
+        if let Some(found) = models
+            .iter()
+            .find(|model| model.to_lowercase().contains(family))
+        {
+            return Some(found.clone());
+        }
+    }
+
+    models
+        .iter()
+        .find(|model| model.to_lowercase().contains("embed"))
+        .cloned()
+}
+
+async fn detect_ollama_embedding_model(client: &reqwest::Client) -> Option<String> {
+    let resp = client
+        .get(format!("{OLLAMA_BASE_URL}/api/tags"))
+        .timeout(Duration::from_secs(2))
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let parsed: OllamaTagsResponse = resp.json().await.ok()?;
+    let names: Vec<String> = parsed.models.into_iter().map(|m| m.name).collect();
+    pick_best_embedding_model(&names)
+}
+
+async fn fetch_ollama_embeddings(
+    client: &reqwest::Client,
+    model: &str,
+    inputs: &[String],
+) -> Result<Vec<Vec<f32>>, String> {
+    if inputs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let resp = client
+        .post(format!("{OLLAMA_BASE_URL}/api/embed"))
+        .timeout(Duration::from_secs(30))
+        .json(&serde_json::json!({
+            "model": model,
+            "input": inputs,
+        }))
+        .send()
+        .await
+        .map_err(|e| format!("Ollama embed request failed: {e}"))?;
+
+    if !resp.status().is_success() {
+        return Err(format!("Ollama embed returned HTTP {}", resp.status()));
+    }
+
+    let parsed: OllamaEmbedResponse = resp
+        .json()
+        .await
+        .map_err(|e| format!("Could not parse Ollama embed response: {e}"))?;
+
+    if parsed.embeddings.len() != inputs.len() {
+        return Err(format!(
+            "Ollama embed returned {} vectors for {} inputs",
+            parsed.embeddings.len(),
+            inputs.len()
+        ));
+    }
+
+    Ok(parsed
+        .embeddings
+        .into_iter()
+        .map(|v| normalize_l2(&v))
+        .collect())
+}
+
+async fn sync_workspace_chunks(
+    pool: &SqlitePool,
+    workspace_key: &str,
+    files: &[WorkspaceFileRow],
+) -> Result<(), String> {
+    let existing_rows = sqlx::query(
+        "SELECT file_path, content_hash FROM chat_file_chunk_state WHERE workspace = $1",
+    )
+    .bind(workspace_key)
+    .fetch_all(pool)
+    .await
+    .map_err(|e| format!("Could not read chunk state: {e}"))?;
+
+    let mut existing: HashMap<String, String> = HashMap::with_capacity(existing_rows.len());
+    for row in existing_rows {
+        let path: String = row.try_get("file_path").unwrap_or_default();
+        let hash: String = row.try_get("content_hash").unwrap_or_default();
+        existing.insert(path, hash);
+    }
+
+    let current_paths: HashSet<&str> = files.iter().map(|f| f.path.as_str()).collect();
+
+    // Prune chunks for files no longer in the workspace.
+    for old_path in existing.keys() {
+        if !current_paths.contains(old_path.as_str()) {
+            delete_file_chunks(pool, workspace_key, old_path).await?;
+        }
+    }
+
+    // Re-chunk only new or modified files.
+    for file in files {
+        let sig = content_signature(&file.content);
+        if existing.get(&file.path).map(String::as_str) == Some(sig.as_str()) {
+            continue;
+        }
+        delete_file_chunks(pool, workspace_key, &file.path).await?;
+        let chunks = chunk_document(&file.content);
+        for chunk in chunks {
+            let res = sqlx::query(
+                "INSERT INTO chat_file_chunks (workspace, file_path, chunk_index, heading, content, char_count)
+                 VALUES ($1, $2, $3, $4, $5, $6)",
+            )
+            .bind(workspace_key)
+            .bind(&file.path)
+            .bind(chunk.chunk_index as i64)
+            .bind(&chunk.heading)
+            .bind(&chunk.content)
+            .bind(chunk.content.chars().count() as i64)
+            .execute(pool)
+            .await
+            .map_err(|e| format!("Could not insert chunk: {e}"))?;
+
+            let row_id = res.last_insert_rowid();
+            let _ = sqlx::query(
+                "INSERT INTO chat_file_chunks_fts (rowid, file_path, heading, content)
+                 VALUES ($1, $2, $3, $4)",
+            )
+            .bind(row_id)
+            .bind(&file.path)
+            .bind(&chunk.heading)
+            .bind(&chunk.content)
+            .execute(pool)
+            .await;
+        }
+
+        sqlx::query(
+            "INSERT INTO chat_file_chunk_state (workspace, file_path, content_hash)
+             VALUES ($1, $2, $3)
+             ON CONFLICT(workspace, file_path) DO UPDATE SET content_hash = excluded.content_hash",
+        )
+        .bind(workspace_key)
+        .bind(&file.path)
+        .bind(&sig)
+        .execute(pool)
+        .await
+        .map_err(|e| format!("Could not update chunk state: {e}"))?;
+    }
+
+    Ok(())
+}
+
+async fn delete_file_chunks(
+    pool: &SqlitePool,
+    workspace_key: &str,
+    file_path: &str,
+) -> Result<(), String> {
+    let old_rows = sqlx::query(
+        "SELECT id, file_path, heading, content FROM chat_file_chunks
+         WHERE workspace = $1 AND file_path = $2",
+    )
+    .bind(workspace_key)
+    .bind(file_path)
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default();
+
+    for row in old_rows {
+        let id: i64 = row.try_get("id").unwrap_or_default();
+        let fp: String = row.try_get("file_path").unwrap_or_default();
+        let heading: String = row.try_get("heading").unwrap_or_default();
+        let content: String = row.try_get("content").unwrap_or_default();
+        let _ = sqlx::query(
+            "INSERT INTO chat_file_chunks_fts (chat_file_chunks_fts, rowid, file_path, heading, content)
+             VALUES ('delete', $1, $2, $3, $4)",
+        )
+        .bind(id)
+        .bind(&fp)
+        .bind(&heading)
+        .bind(&content)
+        .execute(pool)
+        .await;
+        let _ = sqlx::query("DELETE FROM chat_chunk_embeddings WHERE chunk_id = $1")
+            .bind(id)
+            .execute(pool)
+            .await;
+    }
+
+    let _ = sqlx::query("DELETE FROM chat_file_chunks WHERE workspace = $1 AND file_path = $2")
+        .bind(workspace_key)
+        .bind(file_path)
+        .execute(pool)
+        .await;
+    let _ =
+        sqlx::query("DELETE FROM chat_file_chunk_state WHERE workspace = $1 AND file_path = $2")
+            .bind(workspace_key)
+            .bind(file_path)
+            .execute(pool)
+            .await;
+
+    Ok(())
+}
+
+async fn ensure_workspace_embeddings(
+    pool: &SqlitePool,
+    client: &reqwest::Client,
+    workspace_key: &str,
+    model: &str,
+) -> Result<(), String> {
+    let missing = sqlx::query(
+        "SELECT c.id, c.file_path, c.heading, c.content
+         FROM chat_file_chunks c
+         LEFT JOIN chat_chunk_embeddings e
+           ON e.chunk_id = c.id AND e.model = $2
+         WHERE c.workspace = $1 AND e.chunk_id IS NULL
+         ORDER BY c.id ASC",
+    )
+    .bind(workspace_key)
+    .bind(model)
+    .fetch_all(pool)
+    .await
+    .map_err(|e| format!("Could not query missing embeddings: {e}"))?;
+
+    if missing.is_empty() {
+        return Ok(());
+    }
+
+    for batch in missing.chunks(EMBED_BATCH_SIZE) {
+        let mut ids = Vec::with_capacity(batch.len());
+        let mut inputs = Vec::with_capacity(batch.len());
+        for row in batch {
+            let id: i64 = row.try_get("id").unwrap_or_default();
+            let fp: String = row.try_get("file_path").unwrap_or_default();
+            let heading: String = row.try_get("heading").unwrap_or_default();
+            let content: String = row.try_get("content").unwrap_or_default();
+            ids.push(id);
+            let text = if heading.is_empty() {
+                format!("{fp}\n{content}")
+            } else {
+                format!("{fp} — {heading}\n{content}")
+            };
+            inputs.push(text);
+        }
+
+        let vectors = fetch_ollama_embeddings(client, model, &inputs).await?;
+        for (id, vec) in ids.into_iter().zip(vectors.into_iter()) {
+            let dims = vec.len() as i64;
+            let blob = encode_f32_le(&vec);
+            let _ = sqlx::query(
+                "INSERT INTO chat_chunk_embeddings (chunk_id, model, dims, vector)
+                 VALUES ($1, $2, $3, $4)
+                 ON CONFLICT(chunk_id, model) DO UPDATE SET dims = excluded.dims, vector = excluded.vector",
+            )
+            .bind(id)
+            .bind(model)
+            .bind(dims)
+            .bind(blob)
+            .execute(pool)
+            .await;
+        }
+    }
+
+    Ok(())
+}
+
+fn select_and_merge_candidates(
+    mut candidates: Vec<ChunkCandidate>,
+    max_sources: usize,
+    max_context_chars: usize,
+) -> Vec<ChatSource> {
+    candidates.sort_by(|a, b| {
+        b.rrf_score
+            .partial_cmp(&a.rrf_score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+
+    let distinct_files: HashSet<&str> = candidates.iter().map(|c| c.file_path.as_str()).collect();
+    let max_per_file = if distinct_files.len() <= 2 { 5 } else { 3 };
+
+    let mut per_file_counts: HashMap<String, usize> = HashMap::new();
+    let mut chosen: Vec<ChunkCandidate> = Vec::new();
+    let mut total_chars = 0usize;
+
+    for candidate in candidates {
+        let file_count = per_file_counts
+            .get(&candidate.file_path)
+            .copied()
+            .unwrap_or(0);
+
+        // Merge with an already-selected adjacent chunk from the same file.
+        if let Some(existing) = chosen.iter_mut().find(|item| {
+            item.file_path == candidate.file_path
+                && item.chunk_index.abs_diff(candidate.chunk_index) == 1
+        }) {
+            let merged = if candidate.chunk_index > existing.chunk_index {
+                merge_adjacent_content(&existing.content, &candidate.content)
+            } else {
+                merge_adjacent_content(&candidate.content, &existing.content)
+            };
+            let delta = merged.len().saturating_sub(existing.content.len());
+            if total_chars + delta <= max_context_chars {
+                existing.content = merged;
+                existing.chunk_index = existing.chunk_index.min(candidate.chunk_index);
+                existing.has_lexical |= candidate.has_lexical;
+                existing.has_semantic |= candidate.has_semantic;
+                existing.rrf_score = existing.rrf_score.max(candidate.rrf_score);
+                total_chars += delta;
+                continue;
+            }
+        }
+
+        if chosen.len() >= max_sources || file_count >= max_per_file {
+            continue;
+        }
+        if !chosen.is_empty() && total_chars + candidate.content.len() > max_context_chars {
+            continue;
+        }
+
+        total_chars += candidate.content.len();
+        *per_file_counts
+            .entry(candidate.file_path.clone())
+            .or_insert(0) += 1;
+        chosen.push(candidate);
+    }
+
+    chosen
+        .into_iter()
+        .map(|item| {
+            let match_type = match (item.has_lexical, item.has_semantic) {
+                (true, true) => "hybrid",
+                (false, true) => "semantic",
+                _ => "lexical",
+            };
+            ChatSource {
+                path: item.file_path,
+                name: item.file_name,
+                excerpt: item.content,
+                heading: item.heading,
+                match_type: match_type.to_string(),
+            }
+        })
+        .collect()
+}
+
 /// Retrieve relevant file excerpts from the attached folder for a Chat turn.
 ///
-/// Automatically indexes the folder if its FTS5 index is empty so Chat mode
-/// works immediately on any newly attached folder.
+/// Automatically indexes the folder if its FTS5 index is empty, syncs
+/// heading-aware chunks, and uses hybrid (vector + FTS5) retrieval whenever an
+/// Ollama embedding model is installed.
 pub async fn retrieve_folder_context(
     pool: &SqlitePool,
     workspace_root: &Path,
@@ -90,94 +865,310 @@ pub async fn retrieve_folder_context(
     })
     .unwrap_or_default();
 
-    let mut sources = Vec::new();
+    // Load readable files for chunking / full-context evaluation.
+    let readable_files: Vec<WorkspaceFileRow> = sqlx::query(
+        "SELECT path, name, content FROM workspace_files
+         WHERE workspace = $1 AND content IS NOT NULL AND length(trim(content)) > 0
+         ORDER BY path ASC",
+    )
+    .bind(workspace_key)
+    .fetch_all(pool)
+    .await
+    .map(|rows| {
+        rows.into_iter()
+            .filter_map(|row| {
+                let path: String = row.try_get("path").ok()?;
+                let name: String = row.try_get("name").ok()?;
+                let content: String = row.try_get("content").ok()?;
+                if path.is_empty() || content.trim().is_empty() {
+                    return None;
+                }
+                Some(WorkspaceFileRow {
+                    path,
+                    name,
+                    content,
+                })
+            })
+            .collect()
+    })
+    .unwrap_or_default();
 
+    if readable_files.is_empty() {
+        return ChatRetrievalResult {
+            sources: Vec::new(),
+            manifest,
+            total_files,
+            overview_requested,
+            retrieval_mode: "empty".to_string(),
+            embedding_model: None,
+            retrieval_ms: started.elapsed().as_millis() as u64,
+        };
+    }
+
+    // 1. Overview mode: sample the largest content-bearing files in the folder.
     if overview_requested {
-        // Overview mode: sample the largest content-bearing files in the folder.
+        let mut by_size: Vec<&WorkspaceFileRow> = readable_files.iter().collect();
+        by_size.sort_by(|a, b| b.content.len().cmp(&a.content.len()));
+        let sources = by_size
+            .into_iter()
+            .take(MAX_OVERVIEW_SOURCES)
+            .map(|f| ChatSource {
+                path: f.path.clone(),
+                name: f.name.clone(),
+                excerpt: clean_excerpt(&f.content, MAX_EXCERPT_CHARS),
+                heading: String::new(),
+                match_type: "overview".to_string(),
+            })
+            .collect();
+
+        return ChatRetrievalResult {
+            sources,
+            manifest,
+            total_files,
+            overview_requested,
+            retrieval_mode: "overview".to_string(),
+            embedding_model: None,
+            retrieval_ms: started.elapsed().as_millis() as u64,
+        };
+    }
+
+    // 2. Full-context mode for small folders (<= 8 readable files, <= 16k chars total).
+    let total_readable_chars: usize = readable_files.iter().map(|f| f.content.len()).sum();
+    if readable_files.len() <= SMALL_FOLDER_MAX_FILES
+        && total_readable_chars <= SMALL_FOLDER_MAX_CHARS
+    {
+        let sources = readable_files
+            .into_iter()
+            .map(|f| ChatSource {
+                path: f.path,
+                name: f.name,
+                excerpt: f.content.trim().to_string(),
+                heading: String::new(),
+                match_type: "full-context".to_string(),
+            })
+            .collect();
+
+        return ChatRetrievalResult {
+            sources,
+            manifest,
+            total_files,
+            overview_requested,
+            retrieval_mode: "full-context".to_string(),
+            embedding_model: None,
+            retrieval_ms: started.elapsed().as_millis() as u64,
+        };
+    }
+
+    // 3. Hybrid (FTS5 + Ollama embeddings) chunk retrieval.
+    let _ = ensure_chat_rag_schema(pool).await;
+    let _ = sync_workspace_chunks(pool, workspace_key, &readable_files).await;
+
+    let name_by_path: HashMap<&str, &str> = readable_files
+        .iter()
+        .map(|f| (f.path.as_str(), f.name.as_str()))
+        .collect();
+
+    let mut candidate_map: HashMap<i64, ChunkCandidate> = HashMap::new();
+
+    // 3a. Lexical FTS5 retrieval on chunks (strict AND first, then relaxed OR).
+    let terms = extract_rag_terms(question, prior_user_messages);
+    let mut lexical_ids: Vec<i64> = Vec::new();
+    for query_opt in [
+        build_strict_fts_query(&terms),
+        build_relaxed_fts_query(&terms),
+    ] {
+        if !lexical_ids.is_empty() {
+            break;
+        }
+        let Some(fts_query) = query_opt else {
+            continue;
+        };
         if let Ok(rows) = sqlx::query(
-            "SELECT path, name, content FROM workspace_files \
-             WHERE workspace = $1 AND content IS NOT NULL AND length(trim(content)) > 0 \
-             ORDER BY size_bytes DESC LIMIT $2",
+            "SELECT c.id, c.file_path, c.chunk_index, c.heading, c.content
+             FROM chat_file_chunks_fts f
+             JOIN chat_file_chunks c ON c.id = f.rowid
+             WHERE c.workspace = $1 AND chat_file_chunks_fts MATCH $2
+             ORDER BY bm25(chat_file_chunks_fts) ASC
+             LIMIT 24",
         )
         .bind(workspace_key)
-        .bind(MAX_OVERVIEW_SOURCES as i64)
+        .bind(&fts_query)
         .fetch_all(pool)
         .await
         {
-            for row in rows {
-                let path: String = row.try_get("path").unwrap_or_default();
-                let name: String = row.try_get("name").unwrap_or_default();
+            for (rank, row) in rows.into_iter().enumerate() {
+                let id: i64 = row.try_get("id").unwrap_or_default();
+                let file_path: String = row.try_get("file_path").unwrap_or_default();
+                let chunk_index: i64 = row.try_get("chunk_index").unwrap_or_default();
+                let heading: String = row.try_get("heading").unwrap_or_default();
                 let content: String = row.try_get("content").unwrap_or_default();
-                if !path.is_empty() && !content.trim().is_empty() {
-                    sources.push(ChatSource {
-                        path,
-                        name,
-                        excerpt: clean_excerpt(&content, MAX_EXCERPT_CHARS),
-                        match_type: "overview".to_string(),
+                let file_name = name_by_path
+                    .get(file_path.as_str())
+                    .copied()
+                    .unwrap_or(&file_path)
+                    .to_string();
+                let rrf = 1.0 / (RRF_K + (rank as f64) + 1.0);
+                lexical_ids.push(id);
+                candidate_map
+                    .entry(id)
+                    .and_modify(|c| {
+                        c.rrf_score += rrf;
+                        c.has_lexical = true;
+                    })
+                    .or_insert(ChunkCandidate {
+                        file_name,
+                        file_path,
+                        chunk_index: chunk_index.max(0) as usize,
+                        heading,
+                        content,
+                        rrf_score: rrf,
+                        has_lexical: true,
+                        has_semantic: false,
                     });
+            }
+        }
+    }
+
+    // 3b. Semantic vector retrieval via local Ollama embeddings (if available).
+    let client = reqwest::Client::new();
+    let embedding_model = detect_ollama_embedding_model(&client).await;
+    let mut used_semantic = false;
+
+    if let Some(ref model) = embedding_model {
+        if ensure_workspace_embeddings(pool, &client, workspace_key, model)
+            .await
+            .is_ok()
+        {
+            let query_text = if question.chars().count() < 40 && !prior_user_messages.is_empty() {
+                format!("{} {}", prior_user_messages.join(" "), question)
+            } else {
+                question.to_string()
+            };
+
+            if let Ok(q_vecs) = fetch_ollama_embeddings(&client, model, &[query_text]).await {
+                if let Some(q_norm) = q_vecs.first() {
+                    if let Ok(rows) = sqlx::query(
+                        "SELECT c.id, c.file_path, c.chunk_index, c.heading, c.content, e.vector
+                         FROM chat_file_chunks c
+                         JOIN chat_chunk_embeddings e ON e.chunk_id = c.id AND e.model = $2
+                         WHERE c.workspace = $1",
+                    )
+                    .bind(workspace_key)
+                    .bind(model)
+                    .fetch_all(pool)
+                    .await
+                    {
+                        let mut scored: Vec<(f64, i64, String, usize, String, String)> = Vec::new();
+                        for row in rows {
+                            let blob: Vec<u8> = row.try_get("vector").unwrap_or_default();
+                            if let Some(sim) = dot_product_le(q_norm, &blob) {
+                                if sim > 0.15 {
+                                    let id: i64 = row.try_get("id").unwrap_or_default();
+                                    let file_path: String =
+                                        row.try_get("file_path").unwrap_or_default();
+                                    let chunk_index: i64 =
+                                        row.try_get("chunk_index").unwrap_or_default();
+                                    let heading: String =
+                                        row.try_get("heading").unwrap_or_default();
+                                    let content: String =
+                                        row.try_get("content").unwrap_or_default();
+                                    scored.push((
+                                        sim,
+                                        id,
+                                        file_path,
+                                        chunk_index.max(0) as usize,
+                                        heading,
+                                        content,
+                                    ));
+                                }
+                            }
+                        }
+
+                        scored.sort_by(|a, b| {
+                            b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal)
+                        });
+                        scored.truncate(24);
+
+                        if !scored.is_empty() {
+                            used_semantic = true;
+                        }
+
+                        for (rank, (_sim, id, file_path, chunk_index, heading, content)) in
+                            scored.into_iter().enumerate()
+                        {
+                            let file_name = name_by_path
+                                .get(file_path.as_str())
+                                .copied()
+                                .unwrap_or(&file_path)
+                                .to_string();
+                            let rrf = 1.0 / (RRF_K + (rank as f64) + 1.0);
+                            candidate_map
+                                .entry(id)
+                                .and_modify(|c| {
+                                    c.rrf_score += rrf;
+                                    c.has_semantic = true;
+                                })
+                                .or_insert(ChunkCandidate {
+                                    file_name,
+                                    file_path,
+                                    chunk_index,
+                                    heading,
+                                    content,
+                                    rrf_score: rrf,
+                                    has_lexical: false,
+                                    has_semantic: true,
+                                });
+                        }
+                    }
                 }
             }
         }
-    } else {
-        // Query mode: search the FTS5 index with the current question, falling
-        // back to combining with recent user messages if the query is short.
-        let mut hits =
-            search::search_workspace(pool, workspace_key, question, MAX_RETRIEVED_SOURCES)
-                .await
-                .unwrap_or_default();
+    }
 
-        if hits.is_empty() && !prior_user_messages.is_empty() {
-            let combined = format!("{} {}", prior_user_messages.join(" "), question);
-            hits = search::search_workspace(pool, workspace_key, &combined, MAX_RETRIEVED_SOURCES)
-                .await
-                .unwrap_or_default();
-        }
+    let mut sources = select_and_merge_candidates(
+        candidate_map.into_values().collect(),
+        MAX_RETRIEVED_SOURCES,
+        MAX_CONTEXT_CHARS,
+    );
 
-        for hit in hits {
-            // Pull a richer excerpt from workspace_files.content when available.
-            let rich_excerpt = sqlx::query(
-                "SELECT content FROM workspace_files WHERE workspace = $1 AND path = $2 LIMIT 1",
-            )
-            .bind(workspace_key)
-            .bind(&hit.path)
-            .fetch_optional(pool)
+    // Fallback to filename/file-level FTS search if chunk retrieval returned nothing.
+    if sources.is_empty() {
+        let hits = search::search_workspace(pool, workspace_key, question, MAX_RETRIEVED_SOURCES)
             .await
-            .ok()
-            .flatten()
-            .and_then(|row| row.try_get::<Option<String>, _>("content").ok().flatten())
-            .filter(|c| !c.trim().is_empty())
-            .map(|c| {
-                let hit_clean = clean_excerpt(&hit.excerpt, 400);
-                let head = clean_excerpt(&c, MAX_EXCERPT_CHARS);
-                if hit_clean.is_empty() || head.contains(&hit_clean) {
-                    head
-                } else {
-                    format!("{hit_clean}\n\n{head}")
-                }
-            })
-            .unwrap_or_else(|| clean_excerpt(&hit.excerpt, MAX_EXCERPT_CHARS));
-
+            .unwrap_or_default();
+        for hit in hits {
             let match_type = match hit.match_type {
-                search::MatchType::Content => "content",
+                search::MatchType::Content => "lexical",
                 search::MatchType::Filename => "filename",
-                search::MatchType::Both => "both",
+                search::MatchType::Both => "lexical",
             }
             .to_string();
-
             sources.push(ChatSource {
                 path: hit.path,
                 name: hit.name,
-                excerpt: rich_excerpt,
+                excerpt: clean_excerpt(&hit.excerpt, MAX_EXCERPT_CHARS),
+                heading: String::new(),
                 match_type,
             });
         }
     }
+
+    let retrieval_mode = if sources.is_empty() {
+        "empty"
+    } else if used_semantic {
+        "hybrid"
+    } else {
+        "lexical"
+    }
+    .to_string();
 
     ChatRetrievalResult {
         sources,
         manifest,
         total_files,
         overview_requested,
+        retrieval_mode,
+        embedding_model,
         retrieval_ms: started.elapsed().as_millis() as u64,
     }
 }
@@ -195,8 +1186,12 @@ pub fn build_chat_system_prompt(
     );
 
     if let (Some(folder_name), Some(ret)) = (workspace_name, retrieval) {
+        let mode_label = match ret.embedding_model.as_deref() {
+            Some(m) if ret.retrieval_mode == "hybrid" => format!("hybrid via {m}"),
+            _ => ret.retrieval_mode.clone(),
+        };
         prompt.push_str(&format!(
-            "\n## Attached Folder Context: `{folder_name}` ({} indexed files)\n",
+            "\n## Attached Folder Context: `{folder_name}` ({} indexed files, retrieval: {mode_label})\n",
             ret.total_files
         ));
 
@@ -227,13 +1222,24 @@ pub fn build_chat_system_prompt(
         } else {
             prompt.push_str("\n### Retrieved File Excerpts\n");
             for (idx, src) in ret.sources.iter().enumerate() {
-                prompt.push_str(&format!(
-                    "\n[Source {}: `{}` ({})]\n{}\n",
-                    idx + 1,
-                    src.path,
-                    src.match_type,
-                    src.excerpt
-                ));
+                if src.heading.is_empty() {
+                    prompt.push_str(&format!(
+                        "\n[Source {}: `{}` ({})]\n{}\n",
+                        idx + 1,
+                        src.path,
+                        src.match_type,
+                        src.excerpt
+                    ));
+                } else {
+                    prompt.push_str(&format!(
+                        "\n[Source {}: `{}` — {} ({})]\n{}\n",
+                        idx + 1,
+                        src.path,
+                        src.heading,
+                        src.match_type,
+                        src.excerpt
+                    ));
+                }
             }
         }
     }
@@ -555,5 +1561,63 @@ mod tests {
     fn unit_converter_handles_temperature_and_length() {
         assert!((convert_units(100.0, "c", "f").unwrap() - 212.0).abs() < 1e-9);
         assert!((convert_units(1.0, "km", "m").unwrap() - 1000.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn chunk_document_preserves_headings_and_splits_long_text() {
+        let long_para = "word ".repeat(300);
+        let doc = format!("# Intro\n\n{long_para}\n\n## Architecture\n\n{long_para}");
+        let chunks = chunk_document(&doc);
+        assert!(chunks.len() >= 2);
+        assert_eq!(chunks[0].heading, "Intro");
+        assert!(chunks.iter().any(|c| c.heading == "Architecture"));
+    }
+
+    #[test]
+    fn pick_best_embedding_model_prefers_dedicated_embedders() {
+        let models = vec![
+            "llama3.2:latest".to_string(),
+            "all-minilm:latest".to_string(),
+            "nomic-embed-text:latest".to_string(),
+        ];
+        assert_eq!(
+            pick_best_embedding_model(&models).as_deref(),
+            Some("nomic-embed-text:latest")
+        );
+        assert_eq!(
+            pick_best_embedding_model(&["llama3.2:latest".to_string()]),
+            None
+        );
+    }
+
+    #[test]
+    fn select_and_merge_candidates_merges_adjacent_chunks_and_marks_hybrid() {
+        let candidates = vec![
+            ChunkCandidate {
+                file_name: "notes.md".into(),
+                file_path: "notes.md".into(),
+                chunk_index: 0,
+                heading: "Overview".into(),
+                content: "First chunk of notes.".into(),
+                rrf_score: 0.03,
+                has_lexical: true,
+                has_semantic: false,
+            },
+            ChunkCandidate {
+                file_name: "notes.md".into(),
+                file_path: "notes.md".into(),
+                chunk_index: 1,
+                heading: "Overview".into(),
+                content: "Second chunk of notes.".into(),
+                rrf_score: 0.02,
+                has_lexical: false,
+                has_semantic: true,
+            },
+        ];
+        let sources = select_and_merge_candidates(candidates, 8, 14_000);
+        assert_eq!(sources.len(), 1);
+        assert_eq!(sources[0].match_type, "hybrid");
+        assert!(sources[0].excerpt.contains("First chunk"));
+        assert!(sources[0].excerpt.contains("Second chunk"));
     }
 }

@@ -6,6 +6,15 @@ All notable changes and features in **ORBIT** are documented in this file.
 
 ---
 
+## v0.2.3
+
+### Highlights
+- **Hybrid RAG in Chat Mode (Embeddings + FTS5)**: Restored hybrid semantic + lexical retrieval for attached folders in Chat mode. ORBIT now auto-detects installed local Ollama embedding models (`nomic-embed`, `qwen3-embedding`, `bge-m3`, `mxbai-embed`, `snowflake-arctic-embed`, `embeddinggemma`, `all-minilm`, `granite-embedding`), caches L2-normalized chunk vectors in SQLite (`chat_chunk_embeddings`), and fuses vector cosine similarity with FTS5 BM25 via Reciprocal Rank Fusion (`RRF_K = 60`).
+- **Heading-Aware Chunking & Incremental Sync**: Folder files are split into ~1,000-character overlapping chunks that preserve Markdown section headings (`chat_file_chunks` / `chat_file_chunks_fts`), tracked by a 64-bit FNV-1a content signature so unchanged files are never re-chunked or re-embedded.
+- **Adjacent-Chunk Merging & Full-Context Mode**: Adjacent retrieved chunks from the same file are merged into continuous passages, and small folders (`<= 8` readable files and `<= 16,000` characters) automatically switch to `full-context` mode for complete recall. Gracefully falls back to lexical FTS5 when Ollama is offline or no embedding model is installed.
+
+---
+
 ## v0.2.2
 
 ### Highlights

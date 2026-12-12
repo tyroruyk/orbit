@@ -26,7 +26,7 @@ Created by Avishek Dutta ·
  
 </div>
  
-> **Status: v0.2.2.** ORBIT is streamlined around a single, fast
+> **Status: v0.2.3.** ORBIT is streamlined around a single, fast
 > **Agent Harness & Private Workspace** — a unified WAL-tuned Rust core, a pinned
 > **Default Workspace** (`~/.orbit/workspace`), a decomposed 60fps UI, an incremental
 > Tree-Sitter Code Graph, and full-text **workspace search** that reads inside your

@@ -426,7 +426,7 @@ export default function SettingsPage({
 
           {/* Quiet Footer */}
           <footer className="settings-footer">
-            <span>ORBIT Harness · v0.2.2 · Local-first private workspace</span>
+            <span>ORBIT Harness · v0.2.3 · Local-first private workspace</span>
             <button
               type="button"
               className="settings-link-btn"
