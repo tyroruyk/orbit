@@ -1704,11 +1704,39 @@ kbd {
 .msg-assistant-actions {
   display: flex;
   align-items: center;
-  gap: 4px;
+  gap: 8px;
   margin-top: 2px;
   margin-bottom: 10px;
-  opacity: 0.55;
+  opacity: 0.65;
   transition: opacity 0.14s;
+}
+
+.msg-assistant-actions-live {
+  opacity: 0.85;
+}
+
+.msg-work-duration {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 1px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--bg-2);
+  color: var(--text-2);
+  font-size: 10.5px;
+  line-height: 1.6;
+  letter-spacing: 0.01em;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  cursor: default;
+  user-select: none;
+}
+
+.msg-work-duration.is-live {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--text-1);
 }
 
 /* Retrieved folder source citations under a Chat mode answer. */

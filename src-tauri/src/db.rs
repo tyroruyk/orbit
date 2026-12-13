@@ -155,6 +155,7 @@ pub async fn ensure_schema(pool: &SqlitePool) -> Result<(), String> {
             content TEXT NOT NULL DEFAULT '',
             tool_calls TEXT,
             model TEXT,
+            duration_ms INTEGER,
             created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
         )",
         "CREATE TABLE IF NOT EXISTS agent_project_memory (
@@ -180,6 +181,17 @@ pub async fn ensure_schema(pool: &SqlitePool) -> Result<(), String> {
             created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
             updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
             UNIQUE(workspace, lesson)
+        )",
+        "CREATE TABLE IF NOT EXISTS agent_todos (
+            id TEXT PRIMARY KEY,
+            session_id TEXT NOT NULL,
+            workspace TEXT NOT NULL DEFAULT '',
+            title TEXT NOT NULL,
+            description TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL DEFAULT 'pending',
+            priority INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
         )",
     ];
 
@@ -245,6 +257,13 @@ async fn add_missing_columns(pool: &SqlitePool) -> Result<(), String> {
             .map_err(|error| format!("Could not add agent_messages.model: {error}"))?;
     }
 
+    if !agent_messages_has_duration_ms(pool).await? {
+        sqlx::query("ALTER TABLE agent_messages ADD COLUMN duration_ms INTEGER")
+            .execute(pool)
+            .await
+            .map_err(|error| format!("Could not add agent_messages.duration_ms: {error}"))?;
+    }
+
     // Which mode a session belongs to. Chat and Code each remember their own
     // folder and their own conversation, so a session has to say which list it
     // belongs in — a chat can hold a workspace too, so the workspace alone
@@ -293,6 +312,13 @@ async fn agent_messages_has_model(pool: &SqlitePool) -> Result<bool, String> {
         .await?
         .iter()
         .any(|column| column == "model"))
+}
+
+async fn agent_messages_has_duration_ms(pool: &SqlitePool) -> Result<bool, String> {
+    Ok(agent_messages_columns(pool)
+        .await?
+        .iter()
+        .any(|column| column == "duration_ms"))
 }
 
 /// The columns of the `agent_sessions` table, as they exist right now.
@@ -822,4 +848,260 @@ mod tests {
         assert_eq!(list.len(), 1);
         assert!(list[0].is_default);
     }
+
+    #[tokio::test]
+    async fn todos_crud_and_clear_completed_work() {
+        let temp = tempfile::tempdir().unwrap();
+        let pool = init_pool(&temp.path().join("orbit.db")).await.unwrap();
+
+        let t1 = create_todo(&pool, "sess-1", "/tmp/ws", "First task", Some("Details"), Some(1))
+            .await
+            .unwrap();
+        let t2 = create_todo(&pool, "sess-1", "/tmp/ws", "Second task", None, Some(2))
+            .await
+            .unwrap();
+
+        let list = list_todos(&pool, "sess-1").await.unwrap();
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].title, "Second task"); // higher priority first
+
+        let updated = update_todo(&pool, &t1.id, None, None, Some("done"), None)
+            .await
+            .unwrap();
+        assert_eq!(updated.status, "done");
+
+        let cleared = clear_completed_todos(&pool, "sess-1").await.unwrap();
+        assert_eq!(cleared, 1);
+
+        let remaining = list_todos(&pool, "sess-1").await.unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, t2.id);
+
+        delete_todo(&pool, &t2.id).await.unwrap();
+        assert!(list_todos(&pool, "sess-1").await.unwrap().is_empty());
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TodoItem {
+    pub id: String,
+    pub session_id: String,
+    pub workspace: String,
+    pub title: String,
+    pub description: String,
+    pub status: String,
+    pub priority: i64,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+fn todo_from_row(row: &sqlx::sqlite::SqliteRow) -> TodoItem {
+    use sqlx::Row;
+    TodoItem {
+        id: row.get("id"),
+        session_id: row.get("session_id"),
+        workspace: row.get("workspace"),
+        title: row.get("title"),
+        description: row.get("description"),
+        status: row.get("status"),
+        priority: row.get("priority"),
+        created_at: row.get("created_at"),
+        updated_at: row.get("updated_at"),
+    }
+}
+
+fn next_todo_id() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!("todo-{nanos}-{seq}")
+}
+
+const VALID_TODO_STATUSES: &[&str] = &["pending", "in_progress", "done", "blocked", "skipped"];
+
+fn normalize_todo_status(status: &str) -> Result<&'static str, String> {
+    let trimmed = status.trim().to_ascii_lowercase();
+    VALID_TODO_STATUSES
+        .iter()
+        .copied()
+        .find(|allowed| *allowed == trimmed)
+        .ok_or_else(|| {
+            format!(
+                "Invalid todo status '{}'. Expected one of: {}",
+                status,
+                VALID_TODO_STATUSES.join(", ")
+            )
+        })
+}
+
+pub async fn list_todos(pool: &SqlitePool, session_id: &str) -> Result<Vec<TodoItem>, String> {
+    let rows = sqlx::query(
+        "SELECT id, session_id, workspace, title, description, status, priority, created_at, updated_at
+         FROM agent_todos
+         WHERE session_id = ?
+         ORDER BY
+           CASE status
+             WHEN 'in_progress' THEN 0
+             WHEN 'pending' THEN 1
+             WHEN 'blocked' THEN 2
+             WHEN 'done' THEN 3
+             ELSE 4
+           END,
+           priority DESC,
+           created_at ASC",
+    )
+    .bind(session_id)
+    .fetch_all(pool)
+    .await
+    .map_err(|error| format!("Failed to list todos: {error}"))?;
+    Ok(rows.iter().map(todo_from_row).collect())
+}
+
+pub async fn create_todo(
+    pool: &SqlitePool,
+    session_id: &str,
+    workspace: &str,
+    title: &str,
+    description: Option<&str>,
+    priority: Option<i64>,
+) -> Result<TodoItem, String> {
+    let clean_title = title.trim();
+    if clean_title.is_empty() {
+        return Err("Todo title cannot be empty".to_string());
+    }
+    let id = next_todo_id();
+    let desc = description.unwrap_or("").trim();
+    let prio = priority.unwrap_or(0);
+
+    sqlx::query(
+        "INSERT INTO agent_todos (id, session_id, workspace, title, description, status, priority)
+         VALUES (?, ?, ?, ?, ?, 'pending', ?)",
+    )
+    .bind(&id)
+    .bind(session_id)
+    .bind(workspace)
+    .bind(clean_title)
+    .bind(desc)
+    .bind(prio)
+    .execute(pool)
+    .await
+    .map_err(|error| format!("Failed to create todo: {error}"))?;
+
+    let row = sqlx::query(
+        "SELECT id, session_id, workspace, title, description, status, priority, created_at, updated_at
+         FROM agent_todos WHERE id = ?",
+    )
+    .bind(&id)
+    .fetch_one(pool)
+    .await
+    .map_err(|error| format!("Failed to fetch created todo: {error}"))?;
+    Ok(todo_from_row(&row))
+}
+
+pub async fn update_todo(
+    pool: &SqlitePool,
+    id: &str,
+    title: Option<&str>,
+    description: Option<&str>,
+    status: Option<&str>,
+    priority: Option<i64>,
+) -> Result<TodoItem, String> {
+    let existing_row = sqlx::query(
+        "SELECT id, session_id, workspace, title, description, status, priority, created_at, updated_at
+         FROM agent_todos WHERE id = ?",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|error| format!("Failed to load todo: {error}"))?
+    .ok_or_else(|| format!("Todo '{id}' not found"))?;
+    let existing = todo_from_row(&existing_row);
+
+    let next_title = title
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .unwrap_or(existing.title);
+    let next_desc = description
+        .map(|value| value.trim().to_string())
+        .unwrap_or(existing.description);
+    let next_status = match status {
+        Some(value) => normalize_todo_status(value)?.to_string(),
+        None => existing.status,
+    };
+    let next_priority = priority.unwrap_or(existing.priority);
+
+    sqlx::query(
+        "UPDATE agent_todos
+         SET title = ?, description = ?, status = ?, priority = ?, updated_at = CURRENT_TIMESTAMP
+         WHERE id = ?",
+    )
+    .bind(&next_title)
+    .bind(&next_desc)
+    .bind(&next_status)
+    .bind(next_priority)
+    .bind(id)
+    .execute(pool)
+    .await
+    .map_err(|error| format!("Failed to update todo: {error}"))?;
+
+    let row = sqlx::query(
+        "SELECT id, session_id, workspace, title, description, status, priority, created_at, updated_at
+         FROM agent_todos WHERE id = ?",
+    )
+    .bind(id)
+    .fetch_one(pool)
+    .await
+    .map_err(|error| format!("Failed to fetch updated todo: {error}"))?;
+    Ok(todo_from_row(&row))
+}
+
+pub async fn delete_todo(pool: &SqlitePool, id: &str) -> Result<(), String> {
+    sqlx::query("DELETE FROM agent_todos WHERE id = ?")
+        .bind(id)
+        .execute(pool)
+        .await
+        .map_err(|error| format!("Failed to delete todo: {error}"))?;
+    Ok(())
+}
+
+pub async fn clear_completed_todos(pool: &SqlitePool, session_id: &str) -> Result<u64, String> {
+    let result = sqlx::query(
+        "DELETE FROM agent_todos WHERE session_id = ? AND status IN ('done', 'skipped')",
+    )
+    .bind(session_id)
+    .execute(pool)
+    .await
+    .map_err(|error| format!("Failed to clear completed todos: {error}"))?;
+    Ok(result.rows_affected())
+}
+
+pub async fn format_todos_for_prompt(pool: &SqlitePool, session_id: &str) -> Result<String, String> {
+    let todos = list_todos(pool, session_id).await?;
+    if todos.is_empty() {
+        return Ok(String::new());
+    }
+    let mut lines = vec!["Current session todos:".to_string()];
+    for todo in todos {
+        let marker = match todo.status.as_str() {
+            "in_progress" => "[IN_PROGRESS]",
+            "done" => "[DONE]",
+            "blocked" => "[BLOCKED]",
+            "skipped" => "[SKIPPED]",
+            _ => "[PENDING]",
+        };
+        if todo.description.is_empty() {
+            lines.push(format!("- {marker} ({}) {}", todo.id, todo.title));
+        } else {
+            lines.push(format!(
+                "- {marker} ({}) {} — {}",
+                todo.id, todo.title, todo.description
+            ));
+        }
+    }
+    Ok(lines.join("\n"))
 }

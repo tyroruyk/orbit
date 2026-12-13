@@ -42,6 +42,7 @@ use workspace::Workspace as AgentWorkspace;
 
 /// Maximum number of tool rounds in a single agent turn.
 pub const MAX_AGENT_TOOL_ROUNDS: usize = 25;
+pub const MAX_AUTOPILOT_TOOL_ROUNDS: usize = 500;
 /// Maximum number of tool calls executed per round.
 pub const MAX_AGENT_TOOL_CALLS_PER_ROUND: usize = 8;
 
@@ -722,11 +723,17 @@ pub async fn run_agent_turn(
         pool,
     };
 
+    let round_budget = if command_mode == CommandMode::Autopilot {
+        MAX_AUTOPILOT_TOOL_ROUNDS
+    } else {
+        MAX_AGENT_TOOL_ROUNDS
+    };
+
     run_loop(
         &context,
         conversation,
         tool_definitions,
-        MAX_AGENT_TOOL_ROUNDS,
+        round_budget,
         &mut loop_state,
     )
     .await?;
@@ -1067,6 +1074,8 @@ async fn run_loop_inner<'a>(
 
     let mut hit_round_limit = false;
     let initial_git_diff = capture_git_diff_by_file(context.workspace.root());
+    let mut last_tool_sig: Option<String> = None;
+    let mut repeat_tool_count: usize = 0;
 
     for round in 0..max_rounds {
         // The user asked to stop: stop before doing any more work.
@@ -1086,7 +1095,10 @@ async fn run_loop_inner<'a>(
             &mut auto_compact_state,
             round,
             context_limit,
-        );
+            context.pool,
+            &context.session_id,
+        )
+        .await;
 
         let meter_snapshot = turn_meter.snapshot(round, &conversation, loop_state.tool_calls.len());
         let _ = context.on_event.send(AgentEvent::MeterUpdate {
@@ -1114,37 +1126,60 @@ async fn run_loop_inner<'a>(
         let mut round_content = String::new();
         let mut round_tool_calls: Vec<crate::providers::ToolCall> = Vec::new();
 
-        let mut sink = CallbackSink(|chunk: StreamChunk| match chunk {
-            StreamChunk::Content(text) => {
-                if round_content.is_empty() && needs_round_separator(&loop_state.content, &text) {
-                    loop_state.content.push(' ');
-                    let _ = context.on_event.send(AgentEvent::Content {
-                        text: " ".to_string(),
-                    });
-                }
-                loop_state.content.push_str(&text);
-                round_content.push_str(&text);
-                let _ = context.on_event.send(AgentEvent::Content { text });
-            }
-            StreamChunk::Thinking(text) => {
-                loop_state.thinking.push_str(&text);
-                let _ = context.on_event.send(AgentEvent::Thinking { text });
-            }
-            StreamChunk::ToolCall(call) => round_tool_calls.push(call),
-        });
+        let mut attempt = 0u32;
+        loop {
+            let call_res = {
+                let mut sink = CallbackSink(|chunk: StreamChunk| match chunk {
+                    StreamChunk::Content(text) => {
+                        if round_content.is_empty()
+                            && needs_round_separator(&loop_state.content, &text)
+                        {
+                            loop_state.content.push(' ');
+                            let _ = context.on_event.send(AgentEvent::Content {
+                                text: " ".to_string(),
+                            });
+                        }
+                        loop_state.content.push_str(&text);
+                        round_content.push_str(&text);
+                        let _ = context.on_event.send(AgentEvent::Content { text });
+                    }
+                    StreamChunk::Thinking(text) => {
+                        loop_state.thinking.push_str(&text);
+                        let _ = context.on_event.send(AgentEvent::Thinking { text });
+                    }
+                    StreamChunk::ToolCall(call) => round_tool_calls.push(call),
+                });
 
-        if let Some(token) = context.cancelled {
-            tokio::select! {
-                biased;
-                _ = token.cancelled() => {
-                    break;
+                if let Some(token) = context.cancelled {
+                    tokio::select! {
+                        biased;
+                        _ = token.cancelled() => {
+                            break;
+                        }
+                        res = context.provider.chat_stream(request.clone(), &mut sink) => res
+                    }
+                } else {
+                    context.provider.chat_stream(request.clone(), &mut sink).await
                 }
-                res = context.provider.chat_stream(request, &mut sink) => {
-                    res?;
+            };
+
+            match call_res {
+                Ok(()) => break,
+                Err(err)
+                    if attempt < 3
+                        && round_content.is_empty()
+                        && round_tool_calls.is_empty()
+                        && is_transient_provider_error(&err) =>
+                {
+                    attempt += 1;
+                    let delay_secs = 2u64.pow(attempt);
+                    tokio::time::sleep(std::time::Duration::from_secs(delay_secs)).await;
+                    if is_cancelled(context.cancelled) {
+                        break;
+                    }
                 }
+                Err(err) => return Err(err),
             }
-        } else {
-            context.provider.chat_stream(request, &mut sink).await?;
         }
 
         if is_cancelled(context.cancelled) {
@@ -1153,6 +1188,26 @@ async fn run_loop_inner<'a>(
 
         if round_tool_calls.is_empty() || !attach_tools {
             break;
+        }
+
+        if round_tool_calls.len() == 1 {
+            let sig = format!("{}:{}", round_tool_calls[0].name, round_tool_calls[0].arguments);
+            if last_tool_sig.as_deref() == Some(sig.as_str()) {
+                repeat_tool_count += 1;
+            } else {
+                last_tool_sig = Some(sig);
+                repeat_tool_count = 1;
+            }
+            if repeat_tool_count >= 3 {
+                conversation.push(json!({
+                    "role": "system",
+                    "content": "You have repeated the exact same tool call 3 times in a row. Stop repeating it: try a different approach, or update the current todo status to 'blocked' with todo_update and move on."
+                }));
+                repeat_tool_count = 0;
+            }
+        } else {
+            last_tool_sig = None;
+            repeat_tool_count = 0;
         }
 
         if round + 1 == max_rounds {
@@ -1320,7 +1375,10 @@ async fn run_loop_inner<'a>(
             &mut auto_compact_state,
             round,
             context_limit,
-        );
+            context.pool,
+            &context.session_id,
+        )
+        .await;
     }
 
     if loop_state
@@ -1342,6 +1400,19 @@ async fn run_loop_inner<'a>(
     Ok(())
 }
 
+fn is_transient_provider_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("429")
+        || lower.contains("rate limit")
+        || lower.contains("too many requests")
+        || lower.contains("timeout")
+        || lower.contains("timed out")
+        || lower.contains("502")
+        || lower.contains("503")
+        || lower.contains("504")
+        || lower.contains("connection reset")
+}
+
 /// Compact the conversation when it is over the workspace's threshold.
 ///
 /// The compaction is announced to the frontend as a synthetic `manage_context`
@@ -1351,7 +1422,7 @@ async fn run_loop_inner<'a>(
 /// vector is persisted to the transcript, and the card would then reappear on
 /// every reload, attached to a turn that happened minutes ago. It behaves
 /// like a transient status instead.
-fn compact_if_over_threshold(
+async fn compact_if_over_threshold(
     on_event: &Channel<AgentEvent>,
     agent_scope: &str,
     policy: &autocompact::AutoCompactPolicy,
@@ -1360,6 +1431,8 @@ fn compact_if_over_threshold(
     state: &mut autocompact::AutoCompactState,
     round: usize,
     context_limit: usize,
+    pool: Option<&SqlitePool>,
+    session_id: &str,
 ) {
     let outcome = autocompact::try_auto_compact(conversation, pins, policy, state, context_limit);
 
@@ -1371,6 +1444,17 @@ fn compact_if_over_threshold(
     else {
         return;
     };
+
+    if let Some(pool) = pool {
+        if let Ok(todo_summary) = crate::db::format_todos_for_prompt(pool, session_id).await {
+            if !todo_summary.is_empty() {
+                conversation.push(json!({
+                    "role": "system",
+                    "content": todo_summary,
+                }));
+            }
+        }
+    }
 
     let trace = autocompact::auto_compact_trace(
         agent_scope,
@@ -1616,6 +1700,8 @@ async fn run_tool_call(
                 }
                 None => Err("Workspace search is not available in this session.".to_string()),
             }
+        } else if matches!(call.name.as_str(), "todo_list" | "todo_add" | "todo_update") {
+            run_todo_tool(context, &call.name, &call.arguments).await
         } else {
             tools::execute_tool(
                 context.workspace,
@@ -1678,6 +1764,76 @@ fn tools_for_agent(definition: &subagents::AgentDefinition) -> Vec<Value> {
 /// The subagent gets its own conversation, its own tool allowlist, and a
 /// discarded event channel. Nothing it does reaches the UI or the main
 /// transcript except the final text it produces.
+/// Run one of the persistent session todo tools (`todo_list`, `todo_add`, `todo_update`).
+async fn run_todo_tool(
+    context: &LoopContext<'_>,
+    name: &str,
+    arguments: &Value,
+) -> Result<tools::ToolOutcome, String> {
+    let pool = context
+        .pool
+        .ok_or_else(|| "Todo storage is not available in this session.".to_string())?;
+    let session_id = context.session_id.as_str();
+    let workspace_key = context.workspace.display_root();
+
+    match name {
+        "todo_list" => {
+            let todos = crate::db::list_todos(pool, session_id).await?;
+            let count = todos.len();
+            let content = if todos.is_empty() {
+                "No todos in this session yet.".to_string()
+            } else {
+                serde_json::to_string_pretty(&todos)
+                    .unwrap_or_else(|_| format!("{count} todos"))
+            };
+            Ok(tools::ToolOutcome {
+                content_for_model: content,
+                ui_result: format!("{count} todo(s)"),
+            })
+        }
+        "todo_add" => {
+            let title = arguments
+                .get("title")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "Missing required 'title' argument.".to_string())?;
+            let description = arguments.get("description").and_then(|v| v.as_str());
+            let priority = arguments.get("priority").and_then(|v| v.as_i64());
+            let item = crate::db::create_todo(
+                pool,
+                session_id,
+                &workspace_key,
+                title,
+                description,
+                priority,
+            )
+            .await?;
+            Ok(tools::ToolOutcome {
+                content_for_model: serde_json::to_string_pretty(&item)
+                    .unwrap_or_else(|_| format!("Created todo {}", item.id)),
+                ui_result: format!("Added: {}", item.title),
+            })
+        }
+        "todo_update" => {
+            let id = arguments
+                .get("id")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "Missing required 'id' argument.".to_string())?;
+            let title = arguments.get("title").and_then(|v| v.as_str());
+            let description = arguments.get("description").and_then(|v| v.as_str());
+            let status = arguments.get("status").and_then(|v| v.as_str());
+            let priority = arguments.get("priority").and_then(|v| v.as_i64());
+            let item =
+                crate::db::update_todo(pool, id, title, description, status, priority).await?;
+            Ok(tools::ToolOutcome {
+                content_for_model: serde_json::to_string_pretty(&item)
+                    .unwrap_or_else(|_| format!("Updated todo {}", item.id)),
+                ui_result: format!("{} -> {}", item.title, item.status),
+            })
+        }
+        _ => Err(format!("Unknown todo tool '{name}'.")),
+    }
+}
+
 async fn run_delegate(
     context: &LoopContext<'_>,
     arguments: &Value,
@@ -1987,7 +2143,7 @@ mod tests {
         let mut state = autocompact::AutoCompactState::default();
         let mut conversation = conversation_for_compaction();
 
-        compact_if_over_threshold(
+        tokio::runtime::Runtime::new().unwrap().block_on(compact_if_over_threshold(
             &channel,
             "main",
             &policy,
@@ -1996,7 +2152,9 @@ mod tests {
             &mut state,
             2,
             500,
-        );
+            None,
+            "test-session",
+        ));
 
         // The conversation shrank.
         assert!(conversation.len() < 6);
@@ -2032,7 +2190,7 @@ mod tests {
         let mut conversation = conversation_for_compaction();
         let before = conversation.len();
 
-        compact_if_over_threshold(
+        tokio::runtime::Runtime::new().unwrap().block_on(compact_if_over_threshold(
             &channel,
             "main",
             &policy,
@@ -2041,7 +2199,9 @@ mod tests {
             &mut state,
             0,
             1_000_000,
-        );
+            None,
+            "test-session",
+        ));
 
         assert_eq!(conversation.len(), before);
         assert_eq!(state.compactions, 0);
@@ -2061,7 +2221,7 @@ mod tests {
             ..autocompact::AutoCompactPolicy::default()
         };
 
-        compact_if_over_threshold(
+        tokio::runtime::Runtime::new().unwrap().block_on(compact_if_over_threshold(
             &channel,
             "main",
             &policy,
@@ -2070,7 +2230,9 @@ mod tests {
             &mut state,
             0,
             1,
-        );
+            None,
+            "test-session",
+        ));
 
         assert_eq!(conversation.len(), before);
         assert_eq!(state.compactions, 0);

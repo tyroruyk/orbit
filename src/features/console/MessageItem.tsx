@@ -1,4 +1,4 @@
-import { memo, useCallback, useMemo, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useState } from "react";
 import ReactMarkdown from "react-markdown";
 import rehypeKatex from "rehype-katex";
 import rehypeRaw from "rehype-raw";
@@ -393,6 +393,20 @@ type MessageItemProps = {
   sessionModel?: string | null;
 };
 
+function formatWorkingDuration(totalSeconds: number): string {
+  const clamped = Math.max(0, Math.floor(totalSeconds));
+  const hours = Math.floor(clamped / 3600);
+  const minutes = Math.floor((clamped % 3600) / 60);
+  const seconds = clamped % 60;
+  if (hours > 0) {
+    return `${hours}h ${minutes}m ${seconds}s`;
+  }
+  if (minutes > 0) {
+    return `${minutes}m ${seconds}s`;
+  }
+  return `${seconds}s`;
+}
+
 const MessageItem = memo(function MessageItem({
   message,
   isStreaming = false,
@@ -404,6 +418,28 @@ const MessageItem = memo(function MessageItem({
   sessionModel = null,
 }: MessageItemProps) {
   const [copied, setCopied] = useState(false);
+  const [liveSeconds, setLiveSeconds] = useState<number | null>(() =>
+    isStreaming
+      ? Math.max(0, Math.floor((Date.now() - (message.startedAt ?? Date.now())) / 1000))
+      : null
+  );
+
+  useEffect(() => {
+    if (!isStreaming) return;
+    const origin = message.startedAt ?? Date.now();
+    const tick = () => {
+      setLiveSeconds(Math.max(0, Math.floor((Date.now() - origin) / 1000)));
+    };
+    tick();
+    const timer = window.setInterval(tick, 250);
+    return () => window.clearInterval(timer);
+  }, [isStreaming, message.startedAt]);
+
+  const displaySeconds = isStreaming
+    ? liveSeconds ?? 0
+    : message.durationMs != null
+    ? Math.max(0, Math.round(message.durationMs / 1000))
+    : liveSeconds;
 
   const handleCopy = useCallback(async () => {
     try {
@@ -569,11 +605,16 @@ const MessageItem = memo(function MessageItem({
 
       {fileEdits.length > 0 && <EditedFilesBlock edits={fileEdits} />}
 
-      {hasContent && (
-        <div className="msg-assistant-actions">
+      {(hasContent || isStreaming) && !message.isError && (
+        <div
+          className={`msg-assistant-actions ${
+            isStreaming ? "msg-assistant-actions-live" : ""
+          }`}
+        >
           <button
             type="button"
             className="msg-action-btn"
+            disabled={!hasContent}
             onClick={() => void handleCopy()}
             title="Copy answer"
             aria-label="Copy answer"
@@ -581,6 +622,15 @@ const MessageItem = memo(function MessageItem({
             {copied ? <Check size={12} /> : <Copy size={12} />}
             <span>{copied ? "Copied" : "Copy"}</span>
           </button>
+
+          {displaySeconds !== null && (
+            <span
+              className={`msg-work-duration ${isStreaming ? "is-live" : ""}`}
+            >
+              {isStreaming ? "Working for" : "Worked for"}{" "}
+              {formatWorkingDuration(displaySeconds)}
+            </span>
+          )}
 
           {modelLabel && (
             <span className="msg-model-badge" title={formatModelTitle(model)}>

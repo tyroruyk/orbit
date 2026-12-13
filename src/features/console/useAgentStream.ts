@@ -43,6 +43,7 @@ type UseAgentStreamResult = {
   thinkingRef: React.MutableRefObject<string>;
   toolsRef: React.MutableRefObject<ToolExecutionTrace[]>;
   sourcesRef: React.MutableRefObject<ChatSource[]>;
+  startedAtRef: React.MutableRefObject<number>;
   /** Clear the tail and stop any pending flush. */
   endTurn: () => void;
   /**
@@ -74,6 +75,7 @@ export function useAgentStream(options: UseAgentStreamOptions = {}): UseAgentStr
   const thinkingRef = useRef("");
   const toolsRef = useRef<ToolExecutionTrace[]>([]);
   const sourcesRef = useRef<ChatSource[]>([]);
+  const startedAtRef = useRef<number>(Date.now());
   const frameRef = useRef<number | null>(null);
   const onTailRef = useRef(onTail);
 
@@ -91,6 +93,7 @@ export function useAgentStream(options: UseAgentStreamOptions = {}): UseAgentStr
       thinking: thinkingRef.current,
       toolCalls: toolsRef.current.length > 0 ? [...toolsRef.current] : undefined,
       sources: sourcesRef.current.length > 0 ? [...sourcesRef.current] : undefined,
+      startedAt: startedAtRef.current,
       streaming: true,
     };
     setStreamingMsg(tail);
@@ -117,6 +120,7 @@ export function useAgentStream(options: UseAgentStreamOptions = {}): UseAgentStr
     thinkingRef.current = "";
     toolsRef.current = [];
     sourcesRef.current = [];
+    startedAtRef.current = Date.now();
     if (frameRef.current !== null) {
       window.cancelAnimationFrame(frameRef.current);
       frameRef.current = null;
@@ -125,6 +129,7 @@ export function useAgentStream(options: UseAgentStreamOptions = {}): UseAgentStr
       id: TAIL_ID,
       role: "assistant",
       content: "",
+      startedAt: startedAtRef.current,
       streaming: true,
     };
     setStreamingMsg(tail);
@@ -182,6 +187,7 @@ export function useAgentStream(options: UseAgentStreamOptions = {}): UseAgentStr
     thinkingRef.current = tail.thinking ?? "";
     toolsRef.current = tail.toolCalls ? [...tail.toolCalls] : [];
     sourcesRef.current = tail.sources ? [...tail.sources] : [];
+    startedAtRef.current = tail.startedAt ?? Date.now();
     setStreamingMsg(tail);
   }, []);
 
@@ -196,6 +202,7 @@ export function useAgentStream(options: UseAgentStreamOptions = {}): UseAgentStr
     thinkingRef,
     toolsRef,
     sourcesRef,
+    startedAtRef,
     endTurn,
     restoreTail,
   };

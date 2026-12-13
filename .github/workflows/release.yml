@@ -21,6 +21,8 @@ jobs:
   verify:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
+    outputs:
+      release_body: ${{ steps.release_notes.outputs.body }}
     steps:
       - name: Check out repository
         uses: actions/checkout@v7
@@ -72,6 +74,43 @@ jobs:
 
       - name: Run Rust tests
         run: cargo test --locked --manifest-path src-tauri/Cargo.toml
+
+      - name: Extract release notes
+        id: release_notes
+        run: |
+          node - <<'EOF'
+          const fs = require('fs');
+
+          const tag = process.env.RELEASE_TAG;
+          const fallback = [
+            'Chat requires a separate Ollama installation.',
+            'OCR requires Tesseract, and scanned-PDF OCR also requires Poppler.',
+            'See the README for setup details.',
+          ].join('\n');
+
+          let body = fallback;
+          if (fs.existsSync('RELEASES.md')) {
+            const lines = fs.readFileSync('RELEASES.md', 'utf8').split(/\r?\n/);
+            const heading = `## ${tag}`;
+            const start = lines.findIndex((line) => line.trim() === heading);
+            if (start !== -1) {
+              let end = lines.findIndex((line, i) => i > start && /^##\s+/.test(line));
+              if (end === -1) end = lines.length;
+              const section = lines.slice(start + 1, end);
+              while (section.length && section[0].trim() === '') section.shift();
+              while (
+                section.length &&
+                (section[section.length - 1].trim() === '' || section[section.length - 1].trim() === '---')
+              ) {
+                section.pop();
+              }
+              if (section.length) body = section.join('\n');
+            }
+          }
+
+          const delimiter = `RELEASE_BODY_${Date.now()}`;
+          fs.appendFileSync(process.env.GITHUB_OUTPUT, `body<<${delimiter}\n${body}\n${delimiter}\n`);
+          EOF
 
   bundle:
     needs: verify
@@ -145,10 +184,7 @@ jobs:
         with:
           tagName: ${{ env.RELEASE_TAG }}
           releaseName: ORBIT ${{ env.RELEASE_TAG }}
-          releaseBody: >-
-            Chat requires a separate Ollama installation.
-            OCR requires Tesseract, and scanned-PDF OCR also requires Poppler.
-            See the README for setup details.
+          releaseBody: ${{ needs.verify.outputs.release_body }}
           releaseDraft: false
           prerelease: false
           args: ${{ matrix.args }}

@@ -258,6 +258,7 @@ pub async fn agent_chat(
         None
     };
 
+    let turn_started = std::time::Instant::now();
     let turn_cancelled = cancelled.clone();
     let handle = tauri::async_runtime::spawn(async move {
         agent::run_agent_turn(
@@ -318,6 +319,7 @@ pub async fn agent_chat(
         } else {
             serde_json::to_value(&response.tool_calls).ok()
         };
+        let turn_duration_ms = turn_started.elapsed().as_millis() as i64;
         let _ = sessions::insert_message(
             &pool,
             session_id.trim(),
@@ -325,6 +327,7 @@ pub async fn agent_chat(
             &response.content,
             tool_calls.as_ref(),
             Some(&model),
+            Some(turn_duration_ms),
         )
         .await;
     }
@@ -729,6 +732,7 @@ pub async fn append_agent_message(
         &role,
         &content,
         tool_calls.as_ref(),
+        None,
         None,
     )
     .await

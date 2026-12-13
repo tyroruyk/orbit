@@ -13,10 +13,84 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use serde::Deserialize;
-use tauri::{Manager, RunEvent, State, WindowEvent};
+use tauri::{Emitter, Manager, RunEvent, State, WindowEvent};
 use tauri_plugin_opener::OpenerExt;
 
-use db::{DbState, HarnessStorageStats, WorkspaceEntry};
+use db::{DbState, HarnessStorageStats, TodoItem, WorkspaceEntry};
+
+#[tauri::command]
+async fn list_todos(db: State<'_, DbState>, session_id: String) -> Result<Vec<TodoItem>, String> {
+    db::list_todos(&db.pool, &session_id).await
+}
+
+#[tauri::command]
+async fn create_todo(
+    app: tauri::AppHandle,
+    db: State<'_, DbState>,
+    session_id: String,
+    workspace: String,
+    title: String,
+    description: Option<String>,
+    priority: Option<i64>,
+) -> Result<TodoItem, String> {
+    let item = db::create_todo(
+        &db.pool,
+        &session_id,
+        &workspace,
+        &title,
+        description.as_deref(),
+        priority,
+    )
+    .await?;
+    let _ = app.emit("todos:updated", &session_id);
+    Ok(item)
+}
+
+#[tauri::command]
+async fn update_todo(
+    app: tauri::AppHandle,
+    db: State<'_, DbState>,
+    id: String,
+    title: Option<String>,
+    description: Option<String>,
+    status: Option<String>,
+    priority: Option<i64>,
+) -> Result<TodoItem, String> {
+    let item = db::update_todo(
+        &db.pool,
+        &id,
+        title.as_deref(),
+        description.as_deref(),
+        status.as_deref(),
+        priority,
+    )
+    .await?;
+    let _ = app.emit("todos:updated", &item.session_id);
+    Ok(item)
+}
+
+#[tauri::command]
+async fn delete_todo(
+    app: tauri::AppHandle,
+    db: State<'_, DbState>,
+    session_id: String,
+    id: String,
+) -> Result<(), String> {
+    db::delete_todo(&db.pool, &id).await?;
+    let _ = app.emit("todos:updated", &session_id);
+    Ok(())
+}
+
+#[tauri::command]
+async fn clear_completed_todos(
+    app: tauri::AppHandle,
+    db: State<'_, DbState>,
+    session_id: String,
+) -> Result<u64, String> {
+    let count = db::clear_completed_todos(&db.pool, &session_id).await?;
+    let _ = app.emit("todos:updated", &session_id);
+    Ok(count)
+}
 
 const OLLAMA_TAGS_URL: &str = "http://127.0.0.1:11434/api/tags";
 
@@ -206,6 +280,11 @@ pub fn run() {
             get_storage_stats,
             compact_storage,
             clear_code_graph_cache,
+            list_todos,
+            create_todo,
+            update_todo,
+            delete_todo,
+            clear_completed_todos,
             agent::commands::build_agent_graph,
             agent::commands::agent_chat,
             agent::commands::resolve_agent_approval,

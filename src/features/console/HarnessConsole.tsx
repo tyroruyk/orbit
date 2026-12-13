@@ -89,6 +89,15 @@ type FileRestoreEntry = {
 
 let nextRequestId = 1;
 
+function parseSqliteTimestamp(value?: string | null): number | null {
+  if (!value) return null;
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  const iso = trimmed.includes("T") ? trimmed : `${trimmed.replace(" ", "T")}Z`;
+  const parsed = Date.parse(iso);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
 function storedToChat(msg: StoredAgentMessage): ChatMessage {
   return {
     id: `db_${msg.id}`,
@@ -102,7 +111,43 @@ function storedToChat(msg: StoredAgentMessage): ChatMessage {
     content: msg.content,
     toolCalls: msg.toolCalls ?? undefined,
     model: msg.model ?? undefined,
+    durationMs:
+      msg.durationMs != null && msg.durationMs >= 0
+        ? msg.durationMs
+        : undefined,
   };
+}
+
+function storedListToChat(
+  rows: StoredAgentMessage[],
+  cachedDurations?: Map<number, number>
+): ChatMessage[] {
+  let lastUserEpoch: number | null = null;
+  return rows.map((row) => {
+    const chat = storedToChat(row);
+    const rowEpoch = parseSqliteTimestamp(row.createdAt);
+    if (chat.role === "user") {
+      lastUserEpoch = rowEpoch;
+      return chat;
+    }
+    if (chat.role === "assistant" && chat.durationMs == null) {
+      const cached = cachedDurations?.get(row.id);
+      if (cached != null) {
+        chat.durationMs = cached;
+      } else {
+        const toolSum = (row.toolCalls ?? []).reduce(
+          (acc, t) => acc + (t.durationMs ?? 0),
+          0
+        );
+        if (lastUserEpoch != null && rowEpoch != null && rowEpoch >= lastUserEpoch) {
+          chat.durationMs = Math.max(rowEpoch - lastUserEpoch, toolSum);
+        } else if (toolSum > 0) {
+          chat.durationMs = toolSum;
+        }
+      }
+    }
+    return chat;
+  });
 }
 
 /** Extract reversible file edits in reverse chronological order from a slice of turns. */
@@ -253,6 +298,7 @@ export default function HarnessConsole({
    * be checked against this before it is written into the console.
    */
   const activeSessionIdRef = useRef<string | null>(null);
+  const sessionDurationsRef = useRef<Map<number, number>>(new Map());
 
   // The streaming reply lives in its own hook so the console only re-renders
   // the tail while a turn is generating.
@@ -267,6 +313,7 @@ export default function HarnessConsole({
     thinkingRef: streamThinkingRef,
     toolsRef: streamToolsRef,
     sourcesRef: streamSourcesRef,
+    startedAtRef: streamStartedAtRef,
     endTurn,
     restoreTail,
   } = useAgentStream({
@@ -367,7 +414,12 @@ export default function HarnessConsole({
         // The streaming reply renders on its own, below the transcript, so it
         // is kept out of the message list and restored as the tail instead.
         const { settled, tail } = splitStreamingTail(inFlight);
-        setMessages(mergeTranscript(rows.map(storedToChat), settled));
+        setMessages(
+          mergeTranscript(
+            storedListToChat(rows, sessionDurationsRef.current),
+            settled
+          )
+        );
         if (tail) restoreTail(tail);
         setIsLoadingTranscript(false);
         // A loaded transcript opens at its end, not its start: the reply the
@@ -403,6 +455,8 @@ export default function HarnessConsole({
   const visibleToolCount = visibleStreamingMsg?.toolCalls?.length ?? 0;
   const hasAnyThinking = Boolean(visibleStreamingMsg?.thinking);
 
+  const hasStreamingMsg = Boolean(visibleStreamingMsg);
+
   useEffect(() => {
     const el = scrollRef.current;
     if (el && isNearBottomRef.current) {
@@ -410,6 +464,8 @@ export default function HarnessConsole({
     }
   }, [
     messages.length,
+    hasStreamingMsg,
+    isStreaming,
     visibleContentLen,
     visibleToolCount,
     hasAnyThinking,
@@ -738,6 +794,7 @@ export default function HarnessConsole({
         images: attachedImages,
       };
       const nextHistory = [...messages, userMsg];
+      isNearBottomRef.current = true;
       setMessages(nextHistory);
 
       // Persist user message (Rust `agent_chat` persists the assistant reply).
@@ -889,13 +946,12 @@ export default function HarnessConsole({
         // applied when this session is still the one on screen.
         const stillViewing = activeSessionIdRef.current === currentSessionId;
 
+        const turnDurationMs = Math.max(0, Date.now() - streamStartedAtRef.current);
+
         if (reloaded && reloaded.length > 0) {
-          const mapped = reloaded.map(storedToChat);
-          // Preserve inline thinking, tool traces, & retrieved folder sources on the latest assistant message.
-          if (
-            (finalThinking || finalSources || finalTools.length > 0) &&
-            mapped.length > 0
-          ) {
+          const mapped = storedListToChat(reloaded, sessionDurationsRef.current);
+          // Preserve inline thinking, tool traces, retrieved folder sources, & measured duration on the latest assistant message.
+          if (mapped.length > 0) {
             const last = mapped[mapped.length - 1];
             if (last.role === "assistant") {
               if (finalThinking) last.thinking = finalThinking;
@@ -906,6 +962,12 @@ export default function HarnessConsole({
               ) {
                 last.toolCalls = finalTools;
               }
+              if (last.durationMs == null) {
+                last.durationMs = turnDurationMs;
+              }
+              if (last.dbId != null) {
+                sessionDurationsRef.current.set(last.dbId, last.durationMs);
+              }
             }
           }
           if (response.cancelled && !finalContent && finalTools.length === 0) {
@@ -915,6 +977,7 @@ export default function HarnessConsole({
               content: "*(Stopped)*",
               thinking: finalThinking || undefined,
               model: selectedModelKey,
+              durationMs: turnDurationMs,
             });
           } else if (
             response.cancelled &&
@@ -939,6 +1002,7 @@ export default function HarnessConsole({
             toolCalls: finalTools.length > 0 ? finalTools : undefined,
             sources: finalSources,
             model: selectedModelKey,
+            durationMs: turnDurationMs,
           };
           if (stillViewing) {
             setMessages((prev) => [...prev, assistantMsg]);

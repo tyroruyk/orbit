@@ -4,6 +4,20 @@ export type HarnessProfile = "auto" | "hybrid" | "freeHand" | "guided";
 
 export type CommandMode = "autopilot" | "approve" | "rules";
 
+export type TodoStatus = "pending" | "in_progress" | "done" | "blocked" | "skipped";
+
+export type TodoItem = {
+  id: string;
+  sessionId: string;
+  workspace: string;
+  title: string;
+  description: string;
+  status: TodoStatus;
+  priority: number;
+  createdAt: string;
+  updatedAt: string;
+};
+
 export type WorkspaceEntry = {
   path: string;
   name: string;
@@ -77,6 +91,8 @@ export type StoredAgentMessage = {
   toolCalls?: ToolExecutionTrace[] | null;
   /** The model that produced this message, for assistant turns. */
   model?: string | null;
+  /** Wall-clock duration of the assistant turn in milliseconds. */
+  durationMs?: number | null;
   createdAt: string;
 };
 
@@ -112,6 +128,10 @@ export type ChatMessage = {
    * from disk after every turn.
    */
   model?: string;
+  /** Epoch ms when the turn started streaming. */
+  startedAt?: number;
+  /** Total elapsed duration of the turn in milliseconds once completed. */
+  durationMs?: number;
   /**
    * True while the message is still being streamed.
    *

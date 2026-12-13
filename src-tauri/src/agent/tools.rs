@@ -328,6 +328,56 @@ pub fn chat_tool_definitions(has_workspace: bool) -> Vec<Value> {
         }));
     }
 
+    defs.push(json!({
+        "type": "function",
+        "function": {
+            "name": "todo_list",
+            "description": "List all todos for the current session so you can track progress across long-running tasks.",
+            "parameters": {
+                "type": "object",
+                "properties": {}
+            }
+        }
+    }));
+    defs.push(json!({
+        "type": "function",
+        "function": {
+            "name": "todo_add",
+            "description": "Add a new todo item to the current session's persistent task list.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "title": { "type": "string", "description": "Short imperative title for the todo." },
+                    "description": { "type": "string", "description": "Optional details or acceptance criteria." },
+                    "priority": { "type": "integer", "description": "Optional priority (higher numbers appear first, default 0)." }
+                },
+                "required": ["title"]
+            }
+        }
+    }));
+    defs.push(json!({
+        "type": "function",
+        "function": {
+            "name": "todo_update",
+            "description": "Update an existing todo's status (pending, in_progress, done, blocked, skipped), title, description, or priority.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string", "description": "The todo ID returned by todo_list or todo_add." },
+                    "status": {
+                        "type": "string",
+                        "enum": ["pending", "in_progress", "done", "blocked", "skipped"],
+                        "description": "New status for the todo."
+                    },
+                    "title": { "type": "string", "description": "Optional updated title." },
+                    "description": { "type": "string", "description": "Optional updated description." },
+                    "priority": { "type": "integer", "description": "Optional updated priority." }
+                },
+                "required": ["id"]
+            }
+        }
+    }));
+
     defs
 }
 
@@ -354,6 +404,9 @@ pub fn is_registered_tool(name: &str) -> bool {
             | "calculate_math"
             | "convert_units"
             | "get_current_datetime"
+            | "todo_list"
+            | "todo_add"
+            | "todo_update"
     )
 }
 
@@ -393,6 +446,9 @@ pub fn summarize_tool_call(name: &str, arguments: &Value) -> String {
         "calculate_math" => format!("Calculate {}", text("expression")),
         "convert_units" => format!("Convert {} -> {}", text("from"), text("to")),
         "get_current_datetime" => "Get current date & time".into(),
+        "todo_list" => "List session todos".into(),
+        "todo_add" => format!("Add todo: {}", text("title")),
+        "todo_update" => format!("Update todo {}", text("id")),
         _ => name.to_string(),
     }
 }

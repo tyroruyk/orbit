@@ -45,6 +45,8 @@ pub struct StoredAgentMessage {
     /// survive a reload.
     #[serde(default)]
     pub model: Option<String>,
+    #[serde(default)]
+    pub duration_ms: Option<i64>,
     pub created_at: String,
 }
 
@@ -228,7 +230,7 @@ pub async fn list_messages(
     session_id: &str,
 ) -> Result<Vec<StoredAgentMessage>, String> {
     let rows = sqlx::query(
-        "SELECT id, session_id, role, content, tool_calls, model, created_at \
+        "SELECT id, session_id, role, content, tool_calls, model, duration_ms, created_at \
          FROM agent_messages WHERE session_id = $1 ORDER BY id ASC LIMIT 500",
     )
     .bind(session_id)
@@ -251,6 +253,7 @@ pub async fn list_messages(
                 model: row
                     .get::<Option<String>, _>("model")
                     .filter(|model| !model.trim().is_empty()),
+                duration_ms: row.get::<Option<i64>, _>("duration_ms"),
                 created_at: row.get::<String, _>("created_at"),
             }
         })
@@ -268,20 +271,22 @@ pub async fn insert_message(
     content: &str,
     tool_calls: Option<&Value>,
     model: Option<&str>,
+    duration_ms: Option<i64>,
 ) -> Result<i64, String> {
     let serialized = tool_calls
         .map(|value| value.to_string())
         .unwrap_or_default();
 
     let result = sqlx::query(
-        "INSERT INTO agent_messages (session_id, role, content, tool_calls, model) \
-         VALUES ($1, $2, $3, $4, $5)",
+        "INSERT INTO agent_messages (session_id, role, content, tool_calls, model, duration_ms) \
+         VALUES ($1, $2, $3, $4, $5, $6)",
     )
     .bind(session_id)
     .bind(role)
     .bind(content)
     .bind(serialized)
     .bind(model.map(str::trim).filter(|value| !value.is_empty()))
+    .bind(duration_ms)
     .execute(pool)
     .await
     .map_err(|error| error.to_string())?;
@@ -443,6 +448,7 @@ pub async fn fork_session(pool: &SqlitePool, source_id: &str) -> Result<AgentSes
             &msg.content,
             msg.tool_calls.as_ref(),
             msg.model.as_deref(),
+            msg.duration_ms,
         )
         .await?;
     }

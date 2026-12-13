@@ -6,6 +6,15 @@ All notable changes and features in **ORBIT** are documented in this file.
 
 ---
 
+## v0.2.5
+
+### Highlights
+- **Sustained Long-Running Autopilot**: Raised the Autopilot tool-round budget (`MAX_AUTOPILOT_TOOL_ROUNDS = 500`) so autonomous sessions can sustain for hours, backed by automatic transient-error and rate-limit retries with exponential backoff (2s, 4s, 8s) and stuck-loop detection that nudges the agent to change strategy or mark a task `blocked` after 3 identical consecutive tool calls.
+- **Persistent Session Todo Feature**: Added SQLite-backed session todos (`agent_todos`) with Tauri IPC commands (`list_todos`, `create_todo`, `update_todo`, `delete_todo`, `clear_completed_todos`), agent tools (`todo_list`, `todo_add`, `todo_update`), and a live `TodoPanel` UI. Active todos are automatically re-injected after context auto-compaction so the agent never loses track of remaining work during multi-hour runs.
+- **Live Turn Duration Badge (`Working for` / `Worked for`)**: Added a pill badge directly to the right of the assistant **Copy** button showing live elapsed time (`Working for Xs`, formatted with hours, minutes, and seconds) while streaming and `Worked for ...` once finished. Turn durations (`duration_ms`) are persisted in SQLite (`agent_messages`) and backfilled from message timestamps for existing conversations.
+
+---
+
 ## v0.2.4
 
 ### Highlights
