@@ -1159,7 +1159,10 @@ async fn run_loop_inner<'a>(
                         res = context.provider.chat_stream(request.clone(), &mut sink) => res
                     }
                 } else {
-                    context.provider.chat_stream(request.clone(), &mut sink).await
+                    context
+                        .provider
+                        .chat_stream(request.clone(), &mut sink)
+                        .await
                 }
             };
 
@@ -1191,7 +1194,10 @@ async fn run_loop_inner<'a>(
         }
 
         if round_tool_calls.len() == 1 {
-            let sig = format!("{}:{}", round_tool_calls[0].name, round_tool_calls[0].arguments);
+            let sig = format!(
+                "{}:{}",
+                round_tool_calls[0].name, round_tool_calls[0].arguments
+            );
             if last_tool_sig.as_deref() == Some(sig.as_str()) {
                 repeat_tool_count += 1;
             } else {
@@ -1783,8 +1789,7 @@ async fn run_todo_tool(
             let content = if todos.is_empty() {
                 "No todos in this session yet.".to_string()
             } else {
-                serde_json::to_string_pretty(&todos)
-                    .unwrap_or_else(|_| format!("{count} todos"))
+                serde_json::to_string_pretty(&todos).unwrap_or_else(|_| format!("{count} todos"))
             };
             Ok(tools::ToolOutcome {
                 content_for_model: content,
@@ -2143,18 +2148,20 @@ mod tests {
         let mut state = autocompact::AutoCompactState::default();
         let mut conversation = conversation_for_compaction();
 
-        tokio::runtime::Runtime::new().unwrap().block_on(compact_if_over_threshold(
-            &channel,
-            "main",
-            &policy,
-            &mut conversation,
-            &pins,
-            &mut state,
-            2,
-            500,
-            None,
-            "test-session",
-        ));
+        tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(compact_if_over_threshold(
+                &channel,
+                "main",
+                &policy,
+                &mut conversation,
+                &pins,
+                &mut state,
+                2,
+                500,
+                None,
+                "test-session",
+            ));
 
         // The conversation shrank.
         assert!(conversation.len() < 6);
@@ -2190,18 +2197,20 @@ mod tests {
         let mut conversation = conversation_for_compaction();
         let before = conversation.len();
 
-        tokio::runtime::Runtime::new().unwrap().block_on(compact_if_over_threshold(
-            &channel,
-            "main",
-            &policy,
-            &mut conversation,
-            &pins,
-            &mut state,
-            0,
-            1_000_000,
-            None,
-            "test-session",
-        ));
+        tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(compact_if_over_threshold(
+                &channel,
+                "main",
+                &policy,
+                &mut conversation,
+                &pins,
+                &mut state,
+                0,
+                1_000_000,
+                None,
+                "test-session",
+            ));
 
         assert_eq!(conversation.len(), before);
         assert_eq!(state.compactions, 0);
@@ -2221,18 +2230,20 @@ mod tests {
             ..autocompact::AutoCompactPolicy::default()
         };
 
-        tokio::runtime::Runtime::new().unwrap().block_on(compact_if_over_threshold(
-            &channel,
-            "main",
-            &policy,
-            &mut conversation,
-            &pins,
-            &mut state,
-            0,
-            1,
-            None,
-            "test-session",
-        ));
+        tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(compact_if_over_threshold(
+                &channel,
+                "main",
+                &policy,
+                &mut conversation,
+                &pins,
+                &mut state,
+                0,
+                1,
+                None,
+                "test-session",
+            ));
 
         assert_eq!(conversation.len(), before);
         assert_eq!(state.compactions, 0);

@@ -854,9 +854,16 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let pool = init_pool(&temp.path().join("orbit.db")).await.unwrap();
 
-        let t1 = create_todo(&pool, "sess-1", "/tmp/ws", "First task", Some("Details"), Some(1))
-            .await
-            .unwrap();
+        let t1 = create_todo(
+            &pool,
+            "sess-1",
+            "/tmp/ws",
+            "First task",
+            Some("Details"),
+            Some(1),
+        )
+        .await
+        .unwrap();
         let t2 = create_todo(&pool, "sess-1", "/tmp/ws", "Second task", None, Some(2))
             .await
             .unwrap();
@@ -1080,7 +1087,10 @@ pub async fn clear_completed_todos(pool: &SqlitePool, session_id: &str) -> Resul
     Ok(result.rows_affected())
 }
 
-pub async fn format_todos_for_prompt(pool: &SqlitePool, session_id: &str) -> Result<String, String> {
+pub async fn format_todos_for_prompt(
+    pool: &SqlitePool,
+    session_id: &str,
+) -> Result<String, String> {
     let todos = list_todos(pool, session_id).await?;
     if todos.is_empty() {
         return Ok(String::new());
