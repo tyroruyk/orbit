@@ -1,10 +1,20 @@
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { ArrowLeft, Download, ExternalLink, RefreshCw, Trash2 } from "lucide-react";
+import {
+  ArrowLeft,
+  Download,
+  ExternalLink,
+  RefreshCw,
+  Trash2,
+} from "lucide-react";
 import ExternalApiSettings from "../../components/ExternalApiSettings";
 import type { UpdaterState } from "../../components/UpdateBanner";
-import type { ExternalProviderConfig } from "../../lib/externalProvider";
+import type {
+  AgentModel,
+  ExternalProviderConfig,
+} from "../../lib/externalProvider";
+import type { ModelPreferences } from "../../lib/modelPreferences";
 import type {
   AppMode,
   CommandMode,
@@ -18,6 +28,9 @@ type SettingsPageProps = {
   harnessProfile: HarnessProfile;
   commandMode: CommandMode;
   externalProviders: ExternalProviderConfig[];
+  allModels: AgentModel[];
+  modelPrefs: ModelPreferences;
+  onModelPrefsChange: (prefs: ModelPreferences) => void;
   /**
    * The mode the app returns to when the user leaves Settings.
    *
@@ -84,6 +97,9 @@ export default function SettingsPage({
   harnessProfile,
   commandMode,
   externalProviders,
+  allModels,
+  modelPrefs,
+  onModelPrefsChange,
   mode,
   updater,
   onFontScaleChange,
@@ -315,6 +331,9 @@ export default function SettingsPage({
             </div>
             <ExternalApiSettings
               initialProviders={externalProviders}
+              allModels={allModels}
+              modelPrefs={modelPrefs}
+              onModelPrefsChange={onModelPrefsChange}
               onChanged={() => onProvidersChanged()}
             />
           </section>
@@ -441,7 +460,7 @@ export default function SettingsPage({
             <div className="settings-row">
               <div className="settings-row-label">
                 <strong>
-                  ORBIT v{updater.currentVersion ?? "0.2.5"}
+                  ORBIT v{updater.currentVersion ?? "0.2.6"}
                 </strong>
                 <span>
                   {updater.status === "checking"
@@ -540,7 +559,7 @@ export default function SettingsPage({
           {/* Quiet Footer */}
           <footer className="settings-footer">
             <span>
-              ORBIT Harness · v{updater.currentVersion ?? "0.2.5"} · Local-first
+              ORBIT Harness · v{updater.currentVersion ?? "0.2.6"} · Local-first
               private workspace
             </span>
             <button

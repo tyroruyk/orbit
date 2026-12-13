@@ -570,10 +570,24 @@ const MessageItem = memo(function MessageItem({
       )}
 
       {message.isError ? (
-        <div className="msg-error-box" role="alert">
-          <AlertCircle size={15} />
-          <span>{message.content}</span>
-        </div>
+        <>
+          <div className="msg-error-box" role="alert">
+            <AlertCircle size={15} />
+            <span>{message.content}</span>
+          </div>
+          {!isStreaming && onContinue && (
+            <div className="msg-continue-row">
+              <button
+                type="button"
+                className="msg-continue-btn"
+                onClick={onContinue}
+              >
+                <Play size={11} />
+                <span>Retry / Continue</span>
+              </button>
+            </div>
+          )}
+        </>
       ) : hasContent ? (
         <MarkdownBody content={message.content} />
       ) : isStreaming && !hasThinking ? (

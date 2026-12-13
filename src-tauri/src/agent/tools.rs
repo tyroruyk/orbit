@@ -378,6 +378,52 @@ pub fn chat_tool_definitions(has_workspace: bool) -> Vec<Value> {
         }
     }));
 
+    defs.push(json!({
+        "type": "function",
+        "function": {
+            "name": "doc_toc",
+            "description": "Get a compact Table of Contents (headings and chunk ranges) for an indexed document or the whole workspace so you can navigate large documents without overflowing context.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "file_path": { "type": "string", "description": "Optional relative file path or filename to inspect. Omit to list all indexed documents." }
+                }
+            }
+        }
+    }));
+    defs.push(json!({
+        "type": "function",
+        "function": {
+            "name": "doc_search",
+            "description": "Search inside an indexed document (or all workspace documents) for pinpoint snippets with section headings and chunk numbers.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "Keywords or phrase to find." },
+                    "file_path": { "type": "string", "description": "Optional file path or filename to restrict the search." },
+                    "limit": { "type": "integer", "description": "Maximum results (default 5, max 10)." }
+                },
+                "required": ["query"]
+            }
+        }
+    }));
+    defs.push(json!({
+        "type": "function",
+        "function": {
+            "name": "doc_read_range",
+            "description": "Read an exact range of indexed chunks from a document (max 6 chunks per call) after locating them via doc_toc or doc_search.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "file_path": { "type": "string", "description": "Relative file path or filename." },
+                    "start_chunk": { "type": "integer", "description": "Starting chunk index (0-based)." },
+                    "end_chunk": { "type": "integer", "description": "Ending chunk index (inclusive, capped at start_chunk + 5)." }
+                },
+                "required": ["file_path", "start_chunk", "end_chunk"]
+            }
+        }
+    }));
+
     defs
 }
 
@@ -407,6 +453,9 @@ pub fn is_registered_tool(name: &str) -> bool {
             | "todo_list"
             | "todo_add"
             | "todo_update"
+            | "doc_toc"
+            | "doc_search"
+            | "doc_read_range"
     )
 }
 
@@ -449,6 +498,16 @@ pub fn summarize_tool_call(name: &str, arguments: &Value) -> String {
         "todo_list" => "List session todos".into(),
         "todo_add" => format!("Add todo: {}", text("title")),
         "todo_update" => format!("Update todo {}", text("id")),
+        "doc_toc" => {
+            let fp = text("file_path");
+            if fp.is_empty() {
+                "Document TOC".into()
+            } else {
+                format!("TOC: {fp}")
+            }
+        }
+        "doc_search" => format!("Doc search: \"{}\"", text("query")),
+        "doc_read_range" => format!("Read chunks of {}", text("file_path")),
         _ => name.to_string(),
     }
 }

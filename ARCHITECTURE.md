@@ -1308,3 +1308,25 @@ When changing:
   something from the workspace is the user's job.
 - The agent is single-workspace per session. It does not search across
   several roots at once.
+
+
+---
+
+## 16. v0.2.5–v0.2.6 Architecture Updates
+
+### 16.1 Sustained Autopilot & Persistent Session Todos
+- **Autopilot Budgets & Resilience (`src-tauri/src/agent/mod.rs`)**: `CommandMode::Autopilot` runs with `MAX_AUTOPILOT_TOOL_ROUNDS = 500`, exponential-backoff retries (2s / 4s / 8s) on transient provider/rate-limit errors, and stuck-loop detection (injecting a strategy-change nudge after 3 consecutive identical tool calls).
+- **SQLite Todos (`src-tauri/src/db.rs`, `src-tauri/src/agent/tools.rs`)**: Stored in `agent_todos` and exposed via `todo_list`, `todo_add`, and `todo_update`. Active todos are re-injected after `compact_if_over_threshold` auto-compaction so long runs never lose task state. Rendered in the clickable, upward-expanding **ResourceMeter** bar (`src/features/console/ResourceMeter.tsx`).
+
+### 16.2 Large-Document Small-Model Reading & Metadata-First Indexing
+- **Raised Extraction Ceilings (`src-tauri/src/extraction.rs`)**: `MAX_DOCUMENT_BYTES = 256 MiB`, `MAX_FILE_CONTENT_BYTES = 16 MiB`, `MAX_OCR_PDF_PAGES = 100`.
+- **Hierarchical Document Tools (`src-tauri/src/chat_rag.rs`)**: Tighter 600-char chunks plus `doc_toc`, `doc_search`, and `doc_read_range` (capped at 6 chunks per call with `[File | Section | Chunk]` headers) allow 3B–4B models to navigate arbitrarily large documents within small context windows.
+- **Two-Phase Non-Blocking Indexing (`src-tauri/src/search.rs`, `src-tauri/src/db.rs`)**: Phase 1 writes file metadata in one fast transaction (locking the chatbox briefly via `index:progress` events); Phase 2 extracts text outside any DB transaction and writes per-file content + FTS5 rows, deferring `>= 10 MiB` files until the user chooses **Index now**. Pool-wide `SqliteConnectOptions::busy_timeout(30s)` eliminates concurrent `database is locked` errors.
+
+### 16.3 Multi-Language Tree-Sitter Code Graph
+- **`src-tauri/src/code_graph/symbols.rs`**: Expanded beyond Rust, TypeScript/TSX, JavaScript, and Python to include **Java**, **C**, **C++**, and **C#** (`tree-sitter-java`, `tree-sitter-c`, `tree-sitter-cpp`, `tree-sitter-c-sharp`) via `extract_c_family`.
+
+### 16.4 Zero-Loss Frontend State & Workspace Isolation
+- **Crash-Safe Drafts & Mid-Stream Recovery (`src/features/console/HarnessConsole.tsx`)**: Checkpoints in-flight streaming replies every 2s and on `beforeunload`/`pagehide` to `localStorage`, auto-recovering them into SQLite on reopen; preserves partial output on mid-stream errors with a **Retry / Continue** action.
+- **Turn Duration Persistence**: `agent_messages.duration_ms` stores exact turn durations in SQLite, rendered as a live `Working for` / `Worked for` pill badge next to **Copy**.
+- **Per-Mode Workspaces & Model Preferences (`src/App.tsx`, `src/lib/modelPreferences.ts`)**: Code and Chat maintain independent workspace lists, auto-prune deleted OS folders in `db::list_workspaces`, support OS folder drag-and-drop with a drop guide overlay, and persist provider/model visibility and drag-and-drop ordering.

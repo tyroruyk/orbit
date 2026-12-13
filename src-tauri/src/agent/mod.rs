@@ -1708,6 +1708,11 @@ async fn run_tool_call(
             }
         } else if matches!(call.name.as_str(), "todo_list" | "todo_add" | "todo_update") {
             run_todo_tool(context, &call.name, &call.arguments).await
+        } else if matches!(
+            call.name.as_str(),
+            "doc_toc" | "doc_search" | "doc_read_range"
+        ) {
+            run_doc_tool(context, &call.name, &call.arguments).await
         } else {
             tools::execute_tool(
                 context.workspace,
@@ -1770,6 +1775,74 @@ fn tools_for_agent(definition: &subagents::AgentDefinition) -> Vec<Value> {
 /// The subagent gets its own conversation, its own tool allowlist, and a
 /// discarded event channel. Nothing it does reaches the UI or the main
 /// transcript except the final text it produces.
+/// Run one of the hierarchical document-navigation tools (`doc_toc`, `doc_search`, `doc_read_range`).
+async fn run_doc_tool(
+    context: &LoopContext<'_>,
+    name: &str,
+    arguments: &Value,
+) -> Result<tools::ToolOutcome, String> {
+    let pool = context
+        .pool
+        .ok_or_else(|| "Document index is not available in this session.".to_string())?;
+    let workspace_key = context.workspace.display_root();
+
+    match name {
+        "doc_toc" => {
+            let file_path = arguments.get("file_path").and_then(|v| v.as_str());
+            let content = crate::chat_rag::doc_toc(pool, &workspace_key, file_path).await?;
+            Ok(tools::ToolOutcome {
+                content_for_model: content,
+                ui_result: "Loaded document TOC".to_string(),
+            })
+        }
+        "doc_search" => {
+            let query = arguments
+                .get("query")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "Missing required 'query' argument.".to_string())?;
+            let file_path = arguments.get("file_path").and_then(|v| v.as_str());
+            let limit = arguments
+                .get("limit")
+                .and_then(|v| v.as_u64())
+                .map(|v| v as usize)
+                .unwrap_or(5);
+            let content =
+                crate::chat_rag::doc_search(pool, &workspace_key, file_path, query, limit).await?;
+            Ok(tools::ToolOutcome {
+                content_for_model: content,
+                ui_result: format!("Searched \"{query}\""),
+            })
+        }
+        "doc_read_range" => {
+            let file_path = arguments
+                .get("file_path")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "Missing required 'file_path' argument.".to_string())?;
+            let start_chunk = arguments
+                .get("start_chunk")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
+            let end_chunk = arguments
+                .get("end_chunk")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(start_chunk + 2);
+            let content = crate::chat_rag::doc_read_range(
+                pool,
+                &workspace_key,
+                file_path,
+                start_chunk,
+                end_chunk,
+            )
+            .await?;
+            Ok(tools::ToolOutcome {
+                content_for_model: content,
+                ui_result: format!("Read chunks {start_chunk}..{end_chunk}"),
+            })
+        }
+        _ => Err(format!("Unknown document tool '{name}'.")),
+    }
+}
+
 /// Run one of the persistent session todo tools (`todo_list`, `todo_add`, `todo_update`).
 async fn run_todo_tool(
     context: &LoopContext<'_>,

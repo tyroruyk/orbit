@@ -275,7 +275,7 @@ const Composer = memo(function Composer({
           </div>
         )}
 
-      <div className="composer-box">
+      <div className={`composer-box ${disabled ? "is-disabled" : ""}`}>
         {attachments.length > 0 && (
           <div className="composer-attachments">
             {attachments.map((att) => (

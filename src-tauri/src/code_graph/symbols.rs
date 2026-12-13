@@ -19,6 +19,10 @@ pub enum Language {
     Tsx,
     JavaScript,
     Python,
+    Java,
+    C,
+    Cpp,
+    CSharp,
 }
 
 impl Language {
@@ -29,6 +33,10 @@ impl Language {
             "tsx" => Some(Language::Tsx),
             "js" | "mjs" | "cjs" | "jsx" => Some(Language::JavaScript),
             "py" | "pyi" => Some(Language::Python),
+            "java" => Some(Language::Java),
+            "c" | "h" => Some(Language::C),
+            "cc" | "cpp" | "cxx" | "hpp" | "hh" | "hxx" => Some(Language::Cpp),
+            "cs" => Some(Language::CSharp),
             _ => None,
         }
     }
@@ -40,6 +48,10 @@ impl Language {
             Language::Tsx => "tsx",
             Language::JavaScript => "javascript",
             Language::Python => "python",
+            Language::Java => "java",
+            Language::C => "c",
+            Language::Cpp => "cpp",
+            Language::CSharp => "csharp",
         }
     }
 
@@ -50,6 +62,10 @@ impl Language {
             Language::Tsx => tree_sitter_typescript::LANGUAGE_TSX.into(),
             Language::JavaScript => tree_sitter_javascript::LANGUAGE.into(),
             Language::Python => tree_sitter_python::LANGUAGE.into(),
+            Language::Java => tree_sitter_java::LANGUAGE.into(),
+            Language::C => tree_sitter_c::LANGUAGE.into(),
+            Language::Cpp => tree_sitter_cpp::LANGUAGE.into(),
+            Language::CSharp => tree_sitter_c_sharp::LANGUAGE.into(),
         }
     }
 }
@@ -159,6 +175,10 @@ pub fn extract_from_source(language: Language, source: &str) -> FileSymbols {
         }
         Language::JavaScript => extract_ecmascript(root, text, &mut result),
         Language::Python => extract_python(root, text, &mut result),
+        Language::Java => extract_c_family(root, text, Language::Java, &mut result),
+        Language::C => extract_c_family(root, text, Language::C, &mut result),
+        Language::Cpp => extract_c_family(root, text, Language::Cpp, &mut result),
+        Language::CSharp => extract_c_family(root, text, Language::CSharp, &mut result),
     }
 
     result
@@ -946,6 +966,124 @@ fn push_symbol(result: &mut FileSymbols, symbol: Symbol) {
         return;
     }
     result.symbols.push(symbol);
+}
+
+/// Unified AST extractor for C-family & JVM/CLR languages (Java, C, C++, C#).
+fn extract_c_family(root: Node<'_>, text: &[u8], language: Language, out: &mut FileSymbols) {
+    fn walk(
+        node: Node<'_>,
+        text: &[u8],
+        language: Language,
+        parent: Option<&str>,
+        out: &mut FileSymbols,
+    ) {
+        let kind = node.kind();
+        let line = node.start_position().row + 1;
+        let end_line = node.end_position().row + 1;
+
+        // Imports / includes / usings
+        if matches!(
+            kind,
+            "import_declaration" | "preproc_include" | "using_directive"
+        ) {
+            let raw = node_text(node, text)
+                .trim()
+                .trim_end_matches(';')
+                .to_string();
+            if !raw.is_empty() {
+                out.relations.push(Relation::Import { module: raw });
+            }
+            return;
+        }
+
+        // Call expressions
+        if matches!(
+            kind,
+            "method_invocation" | "call_expression" | "invocation_expression"
+        ) {
+            let callee = child_by_field(node, "name")
+                .or_else(|| child_by_field(node, "function"))
+                .map(|n| node_text(n, text).trim().to_string())
+                .unwrap_or_default();
+            let short = callee
+                .rsplit(|c| c == '.' || c == ':' || c == '>')
+                .next()
+                .unwrap_or(&callee)
+                .trim()
+                .to_string();
+            if !short.is_empty() {
+                out.relations.push(Relation::Call {
+                    target: short,
+                    caller: parent.map(str::to_string),
+                });
+            }
+        }
+
+        // Symbol definitions
+        let sym_kind = match kind {
+            "class_declaration" | "class_specifier" | "record_declaration" => {
+                Some(SymbolKind::Class)
+            }
+            "interface_declaration" => Some(SymbolKind::Interface),
+            "struct_specifier" | "struct_declaration" => Some(SymbolKind::Struct),
+            "enum_declaration" | "enum_specifier" => Some(SymbolKind::Enum),
+            "namespace_definition" | "namespace_declaration" => Some(SymbolKind::Module),
+            "method_declaration" | "constructor_declaration" => Some(SymbolKind::Method),
+            "function_definition" => Some(if parent.is_some() {
+                SymbolKind::Method
+            } else {
+                SymbolKind::Function
+            }),
+            _ => None,
+        };
+
+        let mut next_parent: Option<String> = parent.map(str::to_string);
+        if let Some(sk) = sym_kind {
+            let name = child_by_field(node, "name")
+                .or_else(|| {
+                    // C/C++ function_definition stores name inside declarator
+                    child_by_field(node, "declarator")
+                        .and_then(|d| child_by_field(d, "declarator").or(Some(d)))
+                })
+                .map(|n| {
+                    let s = node_text(n, text).trim();
+                    s.split('(')
+                        .next()
+                        .unwrap_or(s)
+                        .rsplit("::")
+                        .next()
+                        .unwrap_or(s)
+                        .trim_start_matches('*')
+                        .trim()
+                        .to_string()
+                })
+                .filter(|s| !s.is_empty());
+
+            if let Some(name) = name {
+                let qualified = match parent {
+                    Some(p) => format!("{p}::{name}"),
+                    None => name.clone(),
+                };
+                out.symbols.push(Symbol {
+                    name,
+                    qualified_name: qualified.clone(),
+                    kind: sk,
+                    line,
+                    end_line,
+                    signature: signature_of(node, text, language),
+                    parent: parent.map(str::to_string),
+                });
+                next_parent = Some(qualified);
+            }
+        }
+
+        let mut cursor = node.walk();
+        for child in node.children(&mut cursor) {
+            walk(child, text, language, next_parent.as_deref(), out);
+        }
+    }
+
+    walk(root, text, language, None, out);
 }
 
 #[cfg(test)]

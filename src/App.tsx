@@ -8,7 +8,9 @@ import {
   useState,
 } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open } from "@tauri-apps/plugin-dialog";
+import { FolderPlus } from "lucide-react";
 import "./App.css";
 import { UpdateBanner, useUpdater } from "./components/UpdateBanner";
 import HarnessConsole from "./features/console/HarnessConsole";
@@ -27,6 +29,12 @@ import {
   type AgentModel,
   type ExternalProviderConfig,
 } from "./lib/externalProvider";
+import {
+  applyModelPreferences,
+  loadModelPreferences,
+  saveModelPreferences,
+  type ModelPreferences,
+} from "./lib/modelPreferences";
 import {
   sessionBelongsToScope,
   sessionTargetMode,
@@ -63,6 +71,27 @@ const CODE_SESSION_KEY = "orbit.session.code";
 /** Records that Chat was pointed at the "no folder" scope on purpose. */
 const NO_FOLDER_KEY = "orbit.workspace.chat.noFolder";
 const CACHED_MODELS_KEY = "orbit.cachedModels";
+const MODE_WORKSPACES_KEY = "orbit.modeWorkspaces";
+
+function loadModeWorkspaces(): Record<AppMode, string[]> {
+  try {
+    const raw = window.localStorage.getItem(MODE_WORKSPACES_KEY);
+    if (!raw) return { code: [], chat: [] };
+    const parsed = JSON.parse(raw) as Partial<Record<AppMode, string[]>>;
+    return {
+      code: Array.isArray(parsed.code) ? parsed.code : [],
+      chat: Array.isArray(parsed.chat) ? parsed.chat : [],
+    };
+  } catch {
+    return { code: [], chat: [] };
+  }
+}
+
+function saveModeWorkspaces(map: Record<AppMode, string[]>): void {
+  try {
+    window.localStorage.setItem(MODE_WORKSPACES_KEY, JSON.stringify(map));
+  } catch {}
+}
 const LAST_MODEL_KEY = "orbit.lastModelKey";
 const THINKING_POLICY_KEY = "orbit.thinkingPolicy";
 
@@ -229,6 +258,22 @@ export default function App() {
   const [paletteOpen, setPaletteOpen] = useState(false);
 
   const [workspaces, setWorkspaces] = useState<WorkspaceEntry[]>([]);
+  const [modeWorkspacePaths, setModeWorkspacePaths] = useState<
+    Record<AppMode, string[]>
+  >(loadModeWorkspaces);
+  const visibleWorkspaces = useMemo(() => {
+    const allowed = new Set(modeWorkspacePaths[mode]);
+    return workspaces.filter((w) => {
+      if (w.isDefault) return mode === "code";
+      if (allowed.has(w.path)) return true;
+      // Legacy workspaces created before per-mode lists default to Code mode
+      // if they aren't explicitly assigned to Chat.
+      if (mode === "code" && !modeWorkspacePaths.chat.includes(w.path)) {
+        return true;
+      }
+      return false;
+    });
+  }, [workspaces, modeWorkspacePaths, mode]);
   // Chat and Code each remember their own folder and their own conversation,
   // so a research folder can stay open in Chat while a codebase is open in
   // Code. One object keyed by mode makes cross-mode clobbering impossible:
@@ -239,6 +284,17 @@ export default function App() {
   const [runningSessionId, setRunningSessionId] = useState<string | null>(null);
 
   const [models, setModels] = useState<AgentModel[]>(readCachedModels);
+  const [modelPrefs, setModelPrefs] = useState<ModelPreferences>(
+    loadModelPreferences
+  );
+  const visibleModels = useMemo(
+    () => applyModelPreferences(models, modelPrefs),
+    [models, modelPrefs]
+  );
+  const handleModelPrefsChange = useCallback((next: ModelPreferences) => {
+    setModelPrefs(next);
+    saveModelPreferences(next);
+  }, []);
   const [selectedModelKey, setSelectedModelKey] = useState<string>(() =>
     readStoredString<string>(LAST_MODEL_KEY, "")
   );
@@ -652,6 +708,61 @@ export default function App() {
     ]
   );
 
+  const openWorkspacePath = useCallback(
+    async (path: string) => {
+      const entry = await invoke<WorkspaceEntry>("add_workspace", { path });
+      setModeWorkspacePaths((prev) => {
+        const list = prev[mode];
+        if (list.includes(entry.path)) return prev;
+        const next = { ...prev, [mode]: [entry.path, ...list] };
+        saveModeWorkspaces(next);
+        return next;
+      });
+      await refreshWorkspaces();
+      updateScope(mode, {
+        workspacePath: entry.path,
+        sessionId: null,
+        noFolderChosen: false,
+      });
+      setActiveView("console");
+      void refreshSessions();
+    },
+    [refreshWorkspaces, mode, updateScope, refreshSessions]
+  );
+
+  const [isDraggingFolder, setIsDraggingFolder] = useState(false);
+
+  // Allow opening a folder as a workspace by dragging and dropping it onto the window.
+  useEffect(() => {
+    let unlisten: (() => void) | null = null;
+    void getCurrentWebview()
+      .onDragDropEvent((event) => {
+        if (event.payload.type === "enter" || event.payload.type === "over") {
+          setIsDraggingFolder(true);
+          return;
+        }
+        if (event.payload.type === "leave") {
+          setIsDraggingFolder(false);
+          return;
+        }
+        if (event.payload.type === "drop") {
+          setIsDraggingFolder(false);
+          const droppedPath = event.payload.paths[0];
+          if (!droppedPath) return;
+          void openWorkspacePath(droppedPath).catch(() => {
+            // Ignore non-folder drops (e.g. files or images).
+          });
+        }
+      })
+      .then((fn) => {
+        unlisten = fn;
+      })
+      .catch(() => {});
+    return () => {
+      unlisten?.();
+    };
+  }, [openWorkspacePath]);
+
   const handleAddWorkspace = useCallback(async () => {
     try {
       // The native panel opens as a sheet on the main window, so it has to be
@@ -676,49 +787,58 @@ export default function App() {
         defaultPath: activeWorkspace?.path ?? undefined,
       });
       if (!picked || Array.isArray(picked)) return;
-      const entry = await invoke<WorkspaceEntry>("add_workspace", {
-        path: picked,
-      });
-      await refreshWorkspaces();
-      // The folder joins the mode the user is in. Adding a folder never moves
-      // them to another mode, and it leaves the "no folder" scope.
-      updateScope(mode, {
-        workspacePath: entry.path,
-        sessionId: null,
-        noFolderChosen: false,
-      });
-      setActiveView("console");
-      // The sessions of the new folder have to be loaded — the list holds
-      // only the sessions of the folder on screen.
-      void refreshSessions();
+      await openWorkspacePath(picked);
     } catch (error) {
       console.error("Failed to add workspace:", error);
     }
-  }, [refreshWorkspaces, activeWorkspace, mode, updateScope, refreshSessions]);
+  }, [activeWorkspace, openWorkspacePath]);
 
   const handleRemoveWorkspace = useCallback(
     async (path: string) => {
       try {
-        await invoke("remove_workspace", { path });
-        const list = await invoke<WorkspaceEntry[]>("list_workspaces");
-        setWorkspaces(list);
-        // Whichever mode was pointing at the removed folder falls back to the
-        // pinned Default Workspace. The other mode keeps its own folder.
-        for (const targetMode of ["chat", "code"] as AppMode[]) {
-          if (scopesRef.current[targetMode].workspacePath !== path) continue;
-          updateScope(targetMode, {
-            workspacePath: list[0]?.path ?? "",
-            sessionId: null,
-            noFolderChosen: false,
-          });
+        const otherMode: AppMode = mode === "chat" ? "code" : "chat";
+        const otherList = modeWorkspacePaths[otherMode];
+        const stillUsedInOtherMode =
+          otherList.includes(path) ||
+          (otherMode === "code" && !modeWorkspacePaths.chat.includes(path));
+
+        setModeWorkspacePaths((prev) => {
+          const next = {
+            ...prev,
+            [mode]: prev[mode].filter((p) => p !== path),
+          };
+          saveModeWorkspaces(next);
+          return next;
+        });
+
+        let list = workspaces;
+        if (!stillUsedInOtherMode) {
+          await invoke("remove_workspace", { path });
+          list = await invoke<WorkspaceEntry[]>("list_workspaces");
+          setWorkspaces(list);
         }
-        // The sessions of the fallback folder have to be loaded.
+
+        if (scopesRef.current[mode].workspacePath === path) {
+          if (mode === "chat") {
+            updateScope("chat", {
+              workspacePath: "",
+              sessionId: null,
+              noFolderChosen: true,
+            });
+          } else {
+            updateScope("code", {
+              workspacePath: list[0]?.path ?? "",
+              sessionId: null,
+              noFolderChosen: false,
+            });
+          }
+        }
         void refreshSessions();
       } catch (error) {
         console.error("Failed to remove workspace:", error);
       }
     },
-    [updateScope, refreshSessions]
+    [mode, modeWorkspacePaths, workspaces, updateScope, refreshSessions]
   );
 
   const handleSelectWorkspace = useCallback(
@@ -955,7 +1075,7 @@ export default function App() {
       <WorkspaceRail
         mode={mode}
         collapsed={railCollapsed}
-        workspaces={workspaces}
+        workspaces={visibleWorkspaces}
         activeWorkspace={activeWorkspacePath}
         sessions={sessions}
         activeSessionId={activeSessionId}
@@ -983,7 +1103,7 @@ export default function App() {
 
       <main className="app-center">
         <UpdateBanner updater={updater} />
-        {activeView === "settings" ? (
+        {activeView === "settings" && (
           <Suspense fallback={<ViewFallback label="Loading settings…" />}>
             <SettingsPage
               fontScale={fontScale}
@@ -991,6 +1111,9 @@ export default function App() {
               harnessProfile={harnessProfile}
               commandMode={commandMode}
               externalProviders={externalProviders}
+              allModels={models}
+              modelPrefs={modelPrefs}
+              onModelPrefsChange={handleModelPrefsChange}
               mode={mode}
               updater={updater}
               onFontScaleChange={setFontScale}
@@ -1000,13 +1123,18 @@ export default function App() {
               onBack={() => setActiveView("console")}
             />
           </Suspense>
-        ) : (
+        )}
+        <div
+          style={{
+            display: activeView === "console" ? "contents" : "none",
+          }}
+        >
           <HarnessConsole
             mode={mode}
             workspace={activeWorkspace}
             workspaces={workspaces}
             session={activeSession}
-            models={models}
+            models={visibleModels}
             selectedModelKey={selectedModelKey}
             supportsVision={supportsVision}
             harnessProfile={harnessProfile}
@@ -1040,7 +1168,7 @@ export default function App() {
             composerInsertText={composerInsertText}
             onConsumeComposerInsert={() => setComposerInsertText(null)}
           />
-        )}
+        </div>
       </main>
 
       {activeView === "console" &&
@@ -1064,6 +1192,16 @@ export default function App() {
             />
           </Suspense>
         )}
+
+      {isDraggingFolder && (
+        <div className="folder-drop-overlay" aria-hidden="true">
+          <div className="folder-drop-card">
+            <FolderPlus size={28} />
+            <strong>Drop folder to open workspace</strong>
+            <span>Release to add and switch to this folder in ORBIT</span>
+          </div>
+        </div>
+      )}
 
       {paletteOpen && (
         <CommandPalette

@@ -160,12 +160,13 @@ const WorkspaceRail = memo(function WorkspaceRail({
   );
 
   const recentWorkspaces = useMemo(() => {
-    // The Default Workspace is pinned at the top and is never part of the
-    // "recently opened" list, which holds only the user's own folders.
-    const pinned = workspaces.filter((w) => w.isDefault);
+    // The Default Workspace is pinned at the top in Code mode and hidden in
+    // Chat mode (where General Chat replaces it).
+    const pinned =
+      mode === "chat" ? [] : workspaces.filter((w) => w.isDefault);
     const rest = workspaces.filter((w) => !w.isDefault);
     return { pinned, recent: rest.slice(0, RECENT_LIMIT), older: rest.slice(RECENT_LIMIT) };
-  }, [workspaces]);
+  }, [workspaces, mode]);
 
   function startRename(session: AgentSession) {
     setEditingSessionId(session.id);
@@ -366,7 +367,7 @@ const WorkspaceRail = memo(function WorkspaceRail({
               {currentWorkspaceObj
                 ? currentWorkspaceObj.name
                 : mode === "chat"
-                ? "No folder"
+                ? "General Chat"
                 : "Select workspace..."}
             </span>
             <ChevronDown
@@ -407,8 +408,8 @@ const WorkspaceRail = memo(function WorkspaceRail({
                     >
                       <MessageSquare size={13} />
                       <div className="ws-dropdown-item-text">
-                        <span>No folder</span>
-                        <small>Chats that are not about a folder</small>
+                        <span>General Chat</span>
+                        <small>Chats without an attached folder</small>
                       </div>
                       {!currentWorkspaceObj && <Check size={13} />}
                     </button>
@@ -735,7 +736,11 @@ const WorkspaceRail = memo(function WorkspaceRail({
                       title={session.title}
                     >
                       {isRunning ? (
-                        <span className="session-running-dot" />
+                        <MessageSquare
+                          size={12}
+                          fill="currentColor"
+                          className="session-running-icon"
+                        />
                       ) : (
                         <MessageSquare size={12} />
                       )}
@@ -807,7 +812,7 @@ const WorkspaceRail = memo(function WorkspaceRail({
         >
           <Settings size={15} />
           <span>Settings</span>
-          <span className="rail-version">v0.2.5</span>
+          <span className="rail-version">v0.2.6</span>
         </button>
       </div>
     </aside>

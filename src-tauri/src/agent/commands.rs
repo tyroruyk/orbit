@@ -870,12 +870,24 @@ pub fn agent_message_to_json(message: StoredAgentMessage) -> Value {
 /// per file.
 #[tauri::command]
 pub async fn index_agent_workspace(
+    app: tauri::AppHandle,
     db: tauri::State<'_, DbState>,
     workspace: String,
+    include_large_files: Option<bool>,
 ) -> Result<crate::search::IndexSummary, String> {
+    use tauri::Emitter;
     let pool = pool_for(&db);
     let resolved = Workspace::new(&PathBuf::from(workspace.trim()))?;
-    crate::search::index_workspace(&pool, &resolved.display_root(), resolved.root()).await
+    crate::search::index_workspace_with_progress(
+        &pool,
+        &resolved.display_root(),
+        resolved.root(),
+        include_large_files.unwrap_or(false),
+        |progress| {
+            let _ = app.emit("index:progress", &progress);
+        },
+    )
+    .await
 }
 
 /// Full-text search across a workspace's indexed documents.

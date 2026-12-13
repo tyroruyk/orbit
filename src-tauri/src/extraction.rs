@@ -5,15 +5,15 @@ use std::process::{Command, Stdio};
 
 use zip::ZipArchive;
 
-pub const MAX_DOCUMENT_BYTES: u64 = 10 * 1024 * 1024;
-pub const MAX_FILE_CONTENT_BYTES: usize = 256 * 1024;
-pub const MAX_SCAN_CONTENT_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_DOCUMENT_BYTES: u64 = 256 * 1024 * 1024;
+pub const MAX_FILE_CONTENT_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_SCAN_CONTENT_BYTES: usize = 32 * 1024 * 1024;
 
-const MAX_XML_PART_BYTES: u64 = 4 * 1024 * 1024;
-const MAX_WORKBOOK_CELLS: usize = 50_000;
-const MAX_OCR_IMAGE_BYTES: u64 = 4 * 1024 * 1024;
-const MAX_OCR_IMAGES_PER_DOCUMENT: usize = 20;
-const MAX_OCR_PDF_PAGES: usize = 20;
+const MAX_XML_PART_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_WORKBOOK_CELLS: usize = 250_000;
+const MAX_OCR_IMAGE_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_OCR_IMAGES_PER_DOCUMENT: usize = 50;
+const MAX_OCR_PDF_PAGES: usize = 100;
 
 #[derive(Debug)]
 pub struct ExtractedText {

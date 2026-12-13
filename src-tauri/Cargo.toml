@@ -1,6 +1,6 @@
 [package]
 name = "orbit"
-version = "0.2.5"
+version = "0.2.6"
 description = "Open Recursive Base for Intelligent Tooling"
 authors = ["Avishek Dutta"]
 edition = "2024"
@@ -35,6 +35,10 @@ tree-sitter-rust = "0.24"
 tree-sitter-typescript = "0.23"
 tree-sitter-javascript = "0.23"
 tree-sitter-python = "0.23"
+tree-sitter-java = "0.23"
+tree-sitter-c = "0.23"
+tree-sitter-cpp = "0.23"
+tree-sitter-c-sharp = "0.23"
 zip = "4"
 roxmltree = "0.20"
 pdf-extract = "0.7"

@@ -84,6 +84,7 @@ pub async fn init_pool(db_path: &Path) -> Result<SqlitePool, String> {
         .create_if_missing(true)
         .journal_mode(SqliteJournalMode::Wal)
         .synchronous(SqliteSynchronous::Normal)
+        .busy_timeout(std::time::Duration::from_secs(30))
         .foreign_keys(true);
 
     let pool = SqlitePoolOptions::new()
@@ -416,17 +417,33 @@ pub async fn list_workspaces(
     };
 
     let mut entries = vec![default_entry];
-    entries.extend(rows.iter().map(|row| WorkspaceEntry {
-        path: row.try_get("path").unwrap_or_default(),
-        name: row.try_get("name").unwrap_or_default(),
-        is_default: row.try_get::<i64, _>("is_default").unwrap_or(0) != 0,
-        created_at: row.try_get("created_at").unwrap_or_default(),
-        last_opened_at: row.try_get("last_opened_at").unwrap_or_default(),
-    }));
+    let mut missing_paths: Vec<String> = Vec::new();
+    for row in &rows {
+        let path: String = row.try_get("path").unwrap_or_default();
+        if path == default_path {
+            continue;
+        }
+        if !Path::new(&path).is_dir() {
+            missing_paths.push(path);
+            continue;
+        }
+        entries.push(WorkspaceEntry {
+            path,
+            name: row.try_get("name").unwrap_or_default(),
+            is_default: row.try_get::<i64, _>("is_default").unwrap_or(0) != 0,
+            created_at: row.try_get("created_at").unwrap_or_default(),
+            last_opened_at: row.try_get("last_opened_at").unwrap_or_default(),
+        });
+    }
 
-    // A user may have added the default folder explicitly; show it only once.
-    // `dedup_by` only collapses runs, so compare against the pinned entry.
-    entries.retain(|entry| !(entry.path == default_path && !entry.is_default));
+    // Prune workspaces whose folders were deleted from the OS.
+    for missing in missing_paths {
+        let _ = sqlx::query("DELETE FROM workspaces WHERE path = $1 AND is_default = 0")
+            .bind(&missing)
+            .execute(pool)
+            .await;
+    }
+
     Ok(entries)
 }
 

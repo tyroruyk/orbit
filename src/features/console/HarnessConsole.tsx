@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Channel, invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import {
   AlertTriangle,
   Folder,
@@ -88,6 +89,47 @@ type FileRestoreEntry = {
 };
 
 let nextRequestId = 1;
+
+const INFLIGHT_DRAFT_KEY = "orbit.inflightDrafts.v1";
+
+type InflightDraft = {
+  sessionId: string;
+  content: string;
+  thinking: string;
+  toolCalls: NonNullable<ChatMessage["toolCalls"]>;
+  sources?: ChatMessage["sources"];
+  model?: string;
+  startedAt: number;
+};
+
+function readInflightDrafts(): Record<string, InflightDraft> {
+  try {
+    const raw = window.localStorage.getItem(INFLIGHT_DRAFT_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function writeInflightDraft(draft: InflightDraft): void {
+  try {
+    const map = readInflightDrafts();
+    map[draft.sessionId] = draft;
+    window.localStorage.setItem(INFLIGHT_DRAFT_KEY, JSON.stringify(map));
+  } catch {}
+}
+
+function clearInflightDraft(sessionId: string): void {
+  try {
+    const map = readInflightDrafts();
+    if (sessionId in map) {
+      delete map[sessionId];
+      window.localStorage.setItem(INFLIGHT_DRAFT_KEY, JSON.stringify(map));
+    }
+  } catch {}
+}
 
 function parseSqliteTimestamp(value?: string | null): number | null {
   if (!value) return null;
@@ -224,6 +266,34 @@ export default function HarnessConsole({
   const [isStreaming, setIsStreaming] = useState(false);
   const [isStopping, setIsStopping] = useState(false);
   const [meter, setMeter] = useState<MeterSnapshot | null>(null);
+  const [todoNonce, setTodoNonce] = useState(0);
+  const [indexingMetadataWorkspace, setIndexingMetadataWorkspace] = useState<
+    string | null
+  >(null);
+
+  useEffect(() => {
+    const unlistenPromise = listen<{
+      workspace: string;
+      phase: string;
+      done: boolean;
+    }>("index:progress", (event) => {
+      const p = event.payload;
+      if (p.phase === "metadata" && !p.done) {
+        setIndexingMetadataWorkspace(p.workspace);
+      } else {
+        setIndexingMetadataWorkspace((current) =>
+          current === p.workspace ? null : current
+        );
+      }
+    });
+    return () => {
+      void unlistenPromise.then((unlisten) => unlisten());
+    };
+  }, []);
+
+  const isIndexingMetadata = Boolean(
+    workspace?.path && indexingMetadataWorkspace === workspace.path
+  );
   const [undoTarget, setUndoTarget] = useState<ChatMessage | null>(null);
   const [isUndoing, setIsUndoing] = useState(false);
   /**
@@ -299,6 +369,7 @@ export default function HarnessConsole({
    */
   const activeSessionIdRef = useRef<string | null>(null);
   const sessionDurationsRef = useRef<Map<number, number>>(new Map());
+  const sessionErrorsRef = useRef<Map<string, ChatMessage>>(new Map());
 
   // The streaming reply lives in its own hook so the console only re-renders
   // the tail while a turn is generating.
@@ -330,6 +401,48 @@ export default function HarnessConsole({
       ];
     }, []),
   });
+
+  // Checkpoint in-flight streaming output to localStorage every 2s and on
+  // window close/unload so closing the app mid-generation never loses work.
+  useEffect(() => {
+    if (!isStreaming) return;
+    const persistDraft = () => {
+      const sid = streamingSessionIdRef.current;
+      if (!sid) return;
+      const content = streamContentRef.current;
+      const thinking = streamThinkingRef.current;
+      const tools = streamToolsRef.current;
+      if (!content && !thinking && tools.length === 0) return;
+      writeInflightDraft({
+        sessionId: sid,
+        content,
+        thinking,
+        toolCalls: [...tools],
+        sources:
+          streamSourcesRef.current.length > 0
+            ? [...streamSourcesRef.current]
+            : undefined,
+        model: selectedModelKey,
+        startedAt: streamStartedAtRef.current,
+      });
+    };
+    const timer = window.setInterval(persistDraft, 2000);
+    window.addEventListener("beforeunload", persistDraft);
+    window.addEventListener("pagehide", persistDraft);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener("beforeunload", persistDraft);
+      window.removeEventListener("pagehide", persistDraft);
+    };
+  }, [
+    isStreaming,
+    selectedModelKey,
+    streamContentRef,
+    streamThinkingRef,
+    streamToolsRef,
+    streamSourcesRef,
+    streamStartedAtRef,
+  ]);
 
   /**
    * The live reply, but only when it belongs to the chat on screen.
@@ -414,12 +527,43 @@ export default function HarnessConsole({
         // The streaming reply renders on its own, below the transcript, so it
         // is kept out of the message list and restored as the tail instead.
         const { settled, tail } = splitStreamingTail(inFlight);
-        setMessages(
-          mergeTranscript(
-            storedListToChat(rows, sessionDurationsRef.current),
-            settled
-          )
+        const cachedError = sessionErrorsRef.current.get(session.id);
+        let merged = mergeTranscript(
+          storedListToChat(rows, sessionDurationsRef.current),
+          settled
         );
+
+        // Recover any interrupted draft saved before an unexpected app close.
+        const savedDraft = !tail ? readInflightDrafts()[session.id] : undefined;
+        if (savedDraft) {
+          clearInflightDraft(session.id);
+          const recoveredContent = savedDraft.content
+            ? `${savedDraft.content}\n\n*(Interrupted — app closed)*`
+            : "*(Interrupted — app closed)*";
+          const recoveredMsg: ChatMessage = {
+            id: `recovered_${Date.now()}`,
+            role: "assistant",
+            content: recoveredContent,
+            thinking: savedDraft.thinking || undefined,
+            toolCalls:
+              savedDraft.toolCalls.length > 0
+                ? savedDraft.toolCalls
+                : undefined,
+            sources: savedDraft.sources,
+            model: savedDraft.model,
+            durationMs: Math.max(0, Date.now() - savedDraft.startedAt),
+          };
+          merged = [...merged, recoveredMsg];
+          void invoke("append_agent_message", {
+            sessionId: session.id,
+            role: "assistant",
+            content: recoveredContent,
+            toolCalls:
+              savedDraft.toolCalls.length > 0 ? savedDraft.toolCalls : null,
+          }).catch(() => {});
+        }
+
+        setMessages(cachedError ? [...merged, cachedError] : merged);
         if (tail) restoreTail(tail);
         setIsLoadingTranscript(false);
         // A loaded transcript opens at its end, not its start: the reply the
@@ -820,6 +964,7 @@ export default function HarnessConsole({
       // Prepare throttled streaming state.
       const reqId = nextRequestId++;
       const currentSessionId = activeSession.id;
+      sessionErrorsRef.current.delete(currentSessionId);
       activeRequestIdRef.current = reqId;
       setIsStopping(false);
       setIsStreaming(true);
@@ -846,6 +991,12 @@ export default function HarnessConsole({
             break;
           case "toolResult":
             upsertTool(event.call);
+            if (
+              event.call.name === "todo_add" ||
+              event.call.name === "todo_update"
+            ) {
+              setTodoNonce((n) => n + 1);
+            }
             break;
           case "fileApprovalRequest":
             onAppendApproval({
@@ -1024,17 +1175,57 @@ export default function HarnessConsole({
             .catch(() => {});
         }
       } catch (error) {
+        const partialContent = streamContentRef.current;
+        const partialThinking = streamThinkingRef.current;
+        const partialTools = [...streamToolsRef.current];
+        const partialSources =
+          streamSourcesRef.current.length > 0
+            ? [...streamSourcesRef.current]
+            : undefined;
+        const turnDurationMs = Math.max(
+          0,
+          Date.now() - streamStartedAtRef.current
+        );
+        const hasPartial =
+          Boolean(partialContent) ||
+          Boolean(partialThinking) ||
+          partialTools.length > 0;
+
         endTurn();
-        setMessages((prev) => [
-          ...prev,
-          {
-            id: `err_${Date.now()}`,
+
+        const nextAdditions: ChatMessage[] = [];
+        if (hasPartial) {
+          nextAdditions.push({
+            id: `a_partial_${Date.now()}`,
             role: "assistant",
-            content: error instanceof Error ? error.message : String(error),
-            isError: true,
-          },
-        ]);
+            content: partialContent,
+            thinking: partialThinking || undefined,
+            toolCalls: partialTools.length > 0 ? partialTools : undefined,
+            sources: partialSources,
+            model: selectedModelKey,
+            durationMs: turnDurationMs,
+          });
+          void invoke("append_agent_message", {
+            sessionId: currentSessionId,
+            role: "assistant",
+            content: partialContent,
+            toolCalls: partialTools.length > 0 ? partialTools : null,
+          }).catch(() => {});
+        }
+        const errorMsg: ChatMessage = {
+          id: `err_${Date.now()}`,
+          role: "assistant",
+          content: error instanceof Error ? error.message : String(error),
+          isError: true,
+        };
+        sessionErrorsRef.current.set(currentSessionId, errorMsg);
+        nextAdditions.push(errorMsg);
+
+        if (activeSessionIdRef.current === currentSessionId) {
+          setMessages((prev) => [...prev, ...nextAdditions]);
+        }
       } finally {
+        clearInflightDraft(currentSessionId);
         activeRequestIdRef.current = null;
         // The reply is persisted now, so it no longer needs to be merged
         // back in by a transcript reload.
@@ -1193,7 +1384,15 @@ export default function HarnessConsole({
                   !isStreaming &&
                   msg.role === "assistant" &&
                   idx === messages.length - 1
-                    ? () => void sendPrompt("continue")
+                    ? () => {
+                        if (msg.isError) {
+                          if (session?.id) {
+                            sessionErrorsRef.current.delete(session.id);
+                          }
+                          setMessages((prev) => prev.filter((m) => m.id !== msg.id));
+                        }
+                        void sendPrompt("continue");
+                      }
                     : undefined
                 }
                 onOpenSource={
@@ -1240,16 +1439,23 @@ export default function HarnessConsole({
 
       <div className="console-dock">
         {mode === "code" && (
-          <ResourceMeter meter={meter} isStreaming={isStreaming} />
+          <ResourceMeter
+            meter={meter}
+            isStreaming={isStreaming}
+            sessionId={session?.id ?? null}
+            todoRefreshNonce={todoNonce}
+          />
         )}
         <Composer
           mode={mode}
           value={input}
           isStreaming={isStreaming}
           isStopping={isStopping}
-          disabled={needsWorkspaceSelection}
+          disabled={needsWorkspaceSelection || isIndexingMetadata}
           placeholder={
-            mode === "chat"
+            isIndexingMetadata
+              ? "Indexing workspace metadata..."
+              : mode === "chat"
               ? "Message ORBIT..."
               : needsWorkspaceSelection
               ? "Select a workspace folder above to start coding..."

@@ -1,4 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import ReactMarkdown from "react-markdown";
+import remarkGfm from "remark-gfm";
 import { getVersion } from "@tauri-apps/api/app";
 import { check, type Update } from "@tauri-apps/plugin-updater";
 import { relaunch } from "@tauri-apps/plugin-process";
@@ -276,7 +278,11 @@ export function UpdateBanner({ updater }: { updater: UpdaterState }) {
       </div>
 
       {updater.notes && updater.status === "available" && (
-        <p className="update-banner-notes">{updater.notes}</p>
+        <div className="update-banner-notes update-banner-notes-md">
+          <ReactMarkdown remarkPlugins={[remarkGfm]}>
+            {updater.notes}
+          </ReactMarkdown>
+        </div>
       )}
 
       {showInstallError && updater.error && (

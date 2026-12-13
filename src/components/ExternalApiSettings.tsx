@@ -1,5 +1,19 @@
 import { useCallback, useEffect, useState } from "react";
-import { Check, Loader2, Pencil, Plug, PlugZap, Plus, Trash2, X } from "lucide-react";
+import {
+  ArrowDown,
+  ArrowUp,
+  Check,
+  ChevronDown,
+  ChevronRight,
+  GripVertical,
+  Loader2,
+  Pencil,
+  Plug,
+  PlugZap,
+  Plus,
+  Trash2,
+  X,
+} from "lucide-react";
 
 import {
   deleteExternalProvider,
@@ -8,12 +22,21 @@ import {
   sanitizeProviderName,
   testExternalProvider,
   upsertExternalProvider,
+  type AgentModel,
   type ExternalProviderConfig,
 } from "../lib/externalProvider";
+import {
+  groupAndOrderModels,
+  modelKey,
+  type ModelPreferences,
+} from "../lib/modelPreferences";
 
 type ExternalApiSettingsProps = {
   /** Preloaded providers from App state so Settings renders instantaneously without waiting on IPC. */
   initialProviders?: ExternalProviderConfig[];
+  allModels?: AgentModel[];
+  modelPrefs?: ModelPreferences;
+  onModelPrefsChange?: (prefs: ModelPreferences) => void;
   /** Called ONLY when providers are added, updated, or removed (never on mount). */
   onChanged?: (providers: ExternalProviderConfig[]) => void;
 };
@@ -27,11 +50,26 @@ type ExternalApiSettingsProps = {
  */
 export default function ExternalApiSettings({
   initialProviders,
+  allModels = [],
+  modelPrefs,
+  onModelPrefsChange,
   onChanged,
 }: ExternalApiSettingsProps) {
   const [providers, setProviders] = useState<ExternalProviderConfig[]>(
     () => initialProviders ?? []
   );
+  const [expandedProviders, setExpandedProviders] = useState<
+    Record<string, boolean>
+  >({});
+  const [dragProviderId, setDragProviderId] = useState<string | null>(null);
+  const [dragOverProviderId, setDragOverProviderId] = useState<string | null>(
+    null
+  );
+  const [dragModel, setDragModel] = useState<{
+    providerId: string;
+    modelId: string;
+  } | null>(null);
+  const [dragOverModelKey, setDragOverModelKey] = useState<string | null>(null);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [providerName, setProviderName] = useState("");
   const [baseUrl, setBaseUrl] = useState("");
@@ -193,48 +231,364 @@ export default function ExternalApiSettings({
         Providers added here are only available for the coding agent.
       </p>
 
-      {providers.length > 0 && (
-        <div className="external-api-list">
-          {providers.map((provider) => (
-            <div
-              key={provider.providerId}
-              className={`external-api-item ${
-                editingId === provider.providerId ? "is-editing" : ""
-              }`}
-            >
-              <div className="external-api-item-info">
-                <span className="external-api-item-name">
-                  <PlugZap size={12} />
-                  {provider.providerId}
-                </span>
-                <span className="external-api-item-url" title={provider.baseUrl}>
-                  {provider.baseUrl}
-                </span>
-              </div>
-              <div className="external-api-item-actions">
-                <button
-                  type="button"
-                  className="external-api-item-btn"
-                  onClick={() => startEdit(provider)}
-                  disabled={disabled}
-                  title={`Edit ${provider.providerId}`}
+      {(() => {
+        const prefs: ModelPreferences = modelPrefs ?? {
+          providerOrder: [],
+          modelOrder: {},
+          hiddenModels: [],
+        };
+        const hiddenSet = new Set(prefs.hiddenModels);
+        const modelGroups = groupAndOrderModels(allModels, prefs);
+        const modelsByProvider = new Map(
+          modelGroups.map((g) => [g.provider, g.models])
+        );
+        const externalById = new Map(providers.map((p) => [p.providerId, p]));
+
+        // Build unified ordered list: all providers that have models + any configured external providers
+        const seen = new Set<string>();
+        const orderedIds: string[] = [];
+        for (const g of modelGroups) {
+          if (!seen.has(g.provider)) {
+            seen.add(g.provider);
+            orderedIds.push(g.provider);
+          }
+        }
+        for (const p of providers) {
+          if (!seen.has(p.providerId)) {
+            seen.add(p.providerId);
+            orderedIds.push(p.providerId);
+          }
+        }
+
+        if (orderedIds.length === 0) return null;
+
+        const reorderProvider = (fromId: string, toId: string) => {
+          if (!onModelPrefsChange || fromId === toId) return;
+          const fromIdx = orderedIds.indexOf(fromId);
+          const toIdx = orderedIds.indexOf(toId);
+          if (fromIdx < 0 || toIdx < 0) return;
+          const nextOrder = [...orderedIds];
+          const [moved] = nextOrder.splice(fromIdx, 1);
+          nextOrder.splice(toIdx, 0, moved);
+          onModelPrefsChange({ ...prefs, providerOrder: nextOrder });
+        };
+
+        const reorderModel = (
+          providerId: string,
+          ids: string[],
+          fromModelId: string,
+          toModelId: string
+        ) => {
+          if (!onModelPrefsChange || fromModelId === toModelId) return;
+          const fromIdx = ids.indexOf(fromModelId);
+          const toIdx = ids.indexOf(toModelId);
+          if (fromIdx < 0 || toIdx < 0) return;
+          const nextIds = [...ids];
+          const [moved] = nextIds.splice(fromIdx, 1);
+          nextIds.splice(toIdx, 0, moved);
+          onModelPrefsChange({
+            ...prefs,
+            modelOrder: { ...prefs.modelOrder, [providerId]: nextIds },
+          });
+        };
+
+        const moveProvider = (index: number, delta: -1 | 1) => {
+          if (!onModelPrefsChange) return;
+          const target = index + delta;
+          if (target < 0 || target >= orderedIds.length) return;
+          const nextOrder = [...orderedIds];
+          [nextOrder[index], nextOrder[target]] = [
+            nextOrder[target],
+            nextOrder[index],
+          ];
+          onModelPrefsChange({ ...prefs, providerOrder: nextOrder });
+        };
+
+        const moveModel = (
+          providerId: string,
+          ids: string[],
+          index: number,
+          delta: -1 | 1
+        ) => {
+          if (!onModelPrefsChange) return;
+          const target = index + delta;
+          if (target < 0 || target >= ids.length) return;
+          const nextIds = [...ids];
+          [nextIds[index], nextIds[target]] = [nextIds[target], nextIds[index]];
+          onModelPrefsChange({
+            ...prefs,
+            modelOrder: { ...prefs.modelOrder, [providerId]: nextIds },
+          });
+        };
+
+        const toggleModel = (providerId: string, id: string) => {
+          if (!onModelPrefsChange) return;
+          const key = modelKey(providerId, id);
+          const nextHidden = new Set(prefs.hiddenModels);
+          if (nextHidden.has(key)) nextHidden.delete(key);
+          else nextHidden.add(key);
+          onModelPrefsChange({
+            ...prefs,
+            hiddenModels: Array.from(nextHidden),
+          });
+        };
+
+        return (
+          <div className="external-api-list">
+            {orderedIds.map((providerId, pIdx) => {
+              const ext = externalById.get(providerId);
+              const pModels = modelsByProvider.get(providerId) ?? [];
+              const modelIds = pModels.map((m) => m.id);
+              const visibleCount = pModels.filter(
+                (m) => !hiddenSet.has(modelKey(providerId, m.id))
+              ).length;
+              const isExpanded = Boolean(expandedProviders[providerId]);
+
+              return (
+                <div
+                  key={providerId}
+                  draggable={Boolean(onModelPrefsChange)}
+                  onDragStart={(e) => {
+                    if (dragModel) return;
+                    setDragProviderId(providerId);
+                    e.dataTransfer.effectAllowed = "move";
+                  }}
+                  onDragOver={(e) => {
+                    if (!dragProviderId || dragProviderId === providerId) return;
+                    e.preventDefault();
+                    setDragOverProviderId(providerId);
+                  }}
+                  onDragLeave={() => {
+                    if (dragOverProviderId === providerId) {
+                      setDragOverProviderId(null);
+                    }
+                  }}
+                  onDrop={(e) => {
+                    e.preventDefault();
+                    if (dragProviderId && dragProviderId !== providerId) {
+                      reorderProvider(dragProviderId, providerId);
+                    }
+                    setDragProviderId(null);
+                    setDragOverProviderId(null);
+                  }}
+                  onDragEnd={() => {
+                    setDragProviderId(null);
+                    setDragOverProviderId(null);
+                  }}
+                  className={`model-prefs-group ${
+                    editingId === providerId ? "is-editing" : ""
+                  } ${dragOverProviderId === providerId ? "is-drag-over" : ""}`}
                 >
-                  <Pencil size={12} />
-                </button>
-                <button
-                  type="button"
-                  className="external-api-item-btn external-api-item-delete"
-                  onClick={() => void handleDelete(provider.providerId)}
-                  disabled={disabled}
-                  title={`Remove ${provider.providerId}`}
-                >
-                  <Trash2 size={12} />
-                </button>
-              </div>
-            </div>
-          ))}
-        </div>
-      )}
+                  <div className="external-api-item">
+                    {onModelPrefsChange && (
+                      <span
+                        className="model-prefs-drag-handle"
+                        title="Drag to reorder provider"
+                      >
+                        <GripVertical size={13} />
+                      </span>
+                    )}
+                    <button
+                      type="button"
+                      className="model-prefs-group-toggle"
+                      onClick={() =>
+                        setExpandedProviders((prev) => ({
+                          ...prev,
+                          [providerId]: !prev[providerId],
+                        }))
+                      }
+                      aria-expanded={isExpanded}
+                    >
+                      {isExpanded ? (
+                        <ChevronDown size={13} />
+                      ) : (
+                        <ChevronRight size={13} />
+                      )}
+                      <div className="external-api-item-info">
+                        <span className="external-api-item-name">
+                          <PlugZap size={12} />
+                          {providerId === "ollama" ? "ollama (local)" : providerId}
+                          {pModels.length > 0 && (
+                            <small style={{ color: "var(--text-2)", fontWeight: 400 }}>
+                              {" "}
+                              ({visibleCount}/{pModels.length})
+                            </small>
+                          )}
+                        </span>
+                        {ext && (
+                          <span
+                            className="external-api-item-url"
+                            title={ext.baseUrl}
+                          >
+                            {ext.baseUrl}
+                          </span>
+                        )}
+                      </div>
+                    </button>
+                    <div className="external-api-item-actions">
+                      {onModelPrefsChange && (
+                        <>
+                          <button
+                            type="button"
+                            className="external-api-item-btn"
+                            disabled={pIdx === 0}
+                            onClick={() => moveProvider(pIdx, -1)}
+                            title="Move provider up"
+                          >
+                            <ArrowUp size={12} />
+                          </button>
+                          <button
+                            type="button"
+                            className="external-api-item-btn"
+                            disabled={pIdx === orderedIds.length - 1}
+                            onClick={() => moveProvider(pIdx, 1)}
+                            title="Move provider down"
+                          >
+                            <ArrowDown size={12} />
+                          </button>
+                        </>
+                      )}
+                      {ext && (
+                        <>
+                          <button
+                            type="button"
+                            className="external-api-item-btn"
+                            onClick={() => startEdit(ext)}
+                            disabled={disabled}
+                            title={`Edit ${ext.providerId}`}
+                          >
+                            <Pencil size={12} />
+                          </button>
+                          <button
+                            type="button"
+                            className="external-api-item-btn external-api-item-delete"
+                            onClick={() => void handleDelete(ext.providerId)}
+                            disabled={disabled}
+                            title={`Remove ${ext.providerId}`}
+                          >
+                            <Trash2 size={12} />
+                          </button>
+                        </>
+                      )}
+                    </div>
+                  </div>
+
+                  {isExpanded && (
+                    <ul className="model-prefs-list">
+                      {pModels.length === 0 ? (
+                        <li className="todo-empty">No models loaded.</li>
+                      ) : (
+                        pModels.map((m, mIdx) => {
+                          const checked = !hiddenSet.has(
+                            modelKey(providerId, m.id)
+                          );
+                          const mKey = modelKey(providerId, m.id);
+                          return (
+                            <li
+                              key={mKey}
+                              draggable={Boolean(onModelPrefsChange)}
+                              onDragStart={(e) => {
+                                e.stopPropagation();
+                                setDragModel({ providerId, modelId: m.id });
+                                e.dataTransfer.effectAllowed = "move";
+                              }}
+                              onDragOver={(e) => {
+                                if (
+                                  !dragModel ||
+                                  dragModel.providerId !== providerId ||
+                                  dragModel.modelId === m.id
+                                ) {
+                                  return;
+                                }
+                                e.preventDefault();
+                                e.stopPropagation();
+                                setDragOverModelKey(mKey);
+                              }}
+                              onDragLeave={() => {
+                                if (dragOverModelKey === mKey) {
+                                  setDragOverModelKey(null);
+                                }
+                              }}
+                              onDrop={(e) => {
+                                e.preventDefault();
+                                e.stopPropagation();
+                                if (
+                                  dragModel &&
+                                  dragModel.providerId === providerId &&
+                                  dragModel.modelId !== m.id
+                                ) {
+                                  reorderModel(
+                                    providerId,
+                                    modelIds,
+                                    dragModel.modelId,
+                                    m.id
+                                  );
+                                }
+                                setDragModel(null);
+                                setDragOverModelKey(null);
+                              }}
+                              onDragEnd={() => {
+                                setDragModel(null);
+                                setDragOverModelKey(null);
+                              }}
+                              className={`model-prefs-row ${
+                                dragOverModelKey === mKey ? "is-drag-over" : ""
+                              }`}
+                            >
+                              {onModelPrefsChange && (
+                                <span
+                                  className="model-prefs-drag-handle"
+                                  title="Drag to reorder model"
+                                >
+                                  <GripVertical size={12} />
+                                </span>
+                              )}
+                              <label className="model-prefs-check">
+                                <input
+                                  type="checkbox"
+                                  checked={checked}
+                                  onChange={() =>
+                                    toggleModel(providerId, m.id)
+                                  }
+                                />
+                                <span>{m.id}</span>
+                              </label>
+                              <div className="model-prefs-order-btns">
+                                <button
+                                  type="button"
+                                  className="model-prefs-icon-btn"
+                                  disabled={mIdx === 0}
+                                  onClick={() =>
+                                    moveModel(providerId, modelIds, mIdx, -1)
+                                  }
+                                  title="Move model up"
+                                >
+                                  <ArrowUp size={11} />
+                                </button>
+                                <button
+                                  type="button"
+                                  className="model-prefs-icon-btn"
+                                  disabled={mIdx === pModels.length - 1}
+                                  onClick={() =>
+                                    moveModel(providerId, modelIds, mIdx, 1)
+                                  }
+                                  title="Move model down"
+                                >
+                                  <ArrowDown size={11} />
+                                </button>
+                              </div>
+                            </li>
+                          );
+                        })
+                      )}
+                    </ul>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        );
+      })()}
 
       <div className="external-api-form-title">
         {editingId ? `Edit provider "${editingId}"` : "Add provider"}

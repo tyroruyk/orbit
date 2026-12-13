@@ -422,9 +422,236 @@ pub fn extract_text(path: &Path) -> Option<String> {
 
 /// Index a workspace, replacing whatever was indexed for it before.
 ///
-/// The whole thing runs in one transaction so the metadata table and the FTS5
-/// table cannot drift apart.
+const LARGE_FILE_DEFER_BYTES: u64 = 10 * 1024 * 1024;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IndexProgress {
+    pub workspace: String,
+    pub phase: String,
+    pub current: usize,
+    pub total: usize,
+    pub file: String,
+    pub large_files: usize,
+    pub done: bool,
+}
+
+/// Index a workspace, optionally emitting live `index:progress` events.
+///
+/// Phase 1 writes file metadata in one fast transaction so the Summary tab
+/// populates immediately. Phase 2 extracts file text outside any DB lock and
+/// updates each file's content + FTS5 row individually so concurrent chat
+/// writes never stall behind a long indexing transaction.
+///
+/// When `include_large_files` is `false`, files >= 10 MiB have their metadata
+/// indexed immediately while content extraction is deferred until the user
+/// chooses "Index now".
+pub async fn index_workspace_with_progress<F>(
+    pool: &SqlitePool,
+    workspace: &str,
+    root: &Path,
+    include_large_files: bool,
+    mut on_progress: F,
+) -> Result<IndexSummary, String>
+where
+    F: FnMut(IndexProgress),
+{
+    ensure_search_schema(pool).await?;
+
+    let files = collect_files(root, MAX_INDEX_FILES);
+    let total = files.len();
+
+    let mut indexed = 0usize;
+    let mut skipped = 0usize;
+    let mut failed = 0usize;
+    let mut large_files = 0usize;
+
+    on_progress(IndexProgress {
+        workspace: workspace.to_string(),
+        phase: "metadata".to_string(),
+        current: 0,
+        total,
+        file: String::new(),
+        large_files: 0,
+        done: false,
+    });
+
+    // Phase 1: fast metadata-only pass so Summary & file counts appear immediately.
+    struct PendingFile {
+        path: PathBuf,
+        relative: String,
+        name: String,
+        size_bytes: u64,
+    }
+    let mut pending: Vec<PendingFile> = Vec::with_capacity(total);
+
+    {
+        let mut transaction = pool.begin().await.map_err(|error| error.to_string())?;
+
+        sqlx::query(
+            "DELETE FROM workspace_files_fts WHERE path IN (SELECT path FROM workspace_files WHERE workspace = $1)",
+        )
+        .bind(workspace)
+        .execute(&mut *transaction)
+        .await
+        .ok();
+        sqlx::query("DELETE FROM workspace_files WHERE workspace = $1")
+            .bind(workspace)
+            .execute(&mut *transaction)
+            .await
+            .map_err(|error| error.to_string())?;
+
+        for path in &files {
+            let relative = path
+                .strip_prefix(root)
+                .unwrap_or(path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            let name = path
+                .file_name()
+                .map(|value| value.to_string_lossy().to_string())
+                .unwrap_or_else(|| relative.clone());
+            let extension = path
+                .extension()
+                .map(|value| value.to_string_lossy().to_lowercase())
+                .unwrap_or_default();
+            let kind = FileKind::from_extension(&extension);
+
+            let metadata = match fs::metadata(path) {
+                Ok(metadata) => metadata,
+                Err(_) => {
+                    failed += 1;
+                    continue;
+                }
+            };
+
+            let modified_at = metadata
+                .modified()
+                .ok()
+                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|duration| duration.as_secs() as i64)
+                .unwrap_or(0);
+
+            sqlx::query(
+                "INSERT INTO workspace_files (workspace, path, name, kind, size_bytes, modified_at, content) \
+                 VALUES ($1, $2, $3, $4, $5, $6, NULL) \
+                 ON CONFLICT(workspace, path) DO UPDATE SET \
+                 name = excluded.name, kind = excluded.kind, size_bytes = excluded.size_bytes, \
+                 modified_at = excluded.modified_at, indexed_at = CURRENT_TIMESTAMP",
+            )
+            .bind(workspace)
+            .bind(&relative)
+            .bind(&name)
+            .bind(kind.as_str())
+            .bind(metadata.len() as i64)
+            .bind(modified_at)
+            .execute(&mut *transaction)
+            .await
+            .map_err(|error| error.to_string())?;
+
+            let size_bytes = metadata.len();
+            if size_bytes >= LARGE_FILE_DEFER_BYTES {
+                large_files += 1;
+            }
+            pending.push(PendingFile {
+                path: path.clone(),
+                relative,
+                name,
+                size_bytes,
+            });
+        }
+
+        transaction
+            .commit()
+            .await
+            .map_err(|error| error.to_string())?;
+    }
+
+    on_progress(IndexProgress {
+        workspace: workspace.to_string(),
+        phase: "metadata".to_string(),
+        current: pending.len(),
+        total,
+        file: String::new(),
+        large_files,
+        done: false,
+    });
+
+    // Phase 2: extract text outside any DB lock and update each file individually.
+    let pending_total = pending.len();
+    for (idx, item) in pending.into_iter().enumerate() {
+        if !include_large_files && item.size_bytes >= LARGE_FILE_DEFER_BYTES {
+            skipped += 1;
+            continue;
+        }
+
+        on_progress(IndexProgress {
+            workspace: workspace.to_string(),
+            phase: "content".to_string(),
+            current: idx + 1,
+            total: pending_total,
+            file: item.name.clone(),
+            large_files,
+            done: false,
+        });
+
+        let content = extract_text(&item.path);
+        if content.is_none() {
+            skipped += 1;
+        }
+
+        sqlx::query(
+            "UPDATE workspace_files SET content = $1, indexed_at = CURRENT_TIMESTAMP \
+             WHERE workspace = $2 AND path = $3",
+        )
+        .bind(content.as_deref())
+        .bind(workspace)
+        .bind(&item.relative)
+        .execute(pool)
+        .await
+        .map_err(|error| error.to_string())?;
+
+        sqlx::query("INSERT INTO workspace_files_fts (path, name, content) VALUES ($1, $2, $3)")
+            .bind(&item.relative)
+            .bind(&item.name)
+            .bind(content.as_deref().unwrap_or(""))
+            .execute(pool)
+            .await
+            .map_err(|error| error.to_string())?;
+
+        indexed += 1;
+    }
+
+    on_progress(IndexProgress {
+        workspace: workspace.to_string(),
+        phase: "done".to_string(),
+        current: pending_total,
+        total: pending_total,
+        file: String::new(),
+        large_files: if include_large_files { 0 } else { large_files },
+        done: true,
+    });
+
+    Ok(IndexSummary {
+        workspace: workspace.to_string(),
+        total_files: total,
+        indexed,
+        skipped,
+        failed,
+    })
+}
+
+/// The whole thing runs metadata-first, then per-file content extraction.
 pub async fn index_workspace(
+    pool: &SqlitePool,
+    workspace: &str,
+    root: &Path,
+) -> Result<IndexSummary, String> {
+    index_workspace_with_progress(pool, workspace, root, true, |_| {}).await
+}
+
+#[allow(dead_code)]
+async fn _legacy_index_workspace_unused(
     pool: &SqlitePool,
     workspace: &str,
     root: &Path,

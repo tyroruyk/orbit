@@ -24,9 +24,9 @@ use sqlx::{Row, SqlitePool};
 use crate::search;
 
 const OLLAMA_BASE_URL: &str = "http://127.0.0.1:11434";
-const CHUNK_TARGET_CHARS: usize = 1_000;
-const CHUNK_MAX_CHARS: usize = 1_400;
-const CHUNK_OVERLAP_CHARS: usize = 160;
+const CHUNK_TARGET_CHARS: usize = 600;
+const CHUNK_MAX_CHARS: usize = 850;
+const CHUNK_OVERLAP_CHARS: usize = 100;
 const RRF_K: f64 = 60.0;
 const SMALL_FOLDER_MAX_FILES: usize = 8;
 const SMALL_FOLDER_MAX_CHARS: usize = 16_000;
@@ -152,6 +152,214 @@ pub async fn ensure_chat_rag_schema(pool: &SqlitePool) -> Result<(), String> {
     }
 
     Ok(())
+}
+
+/// Level 0 Table of Contents for a document (or all indexed documents in a workspace).
+///
+/// Designed for 3B-4B models: returns a compact structural map (sections + chunk
+/// ranges + total chunk count) so small models can navigate arbitrarily large
+/// documents without loading them into context.
+pub async fn doc_toc(
+    pool: &SqlitePool,
+    workspace: &str,
+    file_path: Option<&str>,
+) -> Result<String, String> {
+    ensure_chat_rag_schema(pool).await?;
+
+    let target = file_path.map(str::trim).filter(|s| !s.is_empty());
+    let rows = if let Some(path) = target {
+        sqlx::query(
+            "SELECT file_path, heading, MIN(chunk_index) AS start_chunk, MAX(chunk_index) AS end_chunk, COUNT(*) AS chunks
+             FROM chat_file_chunks
+             WHERE workspace = $1 AND (file_path = $2 OR file_path LIKE '%' || $2)
+             GROUP BY file_path, heading
+             ORDER BY file_path ASC, start_chunk ASC
+             LIMIT 120",
+        )
+        .bind(workspace)
+        .bind(path)
+        .fetch_all(pool)
+        .await
+        .map_err(|e| format!("doc_toc query failed: {e}"))?
+    } else {
+        sqlx::query(
+            "SELECT file_path, '' AS heading, MIN(chunk_index) AS start_chunk, MAX(chunk_index) AS end_chunk, COUNT(*) AS chunks
+             FROM chat_file_chunks
+             WHERE workspace = $1
+             GROUP BY file_path
+             ORDER BY file_path ASC
+             LIMIT 120",
+        )
+        .bind(workspace)
+        .fetch_all(pool)
+        .await
+        .map_err(|e| format!("doc_toc query failed: {e}"))?
+    };
+
+    if rows.is_empty() {
+        return Ok(
+            "No indexed document sections found. Ensure the folder is indexed first.".to_string(),
+        );
+    }
+
+    let mut lines = Vec::with_capacity(rows.len() + 2);
+    lines.push(
+        "Document Table of Contents (use doc_read_range with start_chunk..end_chunk to inspect):"
+            .to_string(),
+    );
+    for row in rows {
+        let fp: String = row.get("file_path");
+        let heading: String = row.get("heading");
+        let start: i64 = row.get("start_chunk");
+        let end: i64 = row.get("end_chunk");
+        let count: i64 = row.get("chunks");
+        if heading.is_empty() {
+            lines.push(format!("- {fp} [chunks {start}..{end}, {count} total]"));
+        } else {
+            lines.push(format!("- {fp} | {heading} [chunks {start}..{end}]"));
+        }
+    }
+    Ok(lines.join("\n"))
+}
+
+/// Pinpoint lexical search within a single document (or workspace) returning
+/// compact, provenance-labeled snippets optimized for 3B-4B models.
+pub async fn doc_search(
+    pool: &SqlitePool,
+    workspace: &str,
+    file_path: Option<&str>,
+    query: &str,
+    limit: usize,
+) -> Result<String, String> {
+    ensure_chat_rag_schema(pool).await?;
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return Err("Missing 'query' for doc_search.".to_string());
+    }
+
+    let fts_terms: Vec<String> = trimmed
+        .split_whitespace()
+        .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric() && c != '_'))
+        .filter(|w| w.len() >= 2)
+        .map(|w| format!("\"{w}\""))
+        .collect();
+    if fts_terms.is_empty() {
+        return Ok("No searchable terms in query.".to_string());
+    }
+    let fts_query = fts_terms.join(" OR ");
+    let cap = limit.clamp(1, 10) as i64;
+    let target = file_path.map(str::trim).filter(|s| !s.is_empty());
+
+    let rows = if let Some(path) = target {
+        sqlx::query(
+            "SELECT c.file_path, c.chunk_index, c.heading, c.content
+             FROM chat_file_chunks_fts f
+             JOIN chat_file_chunks c ON c.id = f.rowid
+             WHERE f.chat_file_chunks_fts MATCH $1
+               AND c.workspace = $2
+               AND (c.file_path = $3 OR c.file_path LIKE '%' || $3)
+             ORDER BY bm25(chat_file_chunks_fts) ASC
+             LIMIT $4",
+        )
+        .bind(&fts_query)
+        .bind(workspace)
+        .bind(path)
+        .bind(cap)
+        .fetch_all(pool)
+        .await
+        .map_err(|e| format!("doc_search failed: {e}"))?
+    } else {
+        sqlx::query(
+            "SELECT c.file_path, c.chunk_index, c.heading, c.content
+             FROM chat_file_chunks_fts f
+             JOIN chat_file_chunks c ON c.id = f.rowid
+             WHERE f.chat_file_chunks_fts MATCH $1
+               AND c.workspace = $2
+             ORDER BY bm25(chat_file_chunks_fts) ASC
+             LIMIT $3",
+        )
+        .bind(&fts_query)
+        .bind(workspace)
+        .bind(cap)
+        .fetch_all(pool)
+        .await
+        .map_err(|e| format!("doc_search failed: {e}"))?
+    };
+
+    if rows.is_empty() {
+        return Ok(format!("No matches found for \"{trimmed}\"."));
+    }
+
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let fp: String = row.get("file_path");
+        let idx: i64 = row.get("chunk_index");
+        let heading: String = row.get("heading");
+        let content: String = row.get("content");
+        let snippet: String = content.chars().take(420).collect();
+        let header = if heading.is_empty() {
+            format!("[File: {fp} | Chunk {idx}]")
+        } else {
+            format!("[File: {fp} | Section: {heading} | Chunk {idx}]")
+        };
+        out.push(format!("{header}\n{snippet}"));
+    }
+    Ok(out.join("\n\n"))
+}
+
+/// Read an exact range of chunks from an indexed document (capped at 6 chunks
+/// per call so even 3B/4B models never overflow their context window).
+pub async fn doc_read_range(
+    pool: &SqlitePool,
+    workspace: &str,
+    file_path: &str,
+    start_chunk: i64,
+    end_chunk: i64,
+) -> Result<String, String> {
+    ensure_chat_rag_schema(pool).await?;
+    let path = file_path.trim();
+    if path.is_empty() {
+        return Err("Missing 'file_path' for doc_read_range.".to_string());
+    }
+    let start = start_chunk.max(0);
+    let end = end_chunk.max(start).min(start + 5); // max 6 chunks (~3.6k chars)
+
+    let rows = sqlx::query(
+        "SELECT file_path, chunk_index, heading, content
+         FROM chat_file_chunks
+         WHERE workspace = $1
+           AND (file_path = $2 OR file_path LIKE '%' || $2)
+           AND chunk_index BETWEEN $3 AND $4
+         ORDER BY chunk_index ASC",
+    )
+    .bind(workspace)
+    .bind(path)
+    .bind(start)
+    .bind(end)
+    .fetch_all(pool)
+    .await
+    .map_err(|e| format!("doc_read_range failed: {e}"))?;
+
+    if rows.is_empty() {
+        return Ok(format!(
+            "No chunks found for '{path}' in range {start}..{end}."
+        ));
+    }
+
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let fp: String = row.get("file_path");
+        let idx: i64 = row.get("chunk_index");
+        let heading: String = row.get("heading");
+        let content: String = row.get("content");
+        let header = if heading.is_empty() {
+            format!("[File: {fp} | Chunk {idx}]")
+        } else {
+            format!("[File: {fp} | Section: {heading} | Chunk {idx}]")
+        };
+        out.push(format!("{header}\n{content}"));
+    }
+    Ok(out.join("\n\n"))
 }
 
 fn clean_excerpt(raw: &str, max_chars: usize) -> String {

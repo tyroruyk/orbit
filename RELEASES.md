@@ -6,6 +6,18 @@ All notable changes and features in **ORBIT** are documented in this file.
 
 ---
 
+## v0.2.6
+
+### Highlights
+- **Large-Document, Small-Model Reading (3B–4B Ready)**: Lifted extraction ceilings (`256 MiB` document limit, `16 MiB` text content, `100` OCR PDF pages), tightened RAG chunks (`600`/`850` chars), and added hierarchical navigation tools (`doc_toc`, `doc_search`, `doc_read_range`) so even 3B–4B models can read huge documents without overflowing context.
+- **Metadata-First Indexing & Live Progress Bar**: Split workspace indexing into a fast metadata pass followed by non-blocking per-file content extraction (eliminating `database is locked` errors alongside a pool-wide 30s SQLite `busy_timeout`). Added a minimal live progress bar in the Summary tab, disabled the chatbox during metadata indexing, and added an **Index now / Later** prompt for files `>= 10 MB`.
+- **Expanded Tree-Sitter Code Graph**: Added **Java**, **C**, **C++**, and **C#** grammars and AST symbol/call extraction alongside Rust, TypeScript/TSX, JavaScript, and Python.
+- **Crash-Safe Generation & Mid-Stream Recovery**: Live in-flight draft checkpointing every 2s + on app close (`localStorage` → SQLite auto-recovery on reopen), partial-answer preservation on mid-stream errors with one-click **Retry / Continue**, and persistent `<HarnessConsole />` state across Settings and chat switches.
+- **Workspace & Provider Ergonomics**: Independent **Code** and **Chat** workspace lists, OS folder drag-and-drop with full-window drop guide, automatic pruning of deleted OS folders, **General Chat** mode, and provider/model visibility checkboxes + drag-and-drop reordering in **Settings → Providers**.
+- **UI Polish**: Integrated collapsible agent Todos into the **ResourceMeter** bar (expanding upward), softly pulsing filled message icon for active sessions, pill duration badge (`Working for` / `Worked for`), pinned **Add workspace folder…** button, and rounded dropdown scrollbars.
+
+---
+
 ## v0.2.5
 
 ### Highlights
