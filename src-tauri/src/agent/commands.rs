@@ -326,6 +326,7 @@ pub async fn agent_chat(
             "assistant",
             &response.content,
             tool_calls.as_ref(),
+            None,
             Some(&model),
             Some(turn_duration_ms),
         )
@@ -721,6 +722,7 @@ pub async fn append_agent_message(
     role: String,
     content: String,
     tool_calls: Option<Value>,
+    images: Option<Vec<String>>,
 ) -> Result<i64, String> {
     let pool = pool_for(&db);
     if !matches!(role.as_str(), "user" | "assistant" | "system") {
@@ -732,6 +734,7 @@ pub async fn append_agent_message(
         &role,
         &content,
         tool_calls.as_ref(),
+        images.as_deref(),
         None,
         None,
     )

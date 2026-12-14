@@ -190,6 +190,114 @@ async fn remove_workspace(db: State<'_, DbState>, path: String) -> Result<(), St
     db::remove_workspace(&db.pool, &path, &db.default_workspace).await
 }
 
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AttachedFilePayload {
+    kind: String,
+    name: String,
+    mime_type: String,
+    size_bytes: u64,
+    data_url: Option<String>,
+    text_content: Option<String>,
+    truncated: bool,
+}
+
+fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((triple >> 6) & 0x3F) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(triple & 0x3F) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+/// Read an arbitrary local file selected by the user for attachment to a session.
+/// Images are returned as base64 data URLs; documents/code/text use ORBIT's
+/// built-in extractor (PDF, DOCX, PPTX, XLSX, RTF, Markdown, source code, etc.).
+#[tauri::command]
+async fn read_attached_file(path: String) -> Result<AttachedFilePayload, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        const MAX_IMAGE_BYTES: u64 = 8 * 1024 * 1024;
+        const MAX_ATTACHED_TEXT_BYTES: usize = 120_000;
+
+        let file_path = PathBuf::from(path.trim());
+        let meta = std::fs::metadata(&file_path)
+            .map_err(|error| format!("Could not read file metadata: {error}"))?;
+        if !meta.is_file() {
+            return Err("Selected path is not a file.".to_string());
+        }
+        let size_bytes = meta.len();
+        let name = file_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("file")
+            .to_string();
+        let ext = file_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+
+        let image_mime = match ext.as_str() {
+            "png" => Some("image/png"),
+            "jpg" | "jpeg" => Some("image/jpeg"),
+            "webp" => Some("image/webp"),
+            "gif" => Some("image/gif"),
+            _ => None,
+        };
+
+        if let Some(mime) = image_mime {
+            if size_bytes > MAX_IMAGE_BYTES {
+                return Err(format!("{name} exceeds the 8 MiB image attachment limit."));
+            }
+            let bytes = std::fs::read(&file_path)
+                .map_err(|error| format!("Could not read image {name}: {error}"))?;
+            let data_url = format!("data:{mime};base64,{}", encode_base64(&bytes));
+            return Ok(AttachedFilePayload {
+                kind: "image".to_string(),
+                name,
+                mime_type: mime.to_string(),
+                size_bytes,
+                data_url: Some(data_url),
+                text_content: None,
+                truncated: false,
+            });
+        }
+
+        let extracted = extraction::extract_file(&file_path, &ext, size_bytes)?
+            .ok_or_else(|| format!("Unsupported or binary file type: {name}"))?;
+        let (text, cap_truncated) =
+            extraction::truncate_to_utf8_boundary(extracted.text, MAX_ATTACHED_TEXT_BYTES);
+
+        Ok(AttachedFilePayload {
+            kind: "file".to_string(),
+            name,
+            mime_type: "text/plain".to_string(),
+            size_bytes,
+            data_url: None,
+            text_content: Some(text),
+            truncated: extracted.truncated || cap_truncated,
+        })
+    })
+    .await
+    .map_err(|error| format!("Attachment reader failed: {error}"))?
+}
+
 /// Open a file inside a workspace using the OS default handler.
 #[tauri::command]
 async fn open_workspace_file(
@@ -277,6 +385,7 @@ pub fn run() {
             touch_workspace,
             remove_workspace,
             open_workspace_file,
+            read_attached_file,
             get_storage_stats,
             compact_storage,
             clear_code_graph_cache,

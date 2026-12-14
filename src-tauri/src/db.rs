@@ -155,6 +155,7 @@ pub async fn ensure_schema(pool: &SqlitePool) -> Result<(), String> {
             role TEXT NOT NULL,
             content TEXT NOT NULL DEFAULT '',
             tool_calls TEXT,
+            images TEXT,
             model TEXT,
             duration_ms INTEGER,
             created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
@@ -265,6 +266,13 @@ async fn add_missing_columns(pool: &SqlitePool) -> Result<(), String> {
             .map_err(|error| format!("Could not add agent_messages.duration_ms: {error}"))?;
     }
 
+    if !agent_messages_has_images(pool).await? {
+        sqlx::query("ALTER TABLE agent_messages ADD COLUMN images TEXT")
+            .execute(pool)
+            .await
+            .map_err(|error| format!("Could not add agent_messages.images: {error}"))?;
+    }
+
     // Which mode a session belongs to. Chat and Code each remember their own
     // folder and their own conversation, so a session has to say which list it
     // belongs in — a chat can hold a workspace too, so the workspace alone
@@ -320,6 +328,13 @@ async fn agent_messages_has_duration_ms(pool: &SqlitePool) -> Result<bool, Strin
         .await?
         .iter()
         .any(|column| column == "duration_ms"))
+}
+
+async fn agent_messages_has_images(pool: &SqlitePool) -> Result<bool, String> {
+    Ok(agent_messages_columns(pool)
+        .await?
+        .iter()
+        .any(|column| column == "images"))
 }
 
 /// The columns of the `agent_sessions` table, as they exist right now.

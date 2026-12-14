@@ -6,6 +6,16 @@ All notable changes and features in **ORBIT** are documented in this file.
 
 ---
 
+## v0.2.7
+
+### Highlights
+- **Session File & Image Attachments**: Added a native multi-file attachment picker (paperclip button in both **Code** and **Chat** modes) and clipboard image paste to attach PDF, DOCX, PPTX, XLSX, RTF, Markdown, code, text, and image files directly to any session. Powered by ORBIT's built-in document extractor with SQLite persistence (`agent_messages.images`), compact filename chips on user bubbles (with preserved extensions), inline composer notices, and clean **Copy** / **Undo** behavior.
+- **Reliable Shell Command Execution & Cancellation**: Fixed a bug where commands spawning backgrounded child processes (e.g. `cmd &`) could hang indefinitely waiting for stdout/stderr EOF and leave **Stop** stuck on `Stopping...`. Commands now run in their own Unix process group (`process_group(0)`), kill the full process tree on cancel/timeout, and use a bounded pipe-drain window.
+- **Improved Vision Capability Detection**: OpenAI-compatible providers now read modality metadata (`architecture.input_modalities`, `architecture.modality`, `capabilities.vision`) directly from `/v1/models` alongside an expanded fallback list (`deepseek-v4`, `llama-4`, `kimi`, `glm-4v`, etc.).
+- **Updater & Settings Polish**: Rendered release notes as Markdown on the Settings page (`react-markdown` + `remark-gfm`) and removed the sparkle icon from the updater banner.
+
+---
+
 ## v0.2.6
 
 ### Highlights

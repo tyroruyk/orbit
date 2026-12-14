@@ -1244,6 +1244,22 @@ fn run_command(workspace: &Workspace, arguments: &Value) -> Result<ToolOutcome, 
     run_command_cancellable(workspace, arguments, None)
 }
 
+/// Kill a spawned shell process and (on Unix) its entire process group so
+/// backgrounded grandchildren cannot outlive a cancelled or timed-out command.
+fn kill_process_tree(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        let pid = child.id();
+        let _ = std::process::Command::new("kill")
+            .args(["-9", &format!("-{pid}")])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+    let _ = child.kill();
+}
+
 /// Run a shell command with live cancellation polling and a 180s safety timeout.
 pub fn run_command_cancellable(
     workspace: &Workspace,
@@ -1252,7 +1268,8 @@ pub fn run_command_cancellable(
 ) -> Result<ToolOutcome, String> {
     use std::io::Read;
     use std::process::Stdio;
-    use std::sync::atomic::Ordering;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
     let command = arguments
@@ -1272,13 +1289,18 @@ pub fn run_command_cancellable(
     };
     #[cfg(not(target_os = "windows"))]
     let mut cmd = {
+        use std::os::unix::process::CommandExt;
         let mut c = std::process::Command::new("sh");
         c.args(["-c", command]);
+        // Place the shell in its own process group so cancel/timeout can kill
+        // the entire process tree instead of leaving orphaned children behind.
+        c.process_group(0);
         c
     };
 
     let mut child = cmd
         .current_dir(&cwd)
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -1287,19 +1309,43 @@ pub fn run_command_cancellable(
     let mut child_stdout = child.stdout.take();
     let mut child_stderr = child.stderr.take();
 
-    let out_handle = std::thread::spawn(move || {
-        let mut buf = Vec::new();
+    let stdout_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let stderr_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let stdout_done = Arc::new(AtomicBool::new(false));
+    let stderr_done = Arc::new(AtomicBool::new(false));
+
+    let out_buf_clone = Arc::clone(&stdout_buf);
+    let out_done_clone = Arc::clone(&stdout_done);
+    std::thread::spawn(move || {
         if let Some(ref mut s) = child_stdout {
-            let _ = s.read_to_end(&mut buf);
+            let mut chunk = [0u8; 4096];
+            while let Ok(n) = s.read(&mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                if let Ok(mut guard) = out_buf_clone.lock() {
+                    guard.extend_from_slice(&chunk[..n]);
+                }
+            }
         }
-        buf
+        out_done_clone.store(true, Ordering::Release);
     });
-    let err_handle = std::thread::spawn(move || {
-        let mut buf = Vec::new();
+
+    let err_buf_clone = Arc::clone(&stderr_buf);
+    let err_done_clone = Arc::clone(&stderr_done);
+    std::thread::spawn(move || {
         if let Some(ref mut s) = child_stderr {
-            let _ = s.read_to_end(&mut buf);
+            let mut chunk = [0u8; 4096];
+            while let Ok(n) = s.read(&mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                if let Ok(mut guard) = err_buf_clone.lock() {
+                    guard.extend_from_slice(&chunk[..n]);
+                }
+            }
         }
-        buf
+        err_done_clone.store(true, Ordering::Release);
     });
 
     let started = Instant::now();
@@ -1307,12 +1353,12 @@ pub fn run_command_cancellable(
 
     let status = loop {
         if cancelled.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
-            let _ = child.kill();
+            kill_process_tree(&mut child);
             let _ = child.wait();
             return Err("Command cancelled by user.".to_string());
         }
         if started.elapsed() > timeout {
-            let _ = child.kill();
+            kill_process_tree(&mut child);
             let _ = child.wait();
             return Err("Command timed out after 180 seconds.".to_string());
         }
@@ -1320,14 +1366,28 @@ pub fn run_command_cancellable(
             Ok(Some(status)) => break status,
             Ok(None) => std::thread::sleep(Duration::from_millis(25)),
             Err(error) => {
-                let _ = child.kill();
+                kill_process_tree(&mut child);
                 return Err(format!("Failed while waiting for command: {error}"));
             }
         }
     };
 
-    let stdout_bytes = out_handle.join().unwrap_or_default();
-    let stderr_bytes = err_handle.join().unwrap_or_default();
+    // Wait briefly for stdout/stderr readers to reach EOF. If a backgrounded
+    // grandchild (e.g. `cmd &`) inherited the pipe FDs, do not block forever.
+    let drain_deadline = Instant::now() + Duration::from_millis(500);
+    while !(stdout_done.load(Ordering::Acquire) && stderr_done.load(Ordering::Acquire)) {
+        if cancelled.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            kill_process_tree(&mut child);
+            return Err("Command cancelled by user.".to_string());
+        }
+        if Instant::now() >= drain_deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+
+    let stdout_bytes = stdout_buf.lock().map(|g| g.clone()).unwrap_or_default();
+    let stderr_bytes = stderr_buf.lock().map(|g| g.clone()).unwrap_or_default();
 
     let exit_code = status.code().unwrap_or(-1);
     let raw_stdout = String::from_utf8_lossy(&stdout_bytes);
@@ -2157,6 +2217,27 @@ mod tests {
             assert!(result.is_err());
             assert!(result.unwrap_err().contains("cancelled"));
             assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        }
+    }
+
+    #[test]
+    fn run_command_cancellable_does_not_hang_on_background_child_holding_pipes() {
+        #[cfg(unix)]
+        {
+            let temp = tempfile::tempdir().unwrap();
+            let workspace = Workspace::new(temp.path()).unwrap();
+
+            let started = std::time::Instant::now();
+            // Background child inherits stdout/stderr; shell exits immediately.
+            let result = run_command_cancellable(
+                &workspace,
+                &json!({ "command": "sleep 30 & echo done" }),
+                None,
+            );
+
+            let outcome = result.expect("command should finish without hanging on pipe EOF");
+            assert!(outcome.ui_result.contains("done"));
+            assert!(started.elapsed() < std::time::Duration::from_secs(3));
         }
     }
 }

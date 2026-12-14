@@ -38,6 +38,8 @@ pub struct StoredAgentMessage {
     pub role: String,
     pub content: String,
     pub tool_calls: Option<Value>,
+    #[serde(default)]
+    pub images: Option<Vec<String>>,
     /// The model that produced this message, for assistant turns.
     ///
     /// The transcript is re-read from disk after every turn, so an answer has
@@ -230,7 +232,7 @@ pub async fn list_messages(
     session_id: &str,
 ) -> Result<Vec<StoredAgentMessage>, String> {
     let rows = sqlx::query(
-        "SELECT id, session_id, role, content, tool_calls, model, duration_ms, created_at \
+        "SELECT id, session_id, role, content, tool_calls, images, model, duration_ms, created_at \
          FROM agent_messages WHERE session_id = $1 ORDER BY id ASC LIMIT 500",
     )
     .bind(session_id)
@@ -242,6 +244,7 @@ pub async fn list_messages(
         .iter()
         .map(|row| {
             let tool_calls: Option<String> = row.get("tool_calls");
+            let images: Option<String> = row.get("images");
             StoredAgentMessage {
                 id: row.get::<i64, _>("id"),
                 session_id: row.get::<String, _>("session_id"),
@@ -250,6 +253,10 @@ pub async fn list_messages(
                 tool_calls: tool_calls
                     .filter(|text| !text.is_empty())
                     .and_then(|text| serde_json::from_str(&text).ok()),
+                images: images
+                    .filter(|text| !text.is_empty())
+                    .and_then(|text| serde_json::from_str::<Vec<String>>(&text).ok())
+                    .filter(|list| !list.is_empty()),
                 model: row
                     .get::<Option<String>, _>("model")
                     .filter(|model| !model.trim().is_empty()),
@@ -270,21 +277,26 @@ pub async fn insert_message(
     role: &str,
     content: &str,
     tool_calls: Option<&Value>,
+    images: Option<&[String]>,
     model: Option<&str>,
     duration_ms: Option<i64>,
 ) -> Result<i64, String> {
     let serialized = tool_calls
         .map(|value| value.to_string())
         .unwrap_or_default();
+    let serialized_images = images
+        .filter(|list| !list.is_empty())
+        .and_then(|list| serde_json::to_string(list).ok());
 
     let result = sqlx::query(
-        "INSERT INTO agent_messages (session_id, role, content, tool_calls, model, duration_ms) \
-         VALUES ($1, $2, $3, $4, $5, $6)",
+        "INSERT INTO agent_messages (session_id, role, content, tool_calls, images, model, duration_ms) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7)",
     )
     .bind(session_id)
     .bind(role)
     .bind(content)
     .bind(serialized)
+    .bind(serialized_images)
     .bind(model.map(str::trim).filter(|value| !value.is_empty()))
     .bind(duration_ms)
     .execute(pool)
@@ -447,6 +459,7 @@ pub async fn fork_session(pool: &SqlitePool, source_id: &str) -> Result<AgentSes
             &msg.role,
             &msg.content,
             msg.tool_calls.as_ref(),
+            msg.images.as_deref(),
             msg.model.as_deref(),
             msg.duration_ms,
         )

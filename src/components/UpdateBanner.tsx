@@ -4,7 +4,7 @@ import remarkGfm from "remark-gfm";
 import { getVersion } from "@tauri-apps/api/app";
 import { check, type Update } from "@tauri-apps/plugin-updater";
 import { relaunch } from "@tauri-apps/plugin-process";
-import { AlertCircle, Download, RefreshCw, Sparkles, X } from "lucide-react";
+import { AlertCircle, Download, RefreshCw, X } from "lucide-react";
 
 export type UpdateStatus =
   | "idle"
@@ -203,13 +203,11 @@ export function UpdateBanner({ updater }: { updater: UpdaterState }) {
     >
       <div className="update-banner-header">
         <div className="update-banner-info">
-          <span className="update-banner-icon" aria-hidden="true">
-            {showInstallError ? (
+          {showInstallError && (
+            <span className="update-banner-icon" aria-hidden="true">
               <AlertCircle size={14} />
-            ) : (
-              <Sparkles size={14} />
-            )}
-          </span>
+            </span>
+          )}
           <div className="update-banner-title">
             {showInstallError
               ? `Failed to update to v${updater.version ?? ""}`

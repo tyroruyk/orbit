@@ -40,6 +40,8 @@ type ComposerProps = {
   selectedModelKey: string;
   supportsVision: boolean;
   attachments: ChatAttachment[];
+  attachmentNotice?: string | null;
+  onDismissAttachmentNotice?: () => void;
   harnessProfile: HarnessProfile;
   commandMode: CommandMode;
   thinkingPolicy: ThinkingPolicy;
@@ -51,6 +53,7 @@ type ComposerProps = {
   onSelectThinkingPolicy: (policy: ThinkingPolicy) => void;
   onOpenHarnessSettings: (tab: InspectorTab) => void;
   onAddAttachments: (files: FileList | File[]) => void;
+  onPickFiles: () => void;
   onRemoveAttachment: (id: string) => void;
   onChange: (value: string) => void;
   onSubmit: (text: string) => void;
@@ -99,8 +102,9 @@ const Composer = memo(function Composer({
   workspaceFiles,
   models,
   selectedModelKey,
-  supportsVision,
   attachments,
+  attachmentNotice,
+  onDismissAttachmentNotice,
   harnessProfile,
   commandMode,
   thinkingPolicy,
@@ -112,6 +116,7 @@ const Composer = memo(function Composer({
   onSelectThinkingPolicy,
   onOpenHarnessSettings,
   onAddAttachments,
+  onPickFiles,
   onRemoveAttachment,
   onChange,
   onSubmit,
@@ -276,11 +281,39 @@ const Composer = memo(function Composer({
         )}
 
       <div className={`composer-box ${disabled ? "is-disabled" : ""}`}>
+        {attachmentNotice && (
+          <div className="composer-attachment-notice" role="status">
+            <span>{attachmentNotice}</span>
+            {onDismissAttachmentNotice && (
+              <button
+                type="button"
+                className="composer-attachment-remove"
+                onClick={onDismissAttachmentNotice}
+                aria-label="Dismiss notice"
+              >
+                <X size={11} />
+              </button>
+            )}
+          </div>
+        )}
+
         {attachments.length > 0 && (
           <div className="composer-attachments">
             {attachments.map((att) => (
-              <div key={att.id} className="composer-attachment-chip">
-                <img src={att.dataUrl} alt={att.name} />
+              <div
+                key={att.id}
+                className="composer-attachment-chip"
+                title={
+                  att.kind === "file" && att.truncated
+                    ? `${att.name} (truncated to fit context)`
+                    : att.name
+                }
+              >
+                {att.kind === "image" && att.dataUrl ? (
+                  <img src={att.dataUrl} alt={att.name} />
+                ) : (
+                  <FileText size={13} className="composer-attachment-file-icon" />
+                )}
                 <span>{att.name}</span>
                 <button
                   type="button"
@@ -304,7 +337,7 @@ const Composer = memo(function Composer({
           onChange={(e) => onChange(e.target.value)}
           onKeyDown={handleKeyDown}
           onPaste={(e) => {
-            if (!supportsVision || disabled) return;
+            if (disabled) return;
             const imageFiles = Array.from(e.clipboardData.files).filter((f) =>
               f.type.startsWith("image/")
             );
@@ -337,18 +370,16 @@ const Composer = memo(function Composer({
 
         <div className="composer-footer">
           <div className="composer-controls">
-            {supportsVision && (
-              <button
-                type="button"
-                className="composer-attach-btn"
-                disabled={disabled || isStreaming}
-                onClick={() => fileInputRef.current?.click()}
-                title="Attach image (model supports vision)"
-                aria-label="Attach image"
-              >
-                <Paperclip size={14} />
-              </button>
-            )}
+            <button
+              type="button"
+              className="composer-attach-btn"
+              disabled={disabled || isStreaming}
+              onClick={onPickFiles}
+              title="Attach files or images to this session"
+              aria-label="Attach files"
+            >
+              <Paperclip size={14} />
+            </button>
 
             <CustomSelect
               value={selectedModelKey}
@@ -450,7 +481,7 @@ const Composer = memo(function Composer({
               <button
                 type="button"
                 className="composer-send-btn"
-                disabled={disabled || !value.trim()}
+                disabled={disabled || (!value.trim() && attachments.length === 0)}
                 onClick={() => onSubmit(value)}
                 title="Send message (Enter)"
                 aria-label="Send message"

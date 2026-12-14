@@ -26,6 +26,39 @@ import {
 import { formatModelLabel, formatModelTitle } from "../../lib/modelLabel";
 import type { ChatMessage, ToolExecutionTrace } from "../../lib/types";
 
+type ParsedUserFile = { name: string; stem: string; ext: string; truncated: boolean };
+
+function splitFileName(name: string): { stem: string; ext: string } {
+  const dot = name.lastIndexOf(".");
+  if (dot > 0 && dot < name.length - 1) {
+    return { stem: name.slice(0, dot), ext: name.slice(dot) };
+  }
+  return { stem: name, ext: "" };
+}
+
+export function parseUserAttachments(content: string): {
+  prompt: string;
+  files: ParsedUserFile[];
+} {
+  const files: ParsedUserFile[] = [];
+  const fileRegex =
+    /\n*<attached_file name="([^"]+)"( \(truncated\))?>[\s\S]*?<\/attached_file>/g;
+  const imageRegex = /\n*<attached_image name="([^"]+)"\s*\/>/g;
+  const prompt = content
+    .replace(imageRegex, (_match, name: string) => {
+      const { stem, ext } = splitFileName(name);
+      files.push({ name, stem, ext, truncated: false });
+      return "";
+    })
+    .replace(fileRegex, (_match, name: string, trunc?: string) => {
+      const { stem, ext } = splitFileName(name);
+      files.push({ name, stem, ext, truncated: Boolean(trunc) });
+      return "";
+    })
+    .trim();
+  return { prompt, files };
+}
+
 type ToolCallCardProps = {
   trace: ToolExecutionTrace;
 };
@@ -443,13 +476,17 @@ const MessageItem = memo(function MessageItem({
 
   const handleCopy = useCallback(async () => {
     try {
-      await navigator.clipboard.writeText(message.content);
+      const textToCopy =
+        message.role === "user"
+          ? parseUserAttachments(message.content).prompt
+          : message.content;
+      await navigator.clipboard.writeText(textToCopy);
       setCopied(true);
       window.setTimeout(() => setCopied(false), 1400);
     } catch {
       // Clipboard unavailable.
     }
-  }, [message.content]);
+  }, [message.content, message.role]);
 
   const fileEdits = useMemo(
     () =>
@@ -481,23 +518,45 @@ const MessageItem = memo(function MessageItem({
   }
 
   if (message.role === "user") {
+    const { prompt: userPrompt, files: attachedFiles } = parseUserAttachments(
+      message.content
+    );
+    // Fallback chips for any legacy image message persisted before `<attached_image>` tags.
+    const displayFiles =
+      attachedFiles.length > 0
+        ? attachedFiles
+        : (message.images ?? []).map((_src, idx) => ({
+            name: `attachment-${idx + 1}.png`,
+            stem: `attachment-${idx + 1}`,
+            ext: ".png",
+            truncated: false,
+          }));
     return (
       <div className={`msg-item-wrap msg-row-user ${animate ? "msg-animate" : ""}`}>
         <div className="msg-user-col">
           <div className="msg-user-bubble">
-            {message.images && message.images.length > 0 && (
-              <div className="msg-user-images">
-                {message.images.map((src, idx) => (
-                  <img
-                    key={idx}
-                    src={src}
-                    alt={`Attachment ${idx + 1}`}
-                    className="msg-user-thumb"
-                  />
+            {displayFiles.length > 0 && (
+              <div className="msg-user-attachments">
+                {displayFiles.map((file, idx) => (
+                  <span
+                    key={`file-${idx}`}
+                    className="msg-user-file-chip"
+                    title={
+                      file.truncated
+                        ? `${file.name} (truncated to fit context)`
+                        : file.name
+                    }
+                  >
+                    <FileText size={12} className="msg-user-file-chip-icon" />
+                    <span className="msg-user-file-stem">{file.stem}</span>
+                    {file.ext && (
+                      <span className="msg-user-file-ext">{file.ext}</span>
+                    )}
+                  </span>
                 ))}
               </div>
             )}
-            <div className="msg-user-text">{message.content}</div>
+            {userPrompt && <div className="msg-user-text">{userPrompt}</div>}
           </div>
 
           <div className="msg-user-actions">

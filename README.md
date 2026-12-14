@@ -8,7 +8,7 @@
 </p>
 
 <p align="center">
-  <a href="RELEASES.md"><img alt="Version" src="https://img.shields.io/badge/version-v0.2.6-8B7CF6?style=for-the-badge&labelColor=0B0B0C"></a>
+  <a href="RELEASES.md"><img alt="Version" src="https://img.shields.io/badge/version-v0.2.7-8B7CF6?style=for-the-badge&labelColor=0B0B0C"></a>
   <a href="https://github.com/tyroruyk/orbit"><img alt="Tauri + Rust" src="https://img.shields.io/badge/Tauri_2-Rust_+_React-FF8A2A?style=for-the-badge&labelColor=0B0B0C"></a>
   <a href="https://ollama.com"><img alt="Local Ollama" src="https://img.shields.io/badge/Ollama-Local_First-0E9FD8?style=for-the-badge&labelColor=0B0B0C"></a>
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-3A78FF?style=for-the-badge&labelColor=0B0B0C"></a>
@@ -78,6 +78,7 @@ Most AI tools force a choice between a cloud coding agent and a local chat app. 
 ## Capabilities
 
 - **Two Independent Modes**: **Chat** and **Code** each keep their own workspace list, active folder, and conversation history.
+- **Session File & Image Attachments**: Attach PDF, DOCX, PPTX, XLSX, RTF, Markdown, source code, plain text, and images directly to any Chat or Code session (native picker or clipboard paste), persisted in SQLite across restarts.
 - **Diff-First Editing & Undo**: Collapsible **Edited files** summary (`+added` / `-removed` lines) and per-turn file restore.
 - **Live Telemetry**: Dynamic model context windows, live `Working for` / `Worked for` turn duration badge, and clickable round meter bar.
 - **Zero-Loss Reliability**: Periodic draft checkpointing (`localStorage` + SQLite), partial-answer preservation on mid-stream errors with one-click **Retry / Continue**, and pool-wide SQLite `busy_timeout`.

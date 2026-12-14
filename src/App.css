@@ -2882,6 +2882,20 @@ kbd {
   color: var(--text-0);
 }
 
+.composer-attachment-notice {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 8px;
+  margin-bottom: 4px;
+  border-radius: 7px;
+  background: var(--bg-3);
+  border: 1px solid var(--border);
+  font-size: 11.5px;
+  color: var(--text-2);
+}
+
 .composer-attachments {
   display: flex;
   flex-wrap: wrap;
@@ -2957,6 +2971,43 @@ kbd {
   border-radius: 7px;
   border: 1px solid var(--border);
   object-fit: cover;
+}
+
+.msg-user-attachments {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 6px;
+}
+
+.msg-user-file-chip {
+  display: inline-flex;
+  align-items: center;
+  max-width: 200px;
+  padding: 3px 8px;
+  border-radius: 5px;
+  background: var(--bg-2);
+  border: 1px solid var(--border);
+  font-size: 11.5px;
+  color: var(--text-1);
+}
+
+.msg-user-file-chip-icon {
+  color: var(--text-2);
+  flex-shrink: 0;
+  margin-right: 5px;
+}
+
+.msg-user-file-stem {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.msg-user-file-ext {
+  flex-shrink: 0;
+  color: var(--text-1);
 }
 
 .composer-mode-btn {
@@ -4507,7 +4558,6 @@ kbd {
 
 .update-banner-notes {
   margin: 0;
-  padding-left: 22px;
   font-size: 12px;
   line-height: 1.45;
   color: var(--text-2);
@@ -4516,6 +4566,10 @@ kbd {
   -webkit-box-orient: vertical;
   overflow: hidden;
   white-space: pre-wrap;
+}
+
+.update-banner.is-error .update-banner-notes {
+  padding-left: 22px;
 }
 
 .update-banner-actions {
@@ -4622,14 +4676,51 @@ kbd {
   margin-bottom: 6px;
 }
 
-.settings-update-notes p {
-  margin: 0;
+.settings-update-notes-md {
+  max-height: 220px;
+  overflow-y: auto;
   font-size: 12.5px;
   line-height: 1.55;
   color: var(--text-1);
-  white-space: pre-wrap;
-  max-height: 180px;
-  overflow-y: auto;
+}
+
+.settings-update-notes-md > *:first-child {
+  margin-top: 0;
+}
+
+.settings-update-notes-md > *:last-child {
+  margin-bottom: 0;
+}
+
+.settings-update-notes-md h1,
+.settings-update-notes-md h2,
+.settings-update-notes-md h3 {
+  margin: 8px 0 4px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-0);
+}
+
+.settings-update-notes-md p {
+  margin: 4px 0;
+}
+
+.settings-update-notes-md ul,
+.settings-update-notes-md ol {
+  margin: 4px 0;
+  padding-left: 18px;
+}
+
+.settings-update-notes-md li {
+  margin: 2px 0;
+}
+
+.settings-update-notes-md code {
+  font-size: 11.5px;
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: var(--bg-2);
+  border: 1px solid var(--border);
 }
 
 /* ---------- Reduced motion ---------- */

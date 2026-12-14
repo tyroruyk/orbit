@@ -1,4 +1,6 @@
 import { useEffect, useState } from "react";
+import ReactMarkdown from "react-markdown";
+import remarkGfm from "remark-gfm";
 import { invoke } from "@tauri-apps/api/core";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import {
@@ -460,7 +462,7 @@ export default function SettingsPage({
             <div className="settings-row">
               <div className="settings-row-label">
                 <strong>
-                  ORBIT v{updater.currentVersion ?? "0.2.6"}
+                  ORBIT v{updater.currentVersion ?? "0.2.7"}
                 </strong>
                 <span>
                   {updater.status === "checking"
@@ -551,7 +553,11 @@ export default function SettingsPage({
                   <div className="settings-update-notes-label">
                     Release notes · v{updater.version}
                   </div>
-                  <p>{updater.notes}</p>
+                  <div className="settings-update-notes-md">
+                    <ReactMarkdown remarkPlugins={[remarkGfm]}>
+                      {updater.notes}
+                    </ReactMarkdown>
+                  </div>
                 </div>
               )}
           </section>
@@ -559,7 +565,7 @@ export default function SettingsPage({
           {/* Quiet Footer */}
           <footer className="settings-footer">
             <span>
-              ORBIT Harness · v{updater.currentVersion ?? "0.2.6"} · Local-first
+              ORBIT Harness · v{updater.currentVersion ?? "0.2.7"} · Local-first
               private workspace
             </span>
             <button

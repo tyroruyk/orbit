@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { open } from "@tauri-apps/plugin-dialog";
 import {
   AlertTriangle,
   Folder,
@@ -37,7 +38,7 @@ import type {
 import ApprovalCard from "./ApprovalCard";
 import Composer from "./Composer";
 import ConsoleTopbar from "./ConsoleTopbar";
-import MessageItem from "./MessageItem";
+import MessageItem, { parseUserAttachments } from "./MessageItem";
 import ResourceMeter from "./ResourceMeter";
 import { useAgentStream } from "./useAgentStream";
 
@@ -152,6 +153,7 @@ function storedToChat(msg: StoredAgentMessage): ChatMessage {
         : "assistant",
     content: msg.content,
     toolCalls: msg.toolCalls ?? undefined,
+    images: msg.images && msg.images.length > 0 ? msg.images : undefined,
     model: msg.model ?? undefined,
     durationMs:
       msg.durationMs != null && msg.durationMs >= 0
@@ -262,6 +264,7 @@ export default function HarnessConsole({
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [input, setInput] = useState("");
   const [attachments, setAttachments] = useState<ChatAttachment[]>([]);
+  const [attachmentNotice, setAttachmentNotice] = useState<string | null>(null);
   const [strictFolder, setStrictFolder] = useState(false);
   const [isStreaming, setIsStreaming] = useState(false);
   const [isStopping, setIsStopping] = useState(false);
@@ -768,7 +771,15 @@ export default function HarnessConsole({
       }
 
       setMessages((prev) => prev.slice(0, idx));
-      setInput(undoTarget.content);
+      const cleanPrompt = parseUserAttachments(undoTarget.content).prompt;
+      const restoredInput =
+        cleanPrompt === "Please review the attached file(s)." ||
+        cleanPrompt === "Please review the attached image(s)."
+          ? ""
+          : cleanPrompt;
+      setInput(restoredInput);
+      setAttachments([]);
+      setAttachmentNotice(null);
       setUndoTarget(null);
       onTurnCompleted(edits.length > 0);
     } catch (error) {
@@ -789,18 +800,11 @@ export default function HarnessConsole({
     }
   }, [mode, undoTarget, workspace, isUndoing, messages, session, onTurnCompleted]);
 
-  // Clear pending attachments if switching to a non-vision model.
-  useEffect(() => {
-    if (!supportsVision) {
-      setAttachments([]);
-    }
-  }, [supportsVision]);
-
   const handleAddAttachments = useCallback((files: FileList | File[]) => {
     const MAX_BYTES = 8 * 1024 * 1024;
     const list = Array.from(files)
       .filter((f) => f.type.startsWith("image/") && f.size <= MAX_BYTES)
-      .slice(0, 4);
+      .slice(0, 6);
 
     for (const file of list) {
       const reader = new FileReader();
@@ -808,11 +812,12 @@ export default function HarnessConsole({
         if (typeof reader.result !== "string") return;
         const dataUrl = reader.result;
         setAttachments((prev) => {
-          if (prev.length >= 4) return prev;
+          if (prev.length >= 6) return prev;
           return [
             ...prev,
             {
               id: `att_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+              kind: "image",
               name: file.name || "image.png",
               dataUrl,
               mimeType: file.type,
@@ -839,10 +844,68 @@ export default function HarnessConsole({
     ]);
   }, []);
 
+  const handlePickFiles = useCallback(async () => {
+    try {
+      const picked = await open({
+        directory: false,
+        multiple: true,
+        title: "Attach files to session",
+      });
+      if (!picked) return;
+      const paths = Array.isArray(picked) ? picked : [picked];
+      const errors: string[] = [];
+      for (const filePath of paths.slice(0, 6)) {
+        try {
+          const payload = await invoke<{
+            kind: "image" | "file";
+            name: string;
+            mimeType: string;
+            sizeBytes: number;
+            dataUrl?: string | null;
+            textContent?: string | null;
+            truncated: boolean;
+          }>("read_attached_file", { path: filePath });
+
+          setAttachments((prev) => {
+            if (prev.length >= 6) return prev;
+            return [
+              ...prev,
+              {
+                id: `att_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+                kind: payload.kind,
+                name: payload.name,
+                mimeType: payload.mimeType,
+                sizeBytes: payload.sizeBytes,
+                dataUrl: payload.dataUrl ?? undefined,
+                textContent: payload.textContent ?? undefined,
+                truncated: payload.truncated,
+              },
+            ];
+          });
+        } catch (err) {
+          errors.push(
+            typeof err === "string"
+              ? err
+              : err instanceof Error
+                ? err.message
+                : `Could not attach ${filePath}`
+          );
+        }
+      }
+      if (errors.length > 0) {
+        setAttachmentNotice(errors.join(" "));
+      } else {
+        setAttachmentNotice(null);
+      }
+    } catch {
+      // User cancelled or dialog unavailable.
+    }
+  }, []);
+
   const sendPrompt = useCallback(
     async (rawText: string) => {
       const trimmed = rawText.trim();
-      if (!trimmed || isStreaming) return;
+      if ((!trimmed && attachments.length === 0) || isStreaming) return;
       if (mode === "code" && !workspace) return;
 
       // 1. Handle slash commands locally in Code mode (or /clear in Chat mode).
@@ -916,16 +979,40 @@ export default function HarnessConsole({
       }
 
       setInput("");
+      const imageAttachments = attachments.filter(
+        (a) => a.kind === "image" && a.dataUrl
+      );
       const attachedImages =
-        supportsVision && attachments.length > 0
-          ? attachments.map((a) => a.dataUrl)
+        imageAttachments.length > 0
+          ? imageAttachments.map((a) => a.dataUrl as string)
           : undefined;
+      const attachedFiles = attachments.filter(
+        (a) => a.kind === "file" && a.textContent !== undefined
+      );
       setAttachments([]);
+      setAttachmentNotice(null);
+
+      const basePrompt =
+        trimmed ||
+        (attachedFiles.length > 0
+          ? "Please review the attached file(s)."
+          : "Please review the attached image(s).");
+      const attachmentBlocks = [
+        ...imageAttachments.map((img) => `<attached_image name="${img.name}" />`),
+        ...attachedFiles.map((f) => {
+          const truncNote = f.truncated ? " (truncated)" : "";
+          return `<attached_file name="${f.name}"${truncNote}>\n${f.textContent}\n</attached_file>`;
+        }),
+      ];
+      const finalContent =
+        attachmentBlocks.length > 0
+          ? [basePrompt, ...attachmentBlocks].join("\n\n")
+          : basePrompt;
 
       const isBrandNewSession = session === null;
       let activeSession = session;
       if (!activeSession) {
-        const created = await onEnsureSession(trimmed);
+        const created = await onEnsureSession(basePrompt);
         if (!created) return;
         justCreatedSessionIdRef.current = created.id;
         activeSession = created;
@@ -934,7 +1021,7 @@ export default function HarnessConsole({
       const userMsg: ChatMessage = {
         id: `u_${Date.now()}`,
         role: "user",
-        content: trimmed,
+        content: finalContent,
         images: attachedImages,
       };
       const nextHistory = [...messages, userMsg];
@@ -947,8 +1034,9 @@ export default function HarnessConsole({
         userDbId = await invoke<number>("append_agent_message", {
           sessionId: activeSession.id,
           role: "user",
-          content: trimmed,
+          content: finalContent,
           toolCalls: null,
+          images: attachedImages ?? null,
         });
         if (userDbId !== undefined) {
           setMessages((prev) =>
@@ -1169,7 +1257,7 @@ export default function HarnessConsole({
             sessionId: currentSessionId,
             model: modelId,
             provider: providerId,
-            prompt: trimmed,
+            prompt: basePrompt,
           })
             .then(() => onTurnCompleted(false))
             .catch(() => {});
@@ -1466,6 +1554,8 @@ export default function HarnessConsole({
           selectedModelKey={selectedModelKey}
           supportsVision={supportsVision}
           attachments={attachments}
+          attachmentNotice={attachmentNotice}
+          onDismissAttachmentNotice={() => setAttachmentNotice(null)}
           harnessProfile={harnessProfile}
           commandMode={commandMode}
           thinkingPolicy={thinkingPolicy}
@@ -1477,6 +1567,7 @@ export default function HarnessConsole({
           onSelectThinkingPolicy={onSelectThinkingPolicy}
           onOpenHarnessSettings={onToggleInspector}
           onAddAttachments={handleAddAttachments}
+          onPickFiles={handlePickFiles}
           onRemoveAttachment={handleRemoveAttachment}
           onChange={setInput}
           onSubmit={(text) => void sendPrompt(text)}

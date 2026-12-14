@@ -92,22 +92,69 @@ impl OpenAiProvider {
     }
 
     /// Best-effort lookup of the model's context window from `/models`.
+    /// Query `/models` for the model's context window and vision modality metadata.
     ///
     /// Many OpenAI-compatible servers (OpenRouter, vLLM, LiteLLM, LM Studio,
-    /// Together, etc.) attach a context length field to each model entry.
-    /// Returns `None` if the server does not report one.
-    async fn fetch_context_window(&self, model: &str) -> Option<usize> {
-        let response = self
-            .request(reqwest::Method::GET, "/models")
-            .send()
-            .await
-            .ok()?;
-        if !response.status().is_success() {
-            return None;
-        }
-        let payload: Value = response.json().await.ok()?;
-        extract_openai_context_window(&payload, model)
+    /// Together, etc.) attach `context_length` and `architecture.input_modalities`
+    /// to each model entry.
+    async fn fetch_model_metadata(&self, model: &str) -> (Option<usize>, Option<bool>) {
+        let response = match self.request(reqwest::Method::GET, "/models").send().await {
+            Ok(resp) if resp.status().is_success() => resp,
+            _ => return (None, None),
+        };
+        let payload: Value = match response.json().await {
+            Ok(v) => v,
+            Err(_) => return (None, None),
+        };
+        (
+            extract_openai_context_window(&payload, model),
+            extract_openai_supports_vision(&payload, model),
+        )
     }
+}
+
+/// Extract whether a model supports image input from a `/v1/models` payload,
+/// if the provider reports modality metadata (e.g. OpenRouter's
+/// `architecture.input_modalities` or `architecture.modality`).
+fn extract_openai_supports_vision(payload: &Value, model: &str) -> Option<bool> {
+    let entries = payload.get("data").and_then(Value::as_array)?;
+    let entry = entries
+        .iter()
+        .find(|item| item.get("id").and_then(Value::as_str) == Some(model))?;
+
+    if let Some(modalities) = entry
+        .get("architecture")
+        .and_then(|arch| arch.get("input_modalities"))
+        .and_then(Value::as_array)
+        .or_else(|| entry.get("input_modalities").and_then(Value::as_array))
+    {
+        return Some(
+            modalities
+                .iter()
+                .filter_map(Value::as_str)
+                .any(|m| m.eq_ignore_ascii_case("image")),
+        );
+    }
+
+    if let Some(modality) = entry
+        .get("architecture")
+        .and_then(|arch| arch.get("modality"))
+        .and_then(Value::as_str)
+    {
+        let input_side = modality.split("->").next().unwrap_or(modality);
+        return Some(input_side.to_ascii_lowercase().contains("image"));
+    }
+
+    if let Some(flag) = entry
+        .get("capabilities")
+        .and_then(|c| c.get("vision"))
+        .and_then(Value::as_bool)
+        .or_else(|| entry.get("supports_vision").and_then(Value::as_bool))
+    {
+        return Some(flag);
+    }
+
+    None
 }
 
 /// Extract a model's context window from a `/v1/models` payload, if reported.
@@ -350,7 +397,7 @@ impl Provider for OpenAiProvider {
             // assumed rather than probed: the model is given the tools, and if it
             // does not support them the agent's own dispatch gate still applies.
             let lower = model.to_lowercase();
-            let supports_vision = [
+            let heuristic_vision = [
                 "gpt-4o",
                 "gpt-4.1",
                 "gpt-4.5",
@@ -364,6 +411,15 @@ impl Provider for OpenAiProvider {
                 "claude-opus",
                 "claude-haiku",
                 "gemini",
+                "deepseek-v4",
+                "deepseek-4",
+                "llama-4",
+                "kimi",
+                "glm-4v",
+                "glm-4.5v",
+                "glm-4.6v",
+                "internvl",
+                "molmo",
                 "vision",
                 "-vl",
                 "vl-",
@@ -400,7 +456,8 @@ impl Provider for OpenAiProvider {
             .iter()
             .any(|needle| lower.contains(needle));
 
-            let context_window = self.fetch_context_window(model).await;
+            let (context_window, api_vision) = self.fetch_model_metadata(model).await;
+            let supports_vision = api_vision.unwrap_or(heuristic_vision);
 
             let capabilities = ModelCapabilities {
                 supports_thinking,

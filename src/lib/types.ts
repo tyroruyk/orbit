@@ -89,6 +89,7 @@ export type StoredAgentMessage = {
   role: string;
   content: string;
   toolCalls?: ToolExecutionTrace[] | null;
+  images?: string[] | null;
   /** The model that produced this message, for assistant turns. */
   model?: string | null;
   /** Wall-clock duration of the assistant turn in milliseconds. */
@@ -98,9 +99,13 @@ export type StoredAgentMessage = {
 
 export type ChatAttachment = {
   id: string;
+  kind: "image" | "file";
   name: string;
-  dataUrl: string;
   mimeType: string;
+  dataUrl?: string;
+  textContent?: string;
+  sizeBytes?: number;
+  truncated?: boolean;
 };
 
 export type ChatSource = {

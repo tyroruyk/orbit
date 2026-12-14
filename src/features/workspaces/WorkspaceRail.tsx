@@ -812,7 +812,7 @@ const WorkspaceRail = memo(function WorkspaceRail({
         >
           <Settings size={15} />
           <span>Settings</span>
-          <span className="rail-version">v0.2.6</span>
+          <span className="rail-version">v0.2.7</span>
         </button>
       </div>
     </aside>
