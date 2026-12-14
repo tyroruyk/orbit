@@ -19,6 +19,7 @@ pub mod playbook;
 pub mod probe;
 pub mod providers;
 pub mod sessions;
+pub mod skills;
 pub mod subagents;
 pub mod thinking;
 pub mod tools;
@@ -79,10 +80,11 @@ impl HarnessProfile {
     /// Filter the registered tool definitions for this concrete profile.
     pub fn filter_tools(self, tools: Vec<Value>) -> Vec<Value> {
         let allowed: Option<&[&str]> = match self {
-            Self::FreeHand => Some(&["run_command", "manage_context"]),
+            Self::FreeHand => Some(&["run_command", "manage_context", "read_skill"]),
             Self::Hybrid => Some(&[
                 "run_command",
                 "manage_context",
+                "read_skill",
                 "find_symbol",
                 "query_graph",
                 "explain_symbol",
@@ -646,18 +648,25 @@ pub async fn run_agent_turn(
     let provider = state.provider_for_id(provider_id);
 
     let agents = subagents::load_agents(workspace.root());
+    let disabled_skills = match pool {
+        Some(p) => skills::load_disabled_skills(p).await,
+        None => std::collections::HashSet::new(),
+    };
+    let loaded_skills = skills::load_skills(Some(workspace.root()), &disabled_skills);
     let resolved_profile = harness_profile.resolve(provider_id);
 
     let system_prompt = if let Some(ref chat_ctx) = chat_mode {
         chat_ctx.system_prompt.clone()
     } else if enable_tools {
-        build_system_prompt_for_profile(
+        let mut p = build_system_prompt_for_profile(
             resolved_profile,
             &workspace.display_root(),
             graph,
             project_memory,
             &agents,
-        )
+        );
+        p.push_str(&skills::roster_prompt(&loaded_skills));
+        p
     } else {
         "You are ORBIT, a helpful, concise, private AI assistant. \
          Answer clearly and directly, using Markdown formatting when helpful."
@@ -670,6 +679,18 @@ pub async fn run_agent_turn(
     })];
     for message in messages {
         conversation.push(message.to_json());
+    }
+    if chat_mode.is_none()
+        && let Some(last_user) = messages.iter().rev().find(|m| m.role == "user")
+        && let Some((skill, body)) = skills::match_slash_skill(&loaded_skills, &last_user.content)
+    {
+        conversation.push(json!({
+            "role": "system",
+            "content": format!(
+                "The user explicitly invoked skill `/{}` ({}). Follow these instructions:\n\n{}",
+                skill.name, skill.path, body
+            ),
+        }));
     }
 
     let (tool_definitions, allowed_chat_tools) = if let Some(ref chat_ctx) = chat_mode {
@@ -712,6 +733,7 @@ pub async fn run_agent_turn(
         command_mode,
         permissions,
         agents: &agents,
+        skills: &loaded_skills,
         on_event,
         allowed_tools: allowed_chat_tools.as_deref(),
         approval_channel: None,
@@ -961,6 +983,7 @@ struct LoopContext<'a> {
     command_mode: CommandMode,
     permissions: &'a PermissionSet,
     agents: &'a [subagents::AgentDefinition],
+    skills: &'a [skills::SkillInfo],
     on_event: &'a Channel<AgentEvent>,
     /// The tools this loop may dispatch.
     ///
@@ -1308,6 +1331,7 @@ async fn run_loop_inner<'a>(
                 run_tool_call(context, call, &call_id).await
             };
 
+            let canonical_name = tools::canonical_tool_name(&call.name);
             let trace = match &outcome {
                 Ok(outcome) => {
                     let mut arguments = call.arguments.clone();
@@ -1316,9 +1340,9 @@ async fn run_loop_inner<'a>(
                     }
                     ToolExecutionTrace {
                         id: call_id.clone(),
-                        name: call.name.clone(),
+                        name: canonical_name.to_string(),
                         arguments,
-                        summary: tools::summarize_tool_call(&call.name, &call.arguments),
+                        summary: tools::summarize_tool_call(canonical_name, &call.arguments),
                         status: "completed".into(),
                         result: Some(outcome.outcome.ui_result.clone()),
                         error: None,
@@ -1327,9 +1351,9 @@ async fn run_loop_inner<'a>(
                 }
                 Err(error) => ToolExecutionTrace {
                     id: call_id.clone(),
-                    name: call.name.clone(),
+                    name: canonical_name.to_string(),
                     arguments: call.arguments.clone(),
-                    summary: tools::summarize_tool_call(&call.name, &call.arguments),
+                    summary: tools::summarize_tool_call(canonical_name, &call.arguments),
                     status: error.status.clone(),
                     result: None,
                     error: Some(error.message.clone()),
@@ -1528,14 +1552,15 @@ async fn run_tool_call(
     call_id: &str,
 ) -> Result<ToolOutcome, ToolFailure> {
     let started = std::time::Instant::now();
-    let summary = tools::summarize_tool_call(&call.name, &call.arguments);
+    let canonical_name = tools::canonical_tool_name(&call.name);
+    let summary = tools::summarize_tool_call(canonical_name, &call.arguments);
 
     // The tool schemas offered to the model are a suggestion, not a control.
     // A model can ask for any tool by name, so the allowlist is enforced here,
     // at dispatch.
-    if !tool_is_allowed(context.allowed_tools, &call.name) {
+    if !tool_is_allowed(context.allowed_tools, canonical_name) {
         return Err(ToolFailure {
-            message: format!("This agent is not allowed to use '{}'.", call.name),
+            message: format!("This agent is not allowed to use '{}'.", canonical_name),
             status: "blocked".into(),
             duration_ms: started.elapsed().as_millis() as u64,
         });
@@ -1547,7 +1572,7 @@ async fn run_tool_call(
     // A file change is prepared *before* the user is asked, so the approval
     // card can show the diff that would result rather than just the request.
     // Preparation does not touch the disk.
-    let prepared_change: Option<(tools::FileChange, PathBuf)> = match call.name.as_str() {
+    let prepared_change: Option<(tools::FileChange, PathBuf)> = match canonical_name {
         "write_file" => match tools::prepare_write(context.workspace, &call.arguments) {
             Ok(prepared) => Some(prepared),
             Err(error) => {
@@ -1568,7 +1593,7 @@ async fn run_tool_call(
     match decide(
         context.permissions,
         context.command_mode,
-        &call.name,
+        canonical_name,
         &call.arguments,
     ) {
         Gate::Proceed => {}
@@ -1578,11 +1603,11 @@ async fn run_tool_call(
         Gate::Ask
             if context
                 .state
-                .is_tool_allowed_for_session(&context.session_id, &call.name) => {}
+                .is_tool_allowed_for_session(&context.session_id, canonical_name) => {}
         Gate::Ask => {
             let awaiting_trace = ToolExecutionTrace {
                 id: call_id.to_string(),
-                name: call.name.clone(),
+                name: canonical_name.to_string(),
                 arguments: call.arguments.clone(),
                 summary: summary.clone(),
                 status: "awaiting_approval".into(),
@@ -1657,7 +1682,7 @@ async fn run_tool_call(
     } else {
         let start_trace = ToolExecutionTrace {
             id: call_id.to_string(),
-            name: call.name.clone(),
+            name: canonical_name.to_string(),
             arguments: call.arguments.clone(),
             summary: summary.clone(),
             status: "running".into(),
@@ -1684,7 +1709,7 @@ async fn run_tool_call(
                 }));
             }
             result
-        } else if call.name == "run_command" {
+        } else if canonical_name == "run_command" {
             let ws = context.workspace.clone();
             let args = call.arguments.clone();
             let flag = context.cancelled.map(|t| Arc::clone(t.flag()));
@@ -1694,11 +1719,22 @@ async fn run_tool_call(
             .await
             .map_err(|error| format!("Command task failed: {error}"))
             .and_then(|res| res)
-        } else if call.name == "delegate" {
+        } else if canonical_name == "read_skill" {
+            let name = call
+                .arguments
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let path = call.arguments.get("path").and_then(|v| v.as_str());
+            skills::read_skill_file(context.skills, name, path).map(|content| tools::ToolOutcome {
+                ui_result: format!("Loaded skill '{name}'"),
+                content_for_model: content,
+            })
+        } else if canonical_name == "delegate" {
             run_delegate(context, &call.arguments).await
-        } else if call.name == "probe_approaches" {
+        } else if canonical_name == "probe_approaches" {
             run_probe_approaches(context, &call.arguments).await
-        } else if call.name == "search_workspace" {
+        } else if canonical_name == "search_workspace" {
             match context.pool {
                 Some(pool) => {
                     let workspace_key = context.workspace.display_root();
@@ -1706,18 +1742,15 @@ async fn run_tool_call(
                 }
                 None => Err("Workspace search is not available in this session.".to_string()),
             }
-        } else if matches!(call.name.as_str(), "todo_list" | "todo_add" | "todo_update") {
-            run_todo_tool(context, &call.name, &call.arguments).await
-        } else if matches!(
-            call.name.as_str(),
-            "doc_toc" | "doc_search" | "doc_read_range"
-        ) {
-            run_doc_tool(context, &call.name, &call.arguments).await
+        } else if matches!(canonical_name, "todo_list" | "todo_add" | "todo_update") {
+            run_todo_tool(context, canonical_name, &call.arguments).await
+        } else if matches!(canonical_name, "doc_toc" | "doc_search" | "doc_read_range") {
+            run_doc_tool(context, canonical_name, &call.arguments).await
         } else {
             tools::execute_tool(
                 context.workspace,
                 context.graph,
-                &call.name,
+                canonical_name,
                 &call.arguments,
             )
         }
@@ -1992,6 +2025,7 @@ async fn run_delegate(
         // `write_file` by name even when the agent definition forbids it.
         allowed_tools: Some(&tool_names),
         agents: &[],
+        skills: context.skills,
         on_event: &discarded,
         // The subagent's traffic is discarded, but its approval requests are
         // not: the user has to see the card and answer it. Sending the
@@ -2118,6 +2152,7 @@ async fn run_probe_approaches(
             command_mode: context.command_mode,
             permissions: context.permissions,
             agents: context.agents,
+            skills: context.skills,
             on_event: &discarded,
             allowed_tools: Some(&tool_names),
             approval_channel: Some(context.approvals()),

@@ -1115,6 +1115,7 @@ export default function App() {
               modelPrefs={modelPrefs}
               onModelPrefsChange={handleModelPrefsChange}
               mode={mode}
+              workspacePath={activeWorkspace?.path ?? null}
               updater={updater}
               onFontScaleChange={setFontScale}
               onHarnessProfileChange={handleSelectProfile}

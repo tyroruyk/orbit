@@ -277,7 +277,10 @@ const WorkspaceRail = memo(function WorkspaceRail({
   }
 
   return (
-    <aside className="rail" aria-label="Navigation">
+    <aside
+      className={`rail${settingsActive ? " settings-active" : ""}`}
+      aria-label="Navigation"
+    >
       <div className="rail-header">
         <div className="rail-brand">
           <div className="brand-icon">
@@ -310,7 +313,7 @@ const WorkspaceRail = memo(function WorkspaceRail({
         */}
         <span
           className={`rail-mode-tab-indicator ${
-            !settingsActive && mode === "code" ? "at-code" : "at-chat"
+            mode === "code" ? "at-code" : "at-chat"
           }`}
           aria-hidden="true"
         />
@@ -318,10 +321,8 @@ const WorkspaceRail = memo(function WorkspaceRail({
           <button
             type="button"
             role="tab"
-            aria-selected={!settingsActive && mode === "chat"}
-            className={`rail-mode-tab ${
-              !settingsActive && mode === "chat" ? "active" : ""
-            }`}
+            aria-selected={mode === "chat"}
+            className={`rail-mode-tab ${mode === "chat" ? "active" : ""}`}
             onClick={() => onModeChange("chat")}
           >
             <MessageSquare size={13} />
@@ -330,10 +331,8 @@ const WorkspaceRail = memo(function WorkspaceRail({
           <button
             type="button"
             role="tab"
-            aria-selected={!settingsActive && mode === "code"}
-            className={`rail-mode-tab ${
-              !settingsActive && mode === "code" ? "active" : ""
-            }`}
+            aria-selected={mode === "code"}
+            className={`rail-mode-tab ${mode === "code" ? "active" : ""}`}
             onClick={() => onModeChange("code")}
           >
             <Code2 size={13} />
@@ -812,7 +811,7 @@ const WorkspaceRail = memo(function WorkspaceRail({
         >
           <Settings size={15} />
           <span>Settings</span>
-          <span className="rail-version">v0.2.7</span>
+          <span className="rail-version">v0.2.8</span>
         </button>
       </div>
     </aside>

@@ -6,6 +6,16 @@ All notable changes and features in **ORBIT** are documented in this file.
 
 ---
 
+## v0.2.8
+
+### Highlights
+- **Claude-Compatible Agent Skills**: Discover skills from user and workspace skill folders, manage their enabled state, install/import or create skills, and expose instructions progressively through `read_skill` or `/<skill-name>` invocation.
+- **Tool Alias Compatibility & Reliable Undo**: Normalize common tool aliases to canonical tool names while preserving Chat's tool allowlist; record canonical names so aliased file writes and edits remain available to undo and diff rendering.
+- **Ollama Model Memory Controls**: Settings now reports which installed local models are loaded and lets users load or unload them. Ollama is managed separately from external API providers.
+- **Settings & Sidebar Polish**: Added Agent Skills settings, improved Settings navigation behavior, and refined composer popup scrolling and provider/model management layouts.
+
+---
+
 ## v0.2.7
 
 ### Highlights

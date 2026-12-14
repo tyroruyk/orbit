@@ -5,12 +5,16 @@ import { invoke } from "@tauri-apps/api/core";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import {
   ArrowLeft,
+  ChevronRight,
   Download,
   ExternalLink,
+  Play,
   RefreshCw,
+  Square,
   Trash2,
 } from "lucide-react";
 import ExternalApiSettings from "../../components/ExternalApiSettings";
+import SkillsSection from "./SkillsSection";
 import type { UpdaterState } from "../../components/UpdateBanner";
 import type {
   AgentModel,
@@ -40,6 +44,7 @@ type SettingsPageProps = {
    * user came from rather than a fixed label.
    */
   mode: AppMode;
+  workspacePath: string | null;
   updater: UpdaterState;
   onFontScaleChange: (scale: number) => void;
   onHarnessProfileChange: (profile: HarnessProfile) => void;
@@ -103,6 +108,7 @@ export default function SettingsPage({
   modelPrefs,
   onModelPrefsChange,
   mode,
+  workspacePath,
   updater,
   onFontScaleChange,
   onHarnessProfileChange,
@@ -115,6 +121,31 @@ export default function SettingsPage({
   );
   const [busy, setBusy] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [runningOllamaModels, setRunningOllamaModels] = useState<string[] | null>(
+    null
+  );
+  const [ollamaNotice, setOllamaNotice] = useState<string | null>(null);
+
+  async function refreshRunningOllamaModels(): Promise<boolean> {
+    try {
+      const running = await invoke<string[]>("list_running_ollama_models");
+      setRunningOllamaModels(running);
+      setOllamaNotice(null);
+      return true;
+    } catch (error) {
+      setOllamaNotice(`Could not check running models: ${String(error)}`);
+      return false;
+    }
+  }
+
+  useEffect(() => {
+    if (!ollamaReady) {
+      setRunningOllamaModels(null);
+      setOllamaNotice(null);
+      return;
+    }
+    void refreshRunningOllamaModels();
+  }, [ollamaReady]);
 
   useEffect(() => {
     let cancelled = false;
@@ -161,6 +192,30 @@ export default function SettingsPage({
     }
   }
 
+  async function handleOllamaModelToggle(model: string, loaded: boolean) {
+    setBusy(`ollama:${model}`);
+    setOllamaNotice(null);
+    try {
+      await invoke<void>("set_ollama_model_loaded", { model, loaded: !loaded });
+      if (await refreshRunningOllamaModels()) {
+        setOllamaNotice(`${model} ${loaded ? "unloaded" : "loaded"}.`);
+      }
+    } catch (error) {
+      setOllamaNotice(
+        `Could not ${loaded ? "unload" : "load"} ${model}: ${String(error)}`
+      );
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  function handleRefreshOllama() {
+    onProvidersChanged();
+    if (ollamaReady) void refreshRunningOllamaModels();
+  }
+
+  const ollamaModels = allModels.filter((model) => model.provider === "ollama");
+
   return (
     <section className="settings-page" aria-label="Settings">
       <header className="settings-topbar">
@@ -172,6 +227,7 @@ export default function SettingsPage({
         <nav className="settings-anchor-nav" aria-label="Settings sections">
           <a href="#settings-runtime">Runtime</a>
           <a href="#settings-harness">Harness</a>
+          <a href="#settings-skills">Skills</a>
           <a href="#settings-providers">Providers</a>
           <a href="#settings-storage">Storage</a>
           <a href="#settings-updates">Updates</a>
@@ -221,13 +277,94 @@ export default function SettingsPage({
                 <button
                   type="button"
                   className="secondary-button"
-                  onClick={onProvidersChanged}
+                  onClick={handleRefreshOllama}
                 >
                   <RefreshCw size={13} />
                   Refresh
                 </button>
               </div>
             </div>
+
+            <details className="settings-ollama-disclosure">
+              <summary className="settings-ollama-summary">
+                <ChevronRight size={14} />
+                <strong>Ollama models</strong>
+                <span>
+                  {ollamaReady
+                    ? `${ollamaModels.length} installed`
+                    : "Ollama is offline"}
+                </span>
+              </summary>
+              <div className="settings-ollama-content">
+                <p className="settings-models-empty">
+                  Load a model into memory or unload it to free memory. Loading
+                  keeps the model resident until you unload it.
+                </p>
+                {!ollamaReady ? (
+                  <p className="settings-models-empty">
+                    Start Ollama to manage local models.
+                  </p>
+                ) : ollamaModels.length === 0 ? (
+                  <p className="settings-models-empty">
+                    No installed Ollama models found.
+                  </p>
+                ) : (
+                  <div className="settings-ollama-model-list">
+                    {ollamaModels.map((model) => {
+                      const loaded =
+                        runningOllamaModels?.includes(model.id) ?? false;
+                      const modelBusy = busy === `ollama:${model.id}`;
+                      return (
+                        <div
+                          className="settings-ollama-model"
+                          data-loaded={loaded}
+                          key={model.id}
+                        >
+                          <div className="settings-ollama-model-info">
+                            <strong>{model.label}</strong>
+                            <span
+                              className="settings-ollama-model-state"
+                              data-loaded={loaded}
+                            >
+                              <span className="settings-ollama-model-dot" />
+                              {runningOllamaModels === null
+                                ? "Checking status…"
+                                : loaded
+                                  ? "Loaded in memory"
+                                  : "Not loaded"}
+                            </span>
+                          </div>
+                          <button
+                            type="button"
+                            className="secondary-button settings-ollama-action"
+                            disabled={
+                              busy !== null || runningOllamaModels === null
+                            }
+                            onClick={() =>
+                              void handleOllamaModelToggle(model.id, loaded)
+                            }
+                          >
+                            {loaded ? <Square size={13} /> : <Play size={13} />}
+                            {modelBusy
+                              ? loaded
+                                ? "Unloading…"
+                                : "Loading…"
+                              : loaded
+                                ? "Unload"
+                                : "Load"}
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+                {ollamaNotice && (
+                  <p className="settings-notice" role="status">
+                    {ollamaNotice}
+                  </p>
+                )}
+              </div>
+            </details>
 
             <div className="settings-row">
               <div className="settings-row-label">
@@ -321,6 +458,9 @@ export default function SettingsPage({
               </div>
             </div>
           </section>
+
+          {/* 2b. Agent Skills */}
+          <SkillsSection workspacePath={workspacePath} />
 
           {/* 3. External API Providers */}
           <section id="settings-providers" className="settings-section">
@@ -462,7 +602,7 @@ export default function SettingsPage({
             <div className="settings-row">
               <div className="settings-row-label">
                 <strong>
-                  ORBIT v{updater.currentVersion ?? "0.2.7"}
+                  ORBIT v{updater.currentVersion ?? "0.2.8"}
                 </strong>
                 <span>
                   {updater.status === "checking"
@@ -565,7 +705,7 @@ export default function SettingsPage({
           {/* Quiet Footer */}
           <footer className="settings-footer">
             <span>
-              ORBIT Harness · v{updater.currentVersion ?? "0.2.7"} · Local-first
+              ORBIT Harness · v{updater.currentVersion ?? "0.2.8"} · Local-first
               private workspace
             </span>
             <button

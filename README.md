@@ -8,7 +8,7 @@
 </p>
 
 <p align="center">
-  <a href="RELEASES.md"><img alt="Version" src="https://img.shields.io/badge/version-v0.2.7-8B7CF6?style=for-the-badge&labelColor=0B0B0C"></a>
+  <a href="RELEASES.md"><img alt="Version" src="https://img.shields.io/badge/version-v0.2.8-8B7CF6?style=for-the-badge&labelColor=0B0B0C"></a>
   <a href="https://github.com/tyroruyk/orbit"><img alt="Tauri + Rust" src="https://img.shields.io/badge/Tauri_2-Rust_+_React-FF8A2A?style=for-the-badge&labelColor=0B0B0C"></a>
   <a href="https://ollama.com"><img alt="Local Ollama" src="https://img.shields.io/badge/Ollama-Local_First-0E9FD8?style=for-the-badge&labelColor=0B0B0C"></a>
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-3A78FF?style=for-the-badge&labelColor=0B0B0C"></a>
@@ -57,7 +57,7 @@ npm run tauri build    # build native desktop app
 1. **Launch ORBIT** — start immediately in **General Chat** or the pinned **Default Workspace** (`~/.orbit/workspace`).
 2. **Add any folder** — click **Add workspace folder…** or **drag & drop** a folder onto the window.
 3. **Pick a mode** — **Chat** (private Q&A + folder RAG) or **Code** (autonomous agent harness with tools, diff-first edits, and Tree-Sitter Code Graph).
-4. **Choose a model** — local **Ollama** models appear automatically; configure external APIs, visibility, and ordering in **Settings → Providers**.
+4. **Choose a model** — local **Ollama** models appear automatically; load or unload them in **Settings → Runtime**. Configure external APIs, model visibility, and ordering in **Settings → Providers**.
 
 ---
 
@@ -80,6 +80,9 @@ Most AI tools force a choice between a cloud coding agent and a local chat app. 
 - **Two Independent Modes**: **Chat** and **Code** each keep their own workspace list, active folder, and conversation history.
 - **Session File & Image Attachments**: Attach PDF, DOCX, PPTX, XLSX, RTF, Markdown, source code, plain text, and images directly to any Chat or Code session (native picker or clipboard paste), persisted in SQLite across restarts.
 - **Diff-First Editing & Undo**: Collapsible **Edited files** summary (`+added` / `-removed` lines) and per-turn file restore.
+- **Agent Skills**: Discover and manage compatible `SKILL.md` skills, install or create them, and invoke their instructions progressively from the agent.
+- **Model Memory Controls**: See which local Ollama models are resident, then load one or unload it to free memory from Settings.
+- **Tool Alias Compatibility**: Common model-generated tool aliases resolve to ORBIT's canonical tools, keeping undo and diff history consistent.
 - **Live Telemetry**: Dynamic model context windows, live `Working for` / `Worked for` turn duration badge, and clickable round meter bar.
 - **Zero-Loss Reliability**: Periodic draft checkpointing (`localStorage` + SQLite), partial-answer preservation on mid-stream errors with one-click **Retry / Continue**, and pool-wide SQLite `busy_timeout`.
 

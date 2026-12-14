@@ -93,6 +93,8 @@ async fn clear_completed_todos(
 }
 
 const OLLAMA_TAGS_URL: &str = "http://127.0.0.1:11434/api/tags";
+const OLLAMA_RUNNING_URL: &str = "http://127.0.0.1:11434/api/ps";
+const OLLAMA_GENERATE_URL: &str = "http://127.0.0.1:11434/api/generate";
 
 #[derive(Debug, Deserialize)]
 struct OllamaTagsResponse {
@@ -139,6 +141,79 @@ async fn list_ollama_models() -> Result<Vec<String>, String> {
         .collect();
     names.sort();
     Ok(names)
+}
+
+#[derive(Debug, Deserialize)]
+struct OllamaRunningModelsResponse {
+    #[serde(default)]
+    models: Vec<OllamaRunningModel>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OllamaRunningModel {
+    name: String,
+}
+
+/// List models currently resident in Ollama memory.
+#[tauri::command]
+async fn list_running_ollama_models() -> Result<Vec<String>, String> {
+    let response = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .map_err(|error| error.to_string())?
+        .get(OLLAMA_RUNNING_URL)
+        .send()
+        .await
+        .map_err(|error| format!("Could not list running Ollama models: {error}"))?;
+
+    if !response.status().is_success() {
+        return Err(format!("Ollama returned HTTP {}", response.status()));
+    }
+
+    let parsed: OllamaRunningModelsResponse = response
+        .json()
+        .await
+        .map_err(|error| format!("Could not parse Ollama running model list: {error}"))?;
+
+    Ok(parsed.models.into_iter().map(|model| model.name).collect())
+}
+
+/// Load an installed Ollama model into memory, or unload it when `loaded` is false.
+#[tauri::command]
+async fn set_ollama_model_loaded(model: String, loaded: bool) -> Result<(), String> {
+    let model = model.trim();
+    if model.is_empty() {
+        return Err("Model name cannot be empty.".to_string());
+    }
+
+    let response = reqwest::Client::builder()
+        .timeout(Duration::from_secs(600))
+        .build()
+        .map_err(|error| error.to_string())?
+        .post(OLLAMA_GENERATE_URL)
+        .json(&serde_json::json!({
+            "model": model,
+            "prompt": "",
+            "stream": false,
+            "keep_alive": if loaded { -1 } else { 0 }
+        }))
+        .send()
+        .await
+        .map_err(|error| format!("Could not change Ollama model state: {error}"))?;
+
+    if !response.status().is_success() {
+        let status = response.status();
+        let body = response.text().await.map_err(|error| {
+            format!("Ollama returned HTTP {status}; could not read error: {error}")
+        })?;
+        return Err(if body.trim().is_empty() {
+            format!("Ollama returned HTTP {status}")
+        } else {
+            format!("Ollama returned HTTP {status}: {}", body.trim())
+        });
+    }
+
+    Ok(())
 }
 
 /// List registered workspaces with the Default Workspace pinned first.
@@ -378,6 +453,8 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             list_ollama_models,
+            list_running_ollama_models,
+            set_ollama_model_loaded,
             list_workspaces,
             get_default_workspace,
             add_workspace,
@@ -425,6 +502,12 @@ pub fn run() {
             agent::commands::delete_agent_playbook_entry,
             agent::commands::get_agent_permissions,
             agent::commands::list_agent_subagents,
+            agent::commands::list_agent_skills,
+            agent::commands::toggle_agent_skill,
+            agent::commands::install_skill_from_git,
+            agent::commands::install_skill_from_folder,
+            agent::commands::create_agent_skill,
+            agent::commands::remove_agent_skill,
             agent::commands::set_agent_permissions,
             agent::commands::get_agent_auto_compact,
             agent::commands::set_agent_auto_compact,

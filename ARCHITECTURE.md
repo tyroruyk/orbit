@@ -1335,3 +1335,19 @@ When changing:
 - **Session File & Image Attachments (`src-tauri/src/lib.rs`, `src-tauri/src/db.rs`, `src/features/console/Composer.tsx`, `src/features/console/HarnessConsole.tsx`, `src/features/console/MessageItem.tsx`)**: Added `read_attached_file` Tauri command (`spawn_blocking`) returning base64 data URLs for images (up to 8 MiB, persisted in `agent_messages.images`) and extracted text via `extraction::extract_file` (capped at 120 KB per file) for PDF, DOCX, PPTX, XLSX, RTF, Markdown, code, and text files. Available in both Code and Chat modes via the native multi-file dialog and clipboard paste, rendered as persistent filename chips in user bubbles with clean **Copy** and **Undo** tag stripping.
 - **Process-Group Command Execution (`src-tauri/src/agent/tools.rs`)**: `run_command_cancellable` now spawns Unix shells in their own process group (`process_group(0)`) with `stdin(Stdio::null())`, kills the full process tree (`kill -9 -<pid>`) on cancel/timeout, and uses a bounded 500ms pipe-drain window so backgrounded grandchildren holding stdout/stderr open can never hang a turn or block **Stop**.
 - **Provider Vision Metadata (`src-tauri/src/providers/openai.rs`)**: `OpenAiProvider::fetch_model_metadata` reads `architecture.input_modalities`, `architecture.modality`, and `capabilities.vision` from `/v1/models` alongside an expanded model-name fallback list.
+
+## 15. v0.2.8 Architecture Updates
+
+### 15.1 Agent Skills
+- **Discovery and state (`src-tauri/src/agent/skills.rs`)**: Skills are discovered from user-level `~/.claude/skills` and `~/.orbit/skills` directories and workspace-level `.claude/skills` and `.orbit/skills` directories. Parsed `SKILL.md` metadata is combined with SQLite enable/disable state.
+- **Progressive instructions (`src-tauri/src/agent/mod.rs`, `src-tauri/src/agent/tools.rs`)**: Enabled skill names and summaries are listed in the agent context; full instructions and relative references are read through `read_skill`, or injected when the user invokes `/<skill-name>`.
+- **Management (`src-tauri/src/agent/commands.rs`, `src/features/settings/SkillsSection.tsx`)**: Tauri commands support listing, enabling/disabling, installing, creating, and removing skills. Settings exposes these operations without mixing workspace skills with global skills.
+
+### 15.2 Canonical Tool Aliases and Undo
+- **Alias normalization (`src-tauri/src/agent/tools.rs`)**: Common aliases such as `read`, `write`, `edit`, `multiedit`, `notebookedit`, and `bash` resolve to ORBIT's canonical tool names. `read_file` also accepts `file_path` as a compatibility alias for `path`.
+- **Canonical traces (`src-tauri/src/agent/mod.rs`)**: Tool execution traces retain the canonical name. This keeps file undo collection and diff rendering consistent even when a model called a tool through an alias; Chat's allowlist is still applied to canonical names.
+
+### 15.3 Local Model Lifecycle and Settings
+- **Ollama memory controls (`src-tauri/src/lib.rs`, `src/features/settings/SettingsPage.tsx`)**: Settings lists installed Ollama models separately from external providers, queries `/api/ps` for resident models, and uses `/api/generate` with `keep_alive` to load indefinitely or unload immediately. This controls model residency, not model download or installation.
+- **Provider preferences (`src/components/ExternalApiSettings.tsx`)**: The external-provider settings list excludes Ollama while local models remain available to the agent and have their own load/unload controls. Provider and model visibility, ordering, and editing remain in the external-provider panel.
+- **Skills and interaction polish**: Agent Skills has a dedicated Settings section; Settings keeps the selected mode and dims inactive sidebar items, and the composer popup scrollbar is inset to respect rounded corners.

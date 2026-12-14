@@ -1016,6 +1016,108 @@ pub async fn list_agent_subagents(workspace: String) -> Result<Vec<AgentDefiniti
     Ok(subagents::load_agents(resolved.root()))
 }
 
+fn resolve_skill_target_root(
+    scope: agent::skills::SkillScope,
+    workspace: Option<&str>,
+) -> Result<PathBuf, String> {
+    match scope {
+        agent::skills::SkillScope::Global => agent::skills::global_orbit_skills_dir()
+            .ok_or_else(|| "Could not determine home directory for global skills.".to_string()),
+        agent::skills::SkillScope::Workspace => {
+            let ws = workspace
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    "Select a workspace first to install a workspace skill.".to_string()
+                })?;
+            let resolved = Workspace::new(&PathBuf::from(ws))?;
+            Ok(agent::skills::workspace_orbit_skills_dir(resolved.root()))
+        }
+    }
+}
+
+/// List all discovered skills (global + optional workspace) with enabled state.
+#[tauri::command]
+pub async fn list_agent_skills(
+    db: tauri::State<'_, DbState>,
+    workspace: Option<String>,
+) -> Result<Vec<agent::skills::SkillInfo>, String> {
+    let disabled = agent::skills::load_disabled_skills(&db.pool).await;
+    let ws_root = workspace
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|p| Workspace::new(&PathBuf::from(p)).ok())
+        .map(|w| w.root().to_path_buf());
+    Ok(agent::skills::load_skills(ws_root.as_deref(), &disabled))
+}
+
+/// Enable or disable a discovered skill by its key.
+#[tauri::command]
+pub async fn toggle_agent_skill(
+    db: tauri::State<'_, DbState>,
+    skill_key: String,
+    enabled: bool,
+) -> Result<(), String> {
+    agent::skills::set_skill_enabled(&db.pool, skill_key.trim(), enabled).await
+}
+
+/// Install one or more skills from a GitHub shorthand (`owner/repo`) or Git URL.
+#[tauri::command]
+pub async fn install_skill_from_git(
+    source: String,
+    scope: agent::skills::SkillScope,
+    workspace: Option<String>,
+) -> Result<Vec<agent::skills::SkillInfo>, String> {
+    let target_root = resolve_skill_target_root(scope, workspace.as_deref())?;
+    tauri::async_runtime::spawn_blocking(move || {
+        agent::skills::install_from_git(&source, &target_root, scope)
+    })
+    .await
+    .map_err(|e| format!("Skill install task failed: {e}"))?
+}
+
+/// Install one or more skills from a local directory containing `SKILL.md`.
+#[tauri::command]
+pub async fn install_skill_from_folder(
+    folder_path: String,
+    scope: agent::skills::SkillScope,
+    workspace: Option<String>,
+) -> Result<Vec<agent::skills::SkillInfo>, String> {
+    let target_root = resolve_skill_target_root(scope, workspace.as_deref())?;
+    let folder = PathBuf::from(folder_path.trim());
+    tauri::async_runtime::spawn_blocking(move || {
+        agent::skills::install_from_folder(&folder, &target_root, scope)
+    })
+    .await
+    .map_err(|e| format!("Skill import task failed: {e}"))?
+}
+
+/// Create a new ORBIT-managed skill (`SKILL.md`).
+#[tauri::command]
+pub async fn create_agent_skill(
+    name: String,
+    description: String,
+    body: String,
+    scope: agent::skills::SkillScope,
+    workspace: Option<String>,
+) -> Result<agent::skills::SkillInfo, String> {
+    let target_root = resolve_skill_target_root(scope, workspace.as_deref())?;
+    agent::skills::create_skill(&name, &description, &body, &target_root, scope)
+}
+
+/// Remove an ORBIT-managed skill directory.
+#[tauri::command]
+pub async fn remove_agent_skill(dir_path: String, workspace: Option<String>) -> Result<(), String> {
+    let ws_root = workspace
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|p| Workspace::new(&PathBuf::from(p)).ok())
+        .map(|w| w.root().to_path_buf());
+    agent::skills::remove_skill(&PathBuf::from(dir_path.trim()), ws_root.as_deref())
+}
+
 /// Rebuild the external provider from the stored config.
 ///
 /// The settings may have changed since the app launched, so the provider is

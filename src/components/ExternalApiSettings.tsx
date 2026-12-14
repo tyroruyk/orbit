@@ -22,6 +22,7 @@ import {
   sanitizeProviderName,
   testExternalProvider,
   upsertExternalProvider,
+  OLLAMA_PROVIDER_ID,
   type AgentModel,
   type ExternalProviderConfig,
 } from "../lib/externalProvider";
@@ -238,11 +239,19 @@ export default function ExternalApiSettings({
           hiddenModels: [],
         };
         const hiddenSet = new Set(prefs.hiddenModels);
-        const modelGroups = groupAndOrderModels(allModels, prefs);
+        const modelGroups = groupAndOrderModels(
+          allModels.filter((model) => model.provider !== OLLAMA_PROVIDER_ID),
+          prefs
+        );
         const modelsByProvider = new Map(
           modelGroups.map((g) => [g.provider, g.models])
         );
-        const externalById = new Map(providers.map((p) => [p.providerId, p]));
+        const externalProviders = providers.filter(
+          (provider) => provider.providerId !== OLLAMA_PROVIDER_ID
+        );
+        const externalById = new Map(
+          externalProviders.map((p) => [p.providerId, p])
+        );
 
         // Build unified ordered list: all providers that have models + any configured external providers
         const seen = new Set<string>();
@@ -253,7 +262,7 @@ export default function ExternalApiSettings({
             orderedIds.push(g.provider);
           }
         }
-        for (const p of providers) {
+        for (const p of externalProviders) {
           if (!seen.has(p.providerId)) {
             seen.add(p.providerId);
             orderedIds.push(p.providerId);
@@ -378,6 +387,7 @@ export default function ExternalApiSettings({
                   className={`model-prefs-group ${
                     editingId === providerId ? "is-editing" : ""
                   } ${dragOverProviderId === providerId ? "is-drag-over" : ""}`}
+                  data-expanded={isExpanded}
                 >
                   <div className="external-api-item">
                     {onModelPrefsChange && (
@@ -407,7 +417,7 @@ export default function ExternalApiSettings({
                       <div className="external-api-item-info">
                         <span className="external-api-item-name">
                           <PlugZap size={12} />
-                          {providerId === "ollama" ? "ollama (local)" : providerId}
+                          {providerId}
                           {pModels.length > 0 && (
                             <small style={{ color: "var(--text-2)", fontWeight: 400 }}>
                               {" "}
@@ -534,6 +544,7 @@ export default function ExternalApiSettings({
                               className={`model-prefs-row ${
                                 dragOverModelKey === mKey ? "is-drag-over" : ""
                               }`}
+                              data-enabled={checked}
                             >
                               {onModelPrefsChange && (
                                 <span

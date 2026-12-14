@@ -52,6 +52,21 @@ pub fn tool_definitions() -> Vec<Value> {
         json!({
             "type": "function",
             "function": {
+                "name": "read_skill",
+                "description": "Read the full SKILL.md instructions (or a relative reference file such as references/guide.md) for an enabled Agent Skill listed in Available skills.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "name": { "type": "string", "description": "The skill name from the Available skills list." },
+                        "path": { "type": "string", "description": "Optional relative path inside the skill directory. Defaults to SKILL.md." }
+                    },
+                    "required": ["name"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
                 "name": "read_file",
                 "description": "Read a source file from the workspace. Returns the lines with their line numbers so you can cite exact locations. Use offset and limit to page through a large file.",
                 "parameters": {
@@ -432,6 +447,7 @@ pub fn is_registered_tool(name: &str) -> bool {
     matches!(
         name,
         "read_file"
+            | "read_skill"
             | "list_dir"
             | "search_code"
             | "search_workspace"
@@ -459,6 +475,18 @@ pub fn is_registered_tool(name: &str) -> bool {
     )
 }
 
+/// Resolve common tool-name aliases (e.g. Claude Code / OpenCode style
+/// `read`, `write`, `edit`, `bash`) to ORBIT's canonical tool names.
+pub fn canonical_tool_name(name: &str) -> &str {
+    match name.to_ascii_lowercase().as_str() {
+        "read" => "read_file",
+        "write" => "write_file",
+        "edit" | "multiedit" | "notebookedit" => "edit_file",
+        "bash" => "run_command",
+        _ => name,
+    }
+}
+
 /// A one-line description of a tool call, shown in the UI.
 pub fn summarize_tool_call(name: &str, arguments: &Value) -> String {
     let text = |key: &str| -> String {
@@ -468,8 +496,21 @@ pub fn summarize_tool_call(name: &str, arguments: &Value) -> String {
             .map(|value| value.trim().chars().take(80).collect::<String>())
             .unwrap_or_default()
     };
-    match name {
-        "read_file" => format!("Read {}", text("path")),
+    match canonical_tool_name(name) {
+        "read_file" => {
+            let p = text("path");
+            let p = if p.is_empty() { text("file_path") } else { p };
+            format!("Read {p}")
+        }
+        "read_skill" => {
+            let n = text("name");
+            let p = text("path");
+            if p.is_empty() || p == "SKILL.md" {
+                format!("Read skill: {n}")
+            } else {
+                format!("Read skill {n}/{p}")
+            }
+        }
         "list_dir" => {
             let path = text("path");
             if path.is_empty() {
@@ -530,6 +571,7 @@ pub fn execute_tool(
 ) -> Result<ToolOutcome, String> {
     // Only tools on the registry are reachable. This is the gate that keeps a
     // model from reaching anything else by name.
+    let name = canonical_tool_name(name);
     if !is_registered_tool(name) {
         return Err(format!("Unknown tool '{name}'."));
     }
@@ -643,6 +685,7 @@ fn execute_get_current_datetime() -> Result<ToolOutcome, String> {
 fn read_file(workspace: &Workspace, arguments: &Value) -> Result<ToolOutcome, String> {
     let raw_path = arguments
         .get("path")
+        .or_else(|| arguments.get("file_path"))
         .and_then(|value| value.as_str())
         .ok_or_else(|| "Missing string argument 'path'.".to_string())?;
 
@@ -1751,6 +1794,18 @@ mod tests {
             execute_tool(&workspace, None, "read_file", &json!({ "path": "a.txt" })).expect("read");
         assert!(outcome.content_for_model.contains("1: one"));
         assert!(outcome.content_for_model.contains("3: three"));
+    }
+
+    #[test]
+    fn read_alias_resolves_to_read_file_and_accepts_file_path() {
+        let (_dir, workspace) = workspace_with_file("a.txt", "hello\nworld\n");
+        let outcome =
+            execute_tool(&workspace, None, "read", &json!({ "path": "a.txt" })).expect("read");
+        assert!(outcome.content_for_model.contains("1: hello"));
+
+        let outcome = execute_tool(&workspace, None, "Read", &json!({ "file_path": "a.txt" }))
+            .expect("Read with file_path");
+        assert!(outcome.content_for_model.contains("2: world"));
     }
 
     #[test]
