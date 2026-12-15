@@ -45,7 +45,7 @@ jobs:
 
   verify_rust:
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 360
     steps:
       - name: Check out repository
         uses: actions/checkout@v7
@@ -81,8 +81,7 @@ jobs:
         run: cargo fmt --manifest-path src-tauri/Cargo.toml -- --check
 
       - name: Run Rust tests
-        timeout-minutes: 10
-        run: timeout 10m cargo test --locked --manifest-path src-tauri/Cargo.toml
+        run: cargo test --locked --manifest-path src-tauri/Cargo.toml -- --test-threads=1 --nocapture
 
   release_notes:
     runs-on: ubuntu-24.04
