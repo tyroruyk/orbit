@@ -26,6 +26,26 @@ export type WorkspaceEntry = {
   lastOpenedAt: string;
 };
 
+export type SkillScope = "global" | "workspace";
+export type SkillSource = "orbit" | "claude";
+
+/** Mirrors the Rust `SkillInfo`, which serializes in camelCase. */
+export type SkillInfo = {
+  key: string;
+  name: string;
+  description: string;
+  scope: SkillScope;
+  source: SkillSource;
+  path: string;
+  dirPath: string;
+  enabled: boolean;
+  allowedTools: string[];
+  disableModelInvocation: boolean;
+  license?: string;
+  compatibility?: string;
+  removable: boolean;
+};
+
 export type AgentSession = {
   id: string;
   title: string;

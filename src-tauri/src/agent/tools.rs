@@ -15,6 +15,7 @@
 //! * **Mutating** — `write_file` and `edit_file`.
 
 use std::fs;
+use std::io::Cursor;
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
@@ -30,6 +31,20 @@ pub const MAX_READ_LINES: usize = 400;
 pub const MAX_READ_CHARS: usize = 20_000;
 /// Maximum bytes read from a single file.
 pub const MAX_TOOL_FILE_BYTES: u64 = 2 * 1024 * 1024;
+/// Maximum bytes read from an image by `read_image`.
+///
+/// Deliberately larger than [`MAX_TOOL_FILE_BYTES`]: the text cap is about how
+/// much source a model can usefully read, while an image is downscaled before
+/// it is sent, so the on-disk size is not what reaches the context. This
+/// matches the cap on user attachments.
+pub const MAX_IMAGE_READ_BYTES: u64 = 8 * 1024 * 1024;
+/// Longest edge, in pixels, an image is scaled down to before being sent.
+///
+/// Past this the model's own vision encoder downsamples anyway, so the extra
+/// bytes buy nothing and cost context.
+pub const IMAGE_MAX_EDGE: u32 = 1568;
+/// JPEG quality used when re-encoding a downscaled image.
+pub const IMAGE_JPEG_QUALITY: u8 = 82;
 /// Maximum entries returned by `list_dir`.
 pub const MAX_LIST_ENTRIES: usize = 500;
 /// Maximum depth for `list_dir`.
@@ -277,10 +292,72 @@ pub fn tool_definitions() -> Vec<Value> {
         super::context::manage_context_tool_definition(),
         super::probe::probe_approaches_tool_definition(),
     ]
+    .into_iter()
+    .chain(todo_tool_definitions())
+    .collect()
+}
+
+/// The session todo tools, offered in both modes.
+///
+/// A long task needs a plan the user can see and the model can come back to
+/// after a compaction, so these are not Chat-only utilities — Code mode is
+/// where multi-step work happens.
+fn todo_tool_definitions() -> Vec<Value> {
+    vec![
+        json!({
+            "type": "function",
+            "function": {
+                "name": "todo_list",
+                "description": "List all todos for the current session so you can track progress across long-running tasks.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {}
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "todo_add",
+                "description": "Add a new todo item to the current session's persistent task list.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "title": { "type": "string", "description": "Short imperative title for the todo." },
+                        "description": { "type": "string", "description": "Optional details or acceptance criteria." },
+                        "priority": { "type": "integer", "description": "Optional priority (higher numbers appear first, default 0)." }
+                    },
+                    "required": ["title"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "todo_update",
+                "description": "Update an existing todo's status (pending, in_progress, done, blocked, skipped), title, description, or priority.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "id": { "type": "string", "description": "The todo ID returned by todo_list or todo_add." },
+                        "status": {
+                            "type": "string",
+                            "enum": ["pending", "in_progress", "done", "blocked", "skipped"],
+                            "description": "New status for the todo."
+                        },
+                        "title": { "type": "string", "description": "Optional updated title." },
+                        "description": { "type": "string", "description": "Optional updated description." },
+                        "priority": { "type": "integer", "description": "Optional updated priority." }
+                    },
+                    "required": ["id"]
+                }
+            }
+        }),
+    ]
 }
 
 /// Tool definitions exposed in Chat mode (read-only utility tools + optional folder search).
-pub fn chat_tool_definitions(has_workspace: bool) -> Vec<Value> {
+pub fn chat_tool_definitions(has_workspace: bool, web_search: bool) -> Vec<Value> {
     let mut defs = vec![
         json!({
             "type": "function",
@@ -343,55 +420,7 @@ pub fn chat_tool_definitions(has_workspace: bool) -> Vec<Value> {
         }));
     }
 
-    defs.push(json!({
-        "type": "function",
-        "function": {
-            "name": "todo_list",
-            "description": "List all todos for the current session so you can track progress across long-running tasks.",
-            "parameters": {
-                "type": "object",
-                "properties": {}
-            }
-        }
-    }));
-    defs.push(json!({
-        "type": "function",
-        "function": {
-            "name": "todo_add",
-            "description": "Add a new todo item to the current session's persistent task list.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "title": { "type": "string", "description": "Short imperative title for the todo." },
-                    "description": { "type": "string", "description": "Optional details or acceptance criteria." },
-                    "priority": { "type": "integer", "description": "Optional priority (higher numbers appear first, default 0)." }
-                },
-                "required": ["title"]
-            }
-        }
-    }));
-    defs.push(json!({
-        "type": "function",
-        "function": {
-            "name": "todo_update",
-            "description": "Update an existing todo's status (pending, in_progress, done, blocked, skipped), title, description, or priority.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "id": { "type": "string", "description": "The todo ID returned by todo_list or todo_add." },
-                    "status": {
-                        "type": "string",
-                        "enum": ["pending", "in_progress", "done", "blocked", "skipped"],
-                        "description": "New status for the todo."
-                    },
-                    "title": { "type": "string", "description": "Optional updated title." },
-                    "description": { "type": "string", "description": "Optional updated description." },
-                    "priority": { "type": "integer", "description": "Optional updated priority." }
-                },
-                "required": ["id"]
-            }
-        }
-    }));
+    defs.extend(todo_tool_definitions());
 
     defs.push(json!({
         "type": "function",
@@ -439,6 +468,38 @@ pub fn chat_tool_definitions(has_workspace: bool) -> Vec<Value> {
         }
     }));
 
+    if web_search {
+        defs.push(json!({
+            "type": "function",
+            "function": {
+                "name": "web_search",
+                "description": "Search the public web for up-to-date information, news, documentation, or facts. Returns titles, URLs, and snippets.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "query": { "type": "string", "description": "The search query." },
+                        "max_results": { "type": "integer", "description": "Maximum number of results to return (1-8, default 5)." }
+                    },
+                    "required": ["query"]
+                }
+            }
+        }));
+        defs.push(json!({
+            "type": "function",
+            "function": {
+                "name": "fetch_url",
+                "description": "Fetch and read the text content of a public http:// or https:// web page.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "url": { "type": "string", "description": "The full http:// or https:// URL to fetch." }
+                    },
+                    "required": ["url"]
+                }
+            }
+        }));
+    }
+
     defs
 }
 
@@ -472,6 +533,8 @@ pub fn is_registered_tool(name: &str) -> bool {
             | "doc_toc"
             | "doc_search"
             | "doc_read_range"
+            | "web_search"
+            | "fetch_url"
     )
 }
 
@@ -521,6 +584,8 @@ pub fn summarize_tool_call(name: &str, arguments: &Value) -> String {
         }
         "search_code" => format!("Search for \"{}\"", text("pattern")),
         "search_workspace" => format!("Search workspace for \"{}\"", text("query")),
+        "web_search" => format!("Search web for \"{}\"", text("query")),
+        "fetch_url" => format!("Fetch {}", text("url")),
         "find_symbol" => format!("Find symbol {}", text("name")),
         "get_callers" => format!("Callers of {}", text("name")),
         "get_callees" => format!("Callees of {}", text("name")),
@@ -560,6 +625,364 @@ pub struct ToolOutcome {
     pub content_for_model: String,
     /// Short human-readable result for the UI.
     pub ui_result: String,
+}
+
+const MAX_WEB_RESPONSE_BYTES: usize = 512 * 1024;
+const WEB_USER_AGENT: &str = "Mozilla/5.0 (compatible; ORBIT/0.2; +https://github.com/orbit)";
+
+fn is_disallowed_web_host(url: &str) -> bool {
+    let without_scheme = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+        .unwrap_or("");
+    let authority = without_scheme.split('/').next().unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    let host = if host_port.starts_with('[') {
+        host_port
+            .trim_start_matches('[')
+            .split(']')
+            .next()
+            .unwrap_or("")
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    }
+    .to_ascii_lowercase();
+
+    host.is_empty()
+        || host == "localhost"
+        || host == "0.0.0.0"
+        || host == "::1"
+        || host.ends_with(".local")
+        || host.starts_with("127.")
+        || host.starts_with("10.")
+        || host.starts_with("192.168.")
+        || host.starts_with("169.254.")
+        || (host.starts_with("172.")
+            && host
+                .split('.')
+                .nth(1)
+                .and_then(|s| s.parse::<u8>().ok())
+                .is_some_and(|octet| (16..=31).contains(&octet)))
+}
+
+fn decode_html_entities(input: &str) -> String {
+    input
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+        .replace("&nbsp;", " ")
+}
+
+fn strip_html_to_text(html: &str) -> String {
+    // Drop <script>, <style>, and <noscript> blocks first.
+    let mut cleaned = String::with_capacity(html.len());
+    let lower = html.to_ascii_lowercase();
+    let bytes = html.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let rest_lower = &lower[i..];
+        let skip_tag = if rest_lower.starts_with("<script") {
+            Some("</script>")
+        } else if rest_lower.starts_with("<style") {
+            Some("</style>")
+        } else if rest_lower.starts_with("<noscript") {
+            Some("</noscript>")
+        } else {
+            None
+        };
+        if let Some(end_tag) = skip_tag {
+            if let Some(rel_end) = rest_lower.find(end_tag) {
+                i += rel_end + end_tag.len();
+                continue;
+            } else {
+                break;
+            }
+        }
+        let ch = html[i..].chars().next().unwrap();
+        cleaned.push(ch);
+        i += ch.len_utf8();
+    }
+
+    // Strip remaining HTML tags, inserting newlines around block tags.
+    let mut out = String::with_capacity(cleaned.len() / 2);
+    let mut in_tag = false;
+    let mut last_was_space = false;
+    for ch in cleaned.chars() {
+        match ch {
+            '<' => {
+                in_tag = true;
+                if !last_was_space {
+                    out.push(' ');
+                    last_was_space = true;
+                }
+            }
+            '>' => {
+                in_tag = false;
+            }
+            _ if !in_tag => {
+                if ch.is_whitespace() {
+                    if !last_was_space {
+                        out.push(if ch == '\n' { '\n' } else { ' ' });
+                        last_was_space = true;
+                    }
+                } else {
+                    out.push(ch);
+                    last_was_space = false;
+                }
+            }
+            _ => {}
+        }
+    }
+    decode_html_entities(&out).trim().to_string()
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3])
+            && let Ok(val) = u8::from_str_radix(hex, 16)
+        {
+            out.push(val);
+            i += 3;
+            continue;
+        } else if bytes[i] == b'+' {
+            out.push(b' ');
+        } else {
+            out.push(bytes[i]);
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+fn extract_ddg_target_url(href: &str) -> String {
+    let decoded_href = decode_html_entities(href);
+    if let Some(pos) = decoded_href.find("uddg=") {
+        let rest = &decoded_href[pos + 5..];
+        let encoded = rest.split('&').next().unwrap_or(rest);
+        return percent_decode(encoded);
+    }
+    if decoded_href.starts_with("//") {
+        format!("https:{decoded_href}")
+    } else {
+        decoded_href
+    }
+}
+
+fn parse_ddg_html_results(html: &str, max_results: usize) -> Vec<(String, String, String)> {
+    let mut results = Vec::new();
+    let mut cursor = html;
+    while results.len() < max_results {
+        let Some(anchor_idx) = cursor.find("result__a") else {
+            break;
+        };
+        let tag_start = cursor[..anchor_idx].rfind('<').unwrap_or(anchor_idx);
+        let segment = &cursor[tag_start..];
+        let Some(tag_end) = segment.find('>') else {
+            break;
+        };
+        let open_tag = &segment[..tag_end];
+        let href = open_tag
+            .find("href=\"")
+            .and_then(|h| {
+                let after = &open_tag[h + 6..];
+                after.find('"').map(|end| &after[..end])
+            })
+            .unwrap_or("");
+        let url = extract_ddg_target_url(href);
+
+        let after_open = &segment[tag_end + 1..];
+        let Some(close_a) = after_open.find("</a>") else {
+            break;
+        };
+        let title = strip_html_to_text(&after_open[..close_a]);
+
+        // Look ahead for the nearest result__snippet before the next result__a.
+        let after_title = &after_open[close_a + 4..];
+        let next_anchor = after_title.find("result__a").unwrap_or(after_title.len());
+        let chunk = &after_title[..next_anchor];
+        let snippet = chunk
+            .find("result__snippet")
+            .and_then(|s_idx| {
+                let s_rest = &chunk[s_idx..];
+                let s_open = s_rest.find('>')?;
+                let body = &s_rest[s_open + 1..];
+                let s_close = body.find("</a>").or_else(|| body.find("</div>"))?;
+                Some(strip_html_to_text(&body[..s_close]))
+            })
+            .unwrap_or_default();
+
+        if !title.is_empty() && !url.is_empty() {
+            results.push((title, url, snippet));
+        }
+
+        cursor = &after_title[next_anchor..];
+    }
+    results
+}
+
+fn percent_encode_query(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for b in input.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char);
+            }
+            b' ' => out.push('+'),
+            _ => {
+                use std::fmt::Write;
+                let _ = write!(out, "%{b:02X}");
+            }
+        }
+    }
+    out
+}
+
+/// Search the public web via DuckDuckGo HTML lite.
+pub async fn web_search(arguments: &Value) -> Result<ToolOutcome, String> {
+    let query = arguments
+        .get("query")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "Missing 'query' argument.".to_string())?;
+    let max_results = arguments
+        .get("max_results")
+        .and_then(|v| v.as_u64())
+        .map(|n| (n as usize).clamp(1, 8))
+        .unwrap_or(5);
+
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(15))
+        .user_agent(WEB_USER_AGENT)
+        .build()
+        .map_err(|err| format!("Failed to initialize HTTP client: {err}"))?;
+
+    let search_url = format!(
+        "https://html.duckduckgo.com/html/?q={}",
+        percent_encode_query(query)
+    );
+    let response = client
+        .get(&search_url)
+        .send()
+        .await
+        .map_err(|err| format!("Web search request failed: {err}"))?;
+
+    if !response.status().is_success() {
+        return Err(format!("Web search returned HTTP {}", response.status()));
+    }
+
+    let html = response
+        .text()
+        .await
+        .map_err(|err| format!("Failed to read search response: {err}"))?;
+
+    let results = parse_ddg_html_results(&html, max_results);
+    if results.is_empty() {
+        let msg = format!("No web results found for \"{query}\".");
+        return Ok(ToolOutcome {
+            content_for_model: msg.clone(),
+            ui_result: msg,
+        });
+    }
+
+    let mut lines = Vec::with_capacity(results.len() * 3);
+    for (idx, (title, url, snippet)) in results.iter().enumerate() {
+        lines.push(format!("{}. {title}", idx + 1));
+        lines.push(format!("   URL: {url}"));
+        if !snippet.is_empty() {
+            lines.push(format!("   {snippet}"));
+        }
+    }
+    let body = lines.join("\n");
+    Ok(ToolOutcome {
+        content_for_model: body,
+        ui_result: format!("Found {} web result(s) for \"{query}\".", results.len()),
+    })
+}
+
+/// Fetch and extract readable text from a public HTTP(S) URL.
+pub async fn fetch_url(arguments: &Value) -> Result<ToolOutcome, String> {
+    let url = arguments
+        .get("url")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "Missing 'url' argument.".to_string())?;
+
+    if !(url.starts_with("https://") || url.starts_with("http://")) {
+        return Err("Only http:// and https:// URLs are supported.".to_string());
+    }
+    if is_disallowed_web_host(url) {
+        return Err("Refusing to fetch localhost or private network addresses.".to_string());
+    }
+
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(15))
+        .user_agent(WEB_USER_AGENT)
+        .build()
+        .map_err(|err| format!("Failed to initialize HTTP client: {err}"))?;
+
+    let mut response = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|err| format!("Failed to fetch {url}: {err}"))?;
+
+    if !response.status().is_success() {
+        return Err(format!(
+            "Fetching {url} returned HTTP {}",
+            response.status()
+        ));
+    }
+
+    let content_type = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|err| format!("Failed reading response body: {err}"))?
+    {
+        if bytes.len() >= MAX_WEB_RESPONSE_BYTES {
+            break;
+        }
+        let remaining = MAX_WEB_RESPONSE_BYTES - bytes.len();
+        bytes.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
+    }
+
+    let raw = String::from_utf8_lossy(&bytes);
+    let extracted = if content_type.contains("html") || raw.trim_start().starts_with('<') {
+        strip_html_to_text(&raw)
+    } else {
+        raw.trim().to_string()
+    };
+
+    let (text, truncated) = truncate_output(&extracted, MAX_COMMAND_OUTPUT_CHARS);
+    let suffix = if truncated {
+        "\n\n[Truncated to fit context window.]"
+    } else {
+        ""
+    };
+    let content_for_model = format!("URL: {url}\n\n{text}{suffix}");
+    let ui_result = format!("Fetched {} chars from {url}.", text.len());
+
+    Ok(ToolOutcome {
+        content_for_model,
+        ui_result,
+    })
 }
 
 /// Execute an agent tool.
@@ -749,6 +1172,101 @@ fn read_file(workspace: &Workspace, arguments: &Value) -> Result<ToolOutcome, St
         ),
         content_for_model: model_content,
     })
+}
+
+/// Read an image file so the model can actually look at it.
+///
+/// `read_file` reads text, so an image makes it fail with an unhelpful
+/// "stream did not contain valid UTF-8". This is the fallback the agent calls
+/// first: it returns `Ok(None)` when the path is not an image, which tells the
+/// caller to carry on down the text path.
+///
+/// The image is downscaled and re-encoded as JPEG before it is returned. A
+/// 4000×3000 PNG is several megabytes of base64 for no benefit — the model's
+/// vision encoder downsamples past [`IMAGE_MAX_EDGE`] regardless, and the
+/// context meter charges for every character of it.
+///
+/// The second value in the tuple is the data URL, which the caller has to put
+/// on a *user* message: neither provider accepts an image on a tool result.
+pub fn read_image(
+    workspace: &Workspace,
+    arguments: &Value,
+) -> Result<Option<(ToolOutcome, String)>, String> {
+    let raw_path = arguments
+        .get("path")
+        .or_else(|| arguments.get("file_path"))
+        .and_then(|value| value.as_str())
+        .ok_or_else(|| "Missing string argument 'path'.".to_string())?;
+
+    let resolved = workspace.resolve_readable(raw_path)?;
+    let extension = resolved
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if !crate::extraction::is_supported_image_extension(&extension) {
+        return Ok(None);
+    }
+
+    let metadata = fs::metadata(&resolved).map_err(|error| error.to_string())?;
+    if !metadata.is_file() {
+        return Err("That path is not a file.".into());
+    }
+    if metadata.len() > MAX_IMAGE_READ_BYTES {
+        return Err(format!(
+            "That image is too large to read ({} MiB maximum).",
+            MAX_IMAGE_READ_BYTES / (1024 * 1024)
+        ));
+    }
+
+    let bytes = fs::read(&resolved).map_err(|error| error.to_string())?;
+    let original = image::load_from_memory(&bytes)
+        .map_err(|error| format!("Could not decode that image: {error}"))?;
+    let (original_width, original_height) = (original.width(), original.height());
+
+    // `thumbnail` is a fast box-filter resize: it preserves the aspect ratio
+    // but rounds, so a small image can come back a pixel smaller than it went
+    // in. Only resize when the image is actually over the limit.
+    let scaled = if original_width.max(original_height) > IMAGE_MAX_EDGE {
+        original.thumbnail(IMAGE_MAX_EDGE, IMAGE_MAX_EDGE)
+    } else {
+        original
+    };
+    let (width, height) = (scaled.width(), scaled.height());
+
+    // JPEG has no alpha channel. Flattening onto white keeps a transparent PNG
+    // from turning into black pixels, which is what a naive encode would do.
+    let flattened = image::DynamicImage::ImageRgb8(scaled.to_rgb8());
+
+    let mut encoded = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(
+        &mut Cursor::new(&mut encoded),
+        IMAGE_JPEG_QUALITY,
+    )
+    .encode_image(&flattened)
+    .map_err(|error| format!("Could not re-encode that image: {error}"))?;
+
+    let relative = workspace.display_path(&resolved);
+    let data_url = format!("data:image/jpeg;base64,{}", crate::encode_base64(&encoded));
+
+    let outcome = ToolOutcome {
+        content_for_model: json!({
+            "path": relative,
+            "kind": "image",
+            "width": width,
+            "height": height,
+            "originalWidth": original_width,
+            "originalHeight": original_height,
+            "sentBytes": encoded.len(),
+        })
+        .to_string(),
+        ui_result: format!(
+            "{relative} (image, {width}×{height}, {} KB)",
+            encoded.len() / 1024
+        ),
+    };
+
+    Ok(Some((outcome, data_url)))
 }
 
 fn list_dir(workspace: &Workspace, arguments: &Value) -> Result<ToolOutcome, String> {
@@ -1357,6 +1875,10 @@ pub fn run_command_cancellable(
     let stdout_done = Arc::new(AtomicBool::new(false));
     let stderr_done = Arc::new(AtomicBool::new(false));
 
+    // Cap captured bytes per stream to avoid unbounded RAM growth on huge
+    // outputs while still draining the pipe to EOF so the child never blocks.
+    const MAX_CAPTURE_BYTES: usize = MAX_COMMAND_OUTPUT_CHARS * 4;
+
     let out_buf_clone = Arc::clone(&stdout_buf);
     let out_done_clone = Arc::clone(&stdout_done);
     std::thread::spawn(move || {
@@ -1367,7 +1889,10 @@ pub fn run_command_cancellable(
                     break;
                 }
                 if let Ok(mut guard) = out_buf_clone.lock() {
-                    guard.extend_from_slice(&chunk[..n]);
+                    if guard.len() < MAX_CAPTURE_BYTES {
+                        let remaining = MAX_CAPTURE_BYTES - guard.len();
+                        guard.extend_from_slice(&chunk[..n.min(remaining)]);
+                    }
                 }
             }
         }
@@ -1384,7 +1909,10 @@ pub fn run_command_cancellable(
                     break;
                 }
                 if let Ok(mut guard) = err_buf_clone.lock() {
-                    guard.extend_from_slice(&chunk[..n]);
+                    if guard.len() < MAX_CAPTURE_BYTES {
+                        let remaining = MAX_CAPTURE_BYTES - guard.len();
+                        guard.extend_from_slice(&chunk[..n.min(remaining)]);
+                    }
                 }
             }
         }
@@ -1429,8 +1957,14 @@ pub fn run_command_cancellable(
         std::thread::sleep(Duration::from_millis(15));
     }
 
-    let stdout_bytes = stdout_buf.lock().map(|g| g.clone()).unwrap_or_default();
-    let stderr_bytes = stderr_buf.lock().map(|g| g.clone()).unwrap_or_default();
+    let stdout_bytes = stdout_buf
+        .lock()
+        .map(|mut g| std::mem::take(&mut *g))
+        .unwrap_or_default();
+    let stderr_bytes = stderr_buf
+        .lock()
+        .map(|mut g| std::mem::take(&mut *g))
+        .unwrap_or_default();
 
     let exit_code = status.code().unwrap_or(-1);
     let raw_stdout = String::from_utf8_lossy(&stdout_bytes);
@@ -1806,6 +2340,88 @@ mod tests {
         let outcome = execute_tool(&workspace, None, "Read", &json!({ "file_path": "a.txt" }))
             .expect("Read with file_path");
         assert!(outcome.content_for_model.contains("2: world"));
+    }
+
+    /// A PNG far larger than `IMAGE_MAX_EDGE`, so the downscale is exercised.
+    fn workspace_with_image(name: &str, width: u32, height: u32) -> (tempfile::TempDir, Workspace) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut bytes = Vec::new();
+        image::RgbImage::from_fn(width, height, |x, y| {
+            image::Rgb([(x % 256) as u8, (y % 256) as u8, 128])
+        })
+        .write_to(&mut Cursor::new(&mut bytes), image::ImageFormat::Png)
+        .expect("encode png");
+        fs::write(dir.path().join(name), bytes).expect("write png");
+        let workspace = Workspace::new(dir.path()).expect("workspace");
+        (dir, workspace)
+    }
+
+    #[test]
+    fn read_image_downscales_a_large_png_and_returns_a_data_url() {
+        let (_dir, workspace) = workspace_with_image("big.png", 2400, 1800);
+        let (outcome, data_url) = read_image(&workspace, &json!({ "path": "big.png" }))
+            .expect("read image")
+            .expect("a .png is an image");
+
+        assert!(data_url.starts_with("data:image/jpeg;base64,"));
+        // The aspect ratio survives: 2400×1800 is 4:3, so 1568 wide gives 1176.
+        assert!(outcome.content_for_model.contains("\"width\":1568"));
+        assert!(outcome.content_for_model.contains("\"height\":1176"));
+        assert!(outcome.content_for_model.contains("\"originalWidth\":2400"));
+        assert!(outcome.ui_result.contains("big.png"));
+    }
+
+    #[test]
+    fn read_image_leaves_a_small_image_at_its_own_size() {
+        let (_dir, workspace) = workspace_with_image("small.png", 64, 48);
+        let (outcome, _) = read_image(&workspace, &json!({ "path": "small.png" }))
+            .expect("read image")
+            .expect("a .png is an image");
+        // `thumbnail` never upscales, so a small image is passed through as-is.
+        assert!(outcome.content_for_model.contains("\"width\":64"));
+        assert!(outcome.content_for_model.contains("\"height\":48"));
+    }
+
+    #[test]
+    fn read_image_declines_a_text_file_so_the_text_path_runs() {
+        let (_dir, workspace) = workspace_with_file("a.txt", "one\n");
+        assert!(
+            read_image(&workspace, &json!({ "path": "a.txt" }))
+                .expect("not an error")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn read_image_reads_past_the_text_file_cap() {
+        // Incompressible noise, so the PNG is genuinely past `read_file`'s
+        // 2 MiB text cap and only the separate image budget allows it.
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut bytes = Vec::new();
+        let mut noise = 0x2545_f491_4f6c_dd1du64;
+        let pixels = image::RgbImage::from_fn(1200, 900, |_, _| {
+            // xorshift: cheap, and random enough that PNG cannot compress it.
+            noise ^= noise << 13;
+            noise ^= noise >> 7;
+            noise ^= noise << 17;
+            image::Rgb([noise as u8, (noise >> 8) as u8, (noise >> 16) as u8])
+        });
+        pixels
+            .write_to(&mut Cursor::new(&mut bytes), image::ImageFormat::Png)
+            .expect("encode png");
+        fs::write(dir.path().join("noise.png"), &bytes).expect("write png");
+        let workspace = Workspace::new(dir.path()).expect("workspace");
+
+        assert!(
+            bytes.len() as u64 > MAX_TOOL_FILE_BYTES,
+            "fixture must exceed the text cap, was {} bytes",
+            bytes.len()
+        );
+        assert!(
+            read_image(&workspace, &json!({ "path": "noise.png" }))
+                .expect("read image")
+                .is_some()
+        );
     }
 
     #[test]

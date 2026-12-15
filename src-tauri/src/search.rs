@@ -458,7 +458,10 @@ where
 {
     ensure_search_schema(pool).await?;
 
-    let files = collect_files(root, MAX_INDEX_FILES);
+    let root_owned = root.to_path_buf();
+    let files = tokio::task::spawn_blocking(move || collect_files(&root_owned, MAX_INDEX_FILES))
+        .await
+        .map_err(|error| format!("Workspace scan worker failed: {error}"))?;
     let total = files.len();
 
     let mut indexed = 0usize;
@@ -577,49 +580,114 @@ where
         done: false,
     });
 
-    // Phase 2: extract text outside any DB lock and update each file individually.
+    // Phase 2: extract text on blocking threads and commit updates in bounded
+    // batches (~64 files) so writes are fast without starving concurrent chat DB access.
+    const PHASE2_BATCH_SIZE: usize = 64;
+    const PROGRESS_FILE_STEP: usize = 32;
+    const PROGRESS_MIN_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
+
     let pending_total = pending.len();
+    let mut batch: Vec<(String, String, Option<String>)> = Vec::with_capacity(PHASE2_BATCH_SIZE);
+    let mut last_progress_idx = 0usize;
+    let mut last_progress_at = std::time::Instant::now()
+        .checked_sub(PROGRESS_MIN_INTERVAL)
+        .unwrap_or_else(std::time::Instant::now);
+
     for (idx, item) in pending.into_iter().enumerate() {
         if !include_large_files && item.size_bytes >= LARGE_FILE_DEFER_BYTES {
             skipped += 1;
             continue;
         }
 
-        on_progress(IndexProgress {
-            workspace: workspace.to_string(),
-            phase: "content".to_string(),
-            current: idx + 1,
-            total: pending_total,
-            file: item.name.clone(),
-            large_files,
-            done: false,
-        });
+        let current = idx + 1;
+        let should_emit = idx == 0
+            || current == pending_total
+            || (current.saturating_sub(last_progress_idx) >= PROGRESS_FILE_STEP
+                && last_progress_at.elapsed() >= PROGRESS_MIN_INTERVAL);
+        if should_emit {
+            last_progress_idx = current;
+            last_progress_at = std::time::Instant::now();
+            on_progress(IndexProgress {
+                workspace: workspace.to_string(),
+                phase: "content".to_string(),
+                current,
+                total: pending_total,
+                file: item.name.clone(),
+                large_files,
+                done: false,
+            });
+        }
 
-        let content = extract_text(&item.path);
+        let path = item.path;
+        let content = tokio::task::spawn_blocking(move || extract_text(&path))
+            .await
+            .map_err(|error| format!("Text extraction worker failed: {error}"))?;
         if content.is_none() {
             skipped += 1;
         }
 
-        sqlx::query(
-            "UPDATE workspace_files SET content = $1, indexed_at = CURRENT_TIMESTAMP \
-             WHERE workspace = $2 AND path = $3",
-        )
-        .bind(content.as_deref())
-        .bind(workspace)
-        .bind(&item.relative)
-        .execute(pool)
-        .await
-        .map_err(|error| error.to_string())?;
+        batch.push((item.relative, item.name, content));
+        indexed += 1;
 
-        sqlx::query("INSERT INTO workspace_files_fts (path, name, content) VALUES ($1, $2, $3)")
-            .bind(&item.relative)
-            .bind(&item.name)
-            .bind(content.as_deref().unwrap_or(""))
-            .execute(pool)
+        if batch.len() >= PHASE2_BATCH_SIZE {
+            let mut transaction = pool.begin().await.map_err(|error| error.to_string())?;
+            for (relative, name, text) in batch.drain(..) {
+                sqlx::query(
+                    "UPDATE workspace_files SET content = $1, indexed_at = CURRENT_TIMESTAMP \
+                     WHERE workspace = $2 AND path = $3",
+                )
+                .bind(text.as_deref())
+                .bind(workspace)
+                .bind(&relative)
+                .execute(&mut *transaction)
+                .await
+                .map_err(|error| error.to_string())?;
+
+                sqlx::query(
+                    "INSERT INTO workspace_files_fts (path, name, content) VALUES ($1, $2, $3)",
+                )
+                .bind(&relative)
+                .bind(&name)
+                .bind(text.as_deref().unwrap_or(""))
+                .execute(&mut *transaction)
+                .await
+                .map_err(|error| error.to_string())?;
+            }
+            transaction
+                .commit()
+                .await
+                .map_err(|error| error.to_string())?;
+        }
+    }
+
+    if !batch.is_empty() {
+        let mut transaction = pool.begin().await.map_err(|error| error.to_string())?;
+        for (relative, name, text) in batch.drain(..) {
+            sqlx::query(
+                "UPDATE workspace_files SET content = $1, indexed_at = CURRENT_TIMESTAMP \
+                 WHERE workspace = $2 AND path = $3",
+            )
+            .bind(text.as_deref())
+            .bind(workspace)
+            .bind(&relative)
+            .execute(&mut *transaction)
             .await
             .map_err(|error| error.to_string())?;
 
-        indexed += 1;
+            sqlx::query(
+                "INSERT INTO workspace_files_fts (path, name, content) VALUES ($1, $2, $3)",
+            )
+            .bind(&relative)
+            .bind(&name)
+            .bind(text.as_deref().unwrap_or(""))
+            .execute(&mut *transaction)
+            .await
+            .map_err(|error| error.to_string())?;
+        }
+        transaction
+            .commit()
+            .await
+            .map_err(|error| error.to_string())?;
     }
 
     on_progress(IndexProgress {

@@ -17,6 +17,13 @@ export default defineConfig(() => ({
             return "react-vendor";
           }
           if (
+            id.includes("node_modules/katex") ||
+            id.includes("node_modules/rehype-katex") ||
+            id.includes("node_modules/remark-math")
+          ) {
+            return "katex-vendor";
+          }
+          if (
             id.includes("node_modules/react-markdown") ||
             id.includes("node_modules/remark-") ||
             id.includes("node_modules/mdast-") ||

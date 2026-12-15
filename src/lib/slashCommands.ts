@@ -5,6 +5,8 @@ export type SlashCommandDef = {
   name: string;
   usage: string;
   description: string;
+  /** Built-ins are handled in the composer; skills are sent to the model. */
+  kind?: "builtin" | "skill";
 };
 
 export const SLASH_COMMANDS: SlashCommandDef[] = [
@@ -131,9 +133,28 @@ export function parseSlashCommand(input: string): ParsedSlashCommand | null {
   }
 }
 
-export function filterSlashCommands(query: string): SlashCommandDef[] {
+export function filterSlashCommands(
+  query: string,
+  extra: SlashCommandDef[] = []
+): SlashCommandDef[] {
   const trimmed = query.trim();
   if (!trimmed.startsWith("/") || trimmed.includes(" ")) return [];
   const needle = trimmed.slice(1).toLowerCase();
-  return SLASH_COMMANDS.filter((c) => c.name.startsWith(needle));
+  return [...SLASH_COMMANDS, ...extra].filter((c) =>
+    c.name.startsWith(needle)
+  );
+}
+
+/** The command name a `/`-prefixed message names, lowercased, or null. */
+export function slashCommandName(input: string): string | null {
+  const trimmed = input.trim();
+  if (!trimmed.startsWith("/")) return null;
+  const [raw] = trimmed.slice(1).split(/\s+/);
+  const name = (raw ?? "").toLowerCase();
+  return name || null;
+}
+
+/** Whether a name is one of the built-in commands, which always win a tie. */
+export function isBuiltinCommandName(name: string): boolean {
+  return SLASH_COMMANDS.some((c) => c.name === name);
 }

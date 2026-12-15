@@ -183,7 +183,7 @@ fn extract_plain_text(path: &Path, known_text: bool) -> Result<Option<ExtractedT
     }))
 }
 
-fn is_supported_image_extension(extension: &str) -> bool {
+pub(crate) fn is_supported_image_extension(extension: &str) -> bool {
     matches!(
         extension,
         "png" | "jpg" | "jpeg" | "tif" | "tiff" | "bmp" | "gif" | "webp"

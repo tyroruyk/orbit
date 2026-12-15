@@ -1,9 +1,11 @@
 import { memo, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowUp,
+  BookOpen,
   Brain,
   Cpu,
   FileText,
+  Globe,
   Paperclip,
   Shield,
   Sliders,
@@ -13,7 +15,8 @@ import {
 } from "lucide-react";
 import CustomSelect from "../../components/CustomSelect";
 import type { AgentModel } from "../../lib/externalProvider";
-import { filterSlashCommands } from "../../lib/slashCommands";
+import { filterSlashCommands, type SlashCommandDef } from "../../lib/slashCommands";
+import { skillSlashCommands } from "../../lib/skills";
 import {
   thinkingPolicyDescription,
   type ThinkingLevel,
@@ -25,6 +28,7 @@ import type {
   CommandMode,
   HarnessProfile,
   InspectorTab,
+  SkillInfo,
   WorkspaceFileEntry,
 } from "../../lib/types";
 
@@ -36,6 +40,7 @@ type ComposerProps = {
   disabled: boolean;
   placeholder: string;
   workspaceFiles: WorkspaceFileEntry[];
+  skills?: SkillInfo[];
   models: AgentModel[];
   selectedModelKey: string;
   supportsVision: boolean;
@@ -48,6 +53,8 @@ type ComposerProps = {
   hasWorkspace?: boolean;
   strictFolder?: boolean;
   onToggleStrictFolder?: () => void;
+  webSearch?: boolean;
+  onToggleWebSearch?: () => void;
   onSelectModel: (key: string) => void;
   onSelectProfile: (profile: HarnessProfile) => void;
   onSelectThinkingPolicy: (policy: ThinkingPolicy) => void;
@@ -100,6 +107,7 @@ const Composer = memo(function Composer({
   disabled,
   placeholder,
   workspaceFiles,
+  skills = [],
   models,
   selectedModelKey,
   attachments,
@@ -111,6 +119,8 @@ const Composer = memo(function Composer({
   hasWorkspace = false,
   strictFolder = false,
   onToggleStrictFolder,
+  webSearch = false,
+  onToggleWebSearch,
   onSelectModel,
   onSelectProfile,
   onSelectThinkingPolicy,
@@ -125,6 +135,17 @@ const Composer = memo(function Composer({
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [selectedIndex, setSelectedIndex] = useState(0);
+  /**
+   * The skill picked from the `/` list, held apart from the text.
+   *
+   * A skill invocation is `/<name> <task>` as far as the backend is
+   * concerned, but typing the whole thing out leaves the popup open and the
+   * command sitting in the prompt. Keeping the name here renders it as a
+   * badge instead, and the prefix is only put back together on submit.
+   */
+  const [selectedSkillName, setSelectedSkillName] = useState<string | null>(
+    null
+  );
 
   // Auto-resize textarea cleanly; hide vertical scrollbar until max height is exceeded.
   useEffect(() => {
@@ -147,9 +168,25 @@ const Composer = memo(function Composer({
     [models]
   );
 
+  const selectedSkill = useMemo(
+    () =>
+      mode === "code" && selectedSkillName
+        ? skills.find(
+            (skill) => skill.enabled && skill.name === selectedSkillName
+          ) ?? null
+        : null,
+    [mode, skills, selectedSkillName]
+  );
+
+  // The popup is closed while a skill badge is up: the badge already means
+  // "this message is for that skill", so a second `/` could only be a task
+  // the skill is being asked to do. Removing the badge brings the list back.
   const slashSuggestions = useMemo(
-    () => (mode === "code" ? filterSlashCommands(value) : []),
-    [mode, value]
+    () =>
+      mode === "code" && !selectedSkill
+        ? filterSlashCommands(value, skillSlashCommands(skills))
+        : [],
+    [mode, value, skills, selectedSkill]
   );
 
   // `@` mentions list files in the selected workspace. They are file-generic,
@@ -175,9 +212,44 @@ const Composer = memo(function Composer({
     setSelectedIndex(0);
   }, [activeSuggestionsCount, value]);
 
-  function applySlash(name: string) {
-    const needsArg = name === "profile" || name === "probe";
-    onChange(needsArg ? `/${name} ` : `/${name}`);
+  function applySlash(cmd: SlashCommandDef) {
+    if (cmd.kind === "skill") {
+      // A skill takes the rest of the prompt as its task, so the name moves
+      // into a badge and the text box is cleared for the task itself.
+      setSelectedSkillName(cmd.name);
+      onChange("");
+      textareaRef.current?.focus();
+      return;
+    }
+    const needsArg = cmd.name === "profile" || cmd.name === "probe";
+    onChange(needsArg ? `/${cmd.name} ` : `/${cmd.name}`);
+    textareaRef.current?.focus();
+  }
+
+  /** What actually goes to the agent: the badge's skill, then the task. */
+  function composedText(): string {
+    if (!selectedSkill) return value;
+    const task = value.trim();
+    return task ? `/${selectedSkill.name} ${task}` : `/${selectedSkill.name}`;
+  }
+
+  function submit() {
+    if (disabled || isStreaming) return;
+    const text = composedText();
+    // An attachment on its own is enough to send, with no words typed.
+    if (!text.trim() && attachments.length === 0) return;
+    onSubmit(text);
+  }
+
+  // A turn starting is the signal that the message was accepted. The paths
+  // that refuse one — no model, no workspace — never reach it, so the skill
+  // stays picked and the text is still there to send again.
+  useEffect(() => {
+    if (isStreaming) setSelectedSkillName(null);
+  }, [isStreaming]);
+
+  function clearSkill() {
+    setSelectedSkillName(null);
     textareaRef.current?.focus();
   }
 
@@ -206,7 +278,7 @@ const Composer = memo(function Composer({
       if (e.key === "Tab" || (e.key === "Enter" && !e.shiftKey)) {
         if (slashSuggestions.length > 0) {
           e.preventDefault();
-          applySlash(slashSuggestions[selectedIndex].name);
+          applySlash(slashSuggestions[selectedIndex]);
           return;
         }
         if (fileMentionMatch && fileMentionMatch.hits.length > 0) {
@@ -219,9 +291,7 @@ const Composer = memo(function Composer({
 
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
-      if (!isStreaming && !disabled && value.trim()) {
-        onSubmit(value);
-      }
+      submit();
     }
   }
 
@@ -242,11 +312,18 @@ const Composer = memo(function Composer({
               onMouseDown={(e) => {
                 e.preventDefault();
                 if (disabled) return;
-                applySlash(cmd.name);
+                applySlash(cmd);
               }}
             >
-              <Terminal size={13} />
+              {cmd.kind === "skill" ? (
+                <BookOpen size={13} className="composer-popup-skill-icon" />
+              ) : (
+                <Terminal size={13} />
+              )}
               <strong>/{cmd.name}</strong>
+              {cmd.kind === "skill" && (
+                <span className="composer-popup-kind">Skill</span>
+              )}
               <span className="composer-popup-desc">{cmd.description}</span>
             </button>
           ))}
@@ -294,6 +371,28 @@ const Composer = memo(function Composer({
                 <X size={11} />
               </button>
             )}
+          </div>
+        )}
+
+        {selectedSkill && (
+          <div
+            className="composer-skill-chip"
+            title={selectedSkill.description || undefined}
+          >
+            <BookOpen size={12} className="composer-skill-chip-icon" />
+            <span className="composer-skill-chip-name">
+              /{selectedSkill.name}
+            </span>
+            <span className="composer-skill-chip-label">Skill</span>
+            <button
+              type="button"
+              className="composer-attachment-remove"
+              onClick={clearSkill}
+              aria-label={`Remove skill ${selectedSkill.name}`}
+              disabled={disabled}
+            >
+              <X size={11} />
+            </button>
           </div>
         )}
 
@@ -346,7 +445,7 @@ const Composer = memo(function Composer({
               onAddAttachments(imageFiles);
             }
           }}
-          placeholder={placeholder}
+          placeholder={selectedSkill ? "Describe the task…" : placeholder}
           aria-label="Prompt input"
         />
 
@@ -424,6 +523,24 @@ const Composer = memo(function Composer({
               </>
             )}
 
+            {mode === "chat" && onToggleWebSearch && (
+              <button
+                type="button"
+                className={`composer-mode-btn ${webSearch ? "is-active" : ""}`}
+                onClick={onToggleWebSearch}
+                title={
+                  webSearch
+                    ? "Web access ON — model can search the web and read public URLs"
+                    : "Web access OFF — offline only (click to enable web search & URL fetch)"
+                }
+                aria-pressed={webSearch}
+                disabled={disabled}
+              >
+                <Globe size={12} />
+                <span>Web</span>
+              </button>
+            )}
+
             {mode === "chat" && hasWorkspace && onToggleStrictFolder && (
               <button
                 type="button"
@@ -481,8 +598,11 @@ const Composer = memo(function Composer({
               <button
                 type="button"
                 className="composer-send-btn"
-                disabled={disabled || (!value.trim() && attachments.length === 0)}
-                onClick={() => onSubmit(value)}
+                disabled={
+                  disabled ||
+                  (!value.trim() && !selectedSkill && attachments.length === 0)
+                }
+                onClick={submit}
                 title="Send message (Enter)"
                 aria-label="Send message"
               >

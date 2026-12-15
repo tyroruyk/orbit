@@ -80,7 +80,14 @@ impl HarnessProfile {
     /// Filter the registered tool definitions for this concrete profile.
     pub fn filter_tools(self, tools: Vec<Value>) -> Vec<Value> {
         let allowed: Option<&[&str]> = match self {
-            Self::FreeHand => Some(&["run_command", "manage_context", "read_skill"]),
+            Self::FreeHand => Some(&[
+                "run_command",
+                "manage_context",
+                "read_skill",
+                "todo_list",
+                "todo_add",
+                "todo_update",
+            ]),
             Self::Hybrid => Some(&[
                 "run_command",
                 "manage_context",
@@ -92,6 +99,9 @@ impl HarnessProfile {
                 "get_callees",
                 "delegate",
                 "probe_approaches",
+                "todo_list",
+                "todo_add",
+                "todo_update",
             ]),
             Self::Auto | Self::Guided => None,
         };
@@ -236,6 +246,7 @@ pub struct AgentChatResponse {
 pub struct ChatModeContext {
     pub system_prompt: String,
     pub has_workspace: bool,
+    pub web_search: bool,
 }
 
 /// A short description of the code graph used for a turn.
@@ -304,6 +315,9 @@ pub struct AgentState {
     pub provider: Arc<OllamaProvider>,
     /// External OpenAI-compatible providers, keyed by their lowercase provider name.
     pub external_providers: Arc<Mutex<std::collections::BTreeMap<String, Arc<OpenAiProvider>>>>,
+    /// Fingerprint `(provider_id, base_url, api_key)` of the cached external providers
+    /// so unchanged configs skip rebuilding HTTP/TLS clients.
+    pub external_providers_fingerprint: Arc<Mutex<Option<Vec<(String, String, String)>>>>,
     /// The turns that are currently running, keyed by the request id the
     /// frontend sent.
     ///
@@ -329,6 +343,7 @@ impl Default for AgentState {
         Self {
             provider: Arc::new(OllamaProvider::new()),
             external_providers: Arc::new(Mutex::new(std::collections::BTreeMap::new())),
+            external_providers_fingerprint: Arc::new(Mutex::new(None)),
             active_chats: Arc::new(Mutex::new(std::collections::HashMap::new())),
             pending_approvals: Arc::new(Mutex::new(std::collections::HashMap::new())),
             session_allowed_tools: Arc::new(Mutex::new(std::collections::HashMap::new())),
@@ -410,6 +425,37 @@ impl AgentState {
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    /// Check whether the cached external providers already match `fingerprint`.
+    pub fn external_providers_fingerprint_matches(
+        &self,
+        fingerprint: &[(String, String, String)],
+    ) -> bool {
+        self.external_providers_fingerprint
+            .lock()
+            .ok()
+            .and_then(|guard| guard.as_deref().map(|cached| cached == fingerprint))
+            .unwrap_or(false)
+    }
+
+    /// Invalidate the cached external provider fingerprint so the next refresh rebuilds clients.
+    pub fn invalidate_external_providers_fingerprint(&self) {
+        if let Ok(mut guard) = self.external_providers_fingerprint.lock() {
+            *guard = None;
+        }
+    }
+
+    /// Replace the full map of configured external providers and record its fingerprint.
+    pub fn set_external_providers_with_fingerprint(
+        &self,
+        providers: std::collections::BTreeMap<String, OpenAiProvider>,
+        fingerprint: Vec<(String, String, String)>,
+    ) {
+        self.set_external_providers(providers);
+        if let Ok(mut guard) = self.external_providers_fingerprint.lock() {
+            *guard = Some(fingerprint);
+        }
     }
 
     /// Replace the full map of configured external providers.
@@ -509,6 +555,18 @@ pub fn build_system_prompt_for_profile(
              say so plainly instead of guessing.",
         ),
     };
+
+    prompt.push_str(
+        "\n\nPlanning multi-step work:\n\
+         - When a request spans several steps or several files, plan it before you act: call \
+         `todo_add` once per step, then start.\n\
+         - Mark the step you are on `in_progress` with `todo_update`, and `done` once it is \
+         actually verified — not when you have merely written the code.\n\
+         - The list is what the user reads to follow along, so keep it truthful: if a step \
+         turns out to be unnecessary, mark it `skipped` rather than leaving it pending.\n\
+         - A one-line change is not a plan. Do not create todos for work you can finish in a \
+         single obvious step.",
+    );
 
     prompt.push_str(&format!("\n\nWorkspace root: {workspace_root}"));
 
@@ -693,16 +751,38 @@ pub async fn run_agent_turn(
         }));
     }
 
+    // The plan from earlier in the session, so a turn that starts after a
+    // compaction or a long gap still knows what it is working through. The
+    // list is also re-injected after each compaction; this is the copy the
+    // model has from the first request of the turn.
+    if enable_tools
+        && let Some(pool) = pool
+        && let Ok(todo_summary) = crate::db::format_todos_for_prompt(pool, session_id).await
+        && !todo_summary.is_empty()
+    {
+        conversation.push(json!({
+            "role": "system",
+            "content": todo_summary,
+        }));
+    }
+
     let (tool_definitions, allowed_chat_tools) = if let Some(ref chat_ctx) = chat_mode {
         if enable_tools {
-            let defs = tools::chat_tool_definitions(chat_ctx.has_workspace);
+            let defs = tools::chat_tool_definitions(chat_ctx.has_workspace, chat_ctx.web_search);
             let mut allowed = vec![
                 "calculate_math".to_string(),
                 "convert_units".to_string(),
                 "get_current_datetime".to_string(),
+                "todo_list".to_string(),
+                "todo_add".to_string(),
+                "todo_update".to_string(),
             ];
             if chat_ctx.has_workspace {
                 allowed.push("search_workspace".to_string());
+            }
+            if chat_ctx.web_search {
+                allowed.push("web_search".to_string());
+                allowed.push("fetch_url".to_string());
             }
             (defs, Some(allowed))
         } else {
@@ -878,14 +958,25 @@ fn capture_git_diff_by_file(
     by_file
 }
 
+/// Async wrapper that runs `capture_git_diff_by_file` on a blocking thread so
+/// git subprocesses and filesystem reads never stall the Tokio async runtime.
+async fn capture_git_diff_by_file_async(
+    workspace_root: std::path::PathBuf,
+) -> std::collections::BTreeMap<String, String> {
+    tokio::task::spawn_blocking(move || capture_git_diff_by_file(&workspace_root))
+        .await
+        .unwrap_or_default()
+}
+
 /// Upsert `file_diff` traces for any files modified via `run_command` relative
 /// to `initial_git_diff`, skipping paths already recorded by `edit_file`/`write_file`.
-fn sync_shell_file_diffs(
+async fn sync_shell_file_diffs(
     context: &LoopContext<'_>,
     initial_git_diff: &std::collections::BTreeMap<String, String>,
     loop_state: &mut LoopState,
 ) {
-    let after_git_diff = capture_git_diff_by_file(context.workspace.root());
+    let after_git_diff =
+        capture_git_diff_by_file_async(context.workspace.root().to_path_buf()).await;
     let recorded_paths: std::collections::HashSet<String> = loop_state
         .tool_calls
         .iter()
@@ -1096,7 +1187,8 @@ async fn run_loop_inner<'a>(
     let mut auto_compact_state = autocompact::AutoCompactState::default();
 
     let mut hit_round_limit = false;
-    let initial_git_diff = capture_git_diff_by_file(context.workspace.root());
+    let initial_git_diff =
+        capture_git_diff_by_file_async(context.workspace.root().to_path_buf()).await;
     let mut last_tool_sig: Option<String> = None;
     let mut repeat_tool_count: usize = 0;
 
@@ -1152,23 +1244,89 @@ async fn run_loop_inner<'a>(
         let mut attempt = 0u32;
         loop {
             let call_res = {
+                struct StreamBatcher<'a> {
+                    on_event: &'a Channel<AgentEvent>,
+                    pending_content: String,
+                    pending_thinking: String,
+                    last_flush: std::time::Instant,
+                }
+
+                impl<'a> StreamBatcher<'a> {
+                    const FLUSH_INTERVAL: std::time::Duration =
+                        std::time::Duration::from_millis(16);
+
+                    fn new(on_event: &'a Channel<AgentEvent>) -> Self {
+                        Self {
+                            on_event,
+                            pending_content: String::new(),
+                            pending_thinking: String::new(),
+                            last_flush: std::time::Instant::now(),
+                        }
+                    }
+
+                    fn push_content(&mut self, text: &str) {
+                        if !self.pending_thinking.is_empty() {
+                            self.flush_thinking();
+                        }
+                        self.pending_content.push_str(text);
+                        if self.last_flush.elapsed() >= Self::FLUSH_INTERVAL {
+                            self.flush();
+                        }
+                    }
+
+                    fn push_thinking(&mut self, text: &str) {
+                        if !self.pending_content.is_empty() {
+                            self.flush_content();
+                        }
+                        self.pending_thinking.push_str(text);
+                        if self.last_flush.elapsed() >= Self::FLUSH_INTERVAL {
+                            self.flush();
+                        }
+                    }
+
+                    fn flush_content(&mut self) {
+                        if !self.pending_content.is_empty() {
+                            let text = std::mem::take(&mut self.pending_content);
+                            let _ = self.on_event.send(AgentEvent::Content { text });
+                        }
+                    }
+
+                    fn flush_thinking(&mut self) {
+                        if !self.pending_thinking.is_empty() {
+                            let text = std::mem::take(&mut self.pending_thinking);
+                            let _ = self.on_event.send(AgentEvent::Thinking { text });
+                        }
+                    }
+
+                    fn flush(&mut self) {
+                        self.flush_thinking();
+                        self.flush_content();
+                        self.last_flush = std::time::Instant::now();
+                    }
+                }
+
+                impl Drop for StreamBatcher<'_> {
+                    fn drop(&mut self) {
+                        self.flush();
+                    }
+                }
+
+                let mut batcher = StreamBatcher::new(context.on_event);
                 let mut sink = CallbackSink(|chunk: StreamChunk| match chunk {
                     StreamChunk::Content(text) => {
                         if round_content.is_empty()
                             && needs_round_separator(&loop_state.content, &text)
                         {
                             loop_state.content.push(' ');
-                            let _ = context.on_event.send(AgentEvent::Content {
-                                text: " ".to_string(),
-                            });
+                            batcher.push_content(" ");
                         }
                         loop_state.content.push_str(&text);
                         round_content.push_str(&text);
-                        let _ = context.on_event.send(AgentEvent::Content { text });
+                        batcher.push_content(&text);
                     }
                     StreamChunk::Thinking(text) => {
                         loop_state.thinking.push_str(&text);
-                        let _ = context.on_event.send(AgentEvent::Thinking { text });
+                        batcher.push_thinking(&text);
                     }
                     StreamChunk::ToolCall(call) => round_tool_calls.push(call),
                 });
@@ -1320,6 +1478,7 @@ async fn run_loop_inner<'a>(
                         },
                         duration_ms: started.elapsed().as_millis() as u64,
                         undo: None,
+                        images: Vec::new(),
                     }),
                     Err(message) => Err(ToolFailure {
                         message,
@@ -1367,7 +1526,7 @@ async fn run_loop_inner<'a>(
             loop_state.tool_calls.push(trace);
 
             if call.name == "run_command" && outcome.is_ok() {
-                sync_shell_file_diffs(context, &initial_git_diff, loop_state);
+                sync_shell_file_diffs(context, &initial_git_diff, loop_state).await;
             }
 
             let mut tool_content = match &outcome {
@@ -1384,6 +1543,48 @@ async fn run_loop_inner<'a>(
                 });
                 tool_content.push_str("\n\n");
                 tool_content.push_str(&post_round_meter.format_for_model());
+
+                // Where the plan stands, alongside the meter. A model that has
+                // drifted into side quests gets pulled back to the list it
+                // wrote, and a model that finished a step gets told to mark it.
+                if let Some(pool) = context.pool
+                    && let Ok(todos) = crate::db::list_todos(pool, &context.session_id).await
+                    && !todos.is_empty()
+                {
+                    let done = todos
+                        .iter()
+                        .filter(|t| t.status == "done" || t.status == "skipped")
+                        .count();
+                    let current = todos
+                        .iter()
+                        .find(|t| t.status == "in_progress")
+                        .or_else(|| todos.iter().find(|t| t.status == "pending"))
+                        .map(|t| t.title.as_str())
+                        .unwrap_or("none left");
+                    tool_content.push_str(&format!(
+                        "\n[TODOS] {done}/{} done — current: {current}. \
+                         Mark finished steps with todo_update.",
+                        todos.len()
+                    ));
+                }
+            }
+
+            // An image cannot ride on a tool result — OpenAI requires tool
+            // message content to be a string, and both translators drop
+            // `images` on a tool role — so it goes out as a user message of
+            // its own, immediately after the result it belongs to.
+            let tool_images: &[String] = match &outcome {
+                Ok(outcome) => &outcome.images,
+                Err(_) => &[],
+            };
+
+            if !tool_images.is_empty() && !capabilities.supports_vision {
+                // A text-only model gets the dimensions and nothing else.
+                // Saying so plainly beats letting it guess at the contents.
+                tool_content.push_str(
+                    "\n\nThis model cannot view images, so the image itself was not attached. \
+                     Use the path, width, and height above if they help.",
+                );
             }
 
             conversation.push(crate::providers::tool_result_message(
@@ -1391,6 +1592,14 @@ async fn run_loop_inner<'a>(
                 &call.name,
                 &tool_content,
             ));
+
+            if !tool_images.is_empty() && capabilities.supports_vision {
+                conversation.push(json!({
+                    "role": "user",
+                    "content": "Here is the image the tool just read.",
+                    "images": tool_images,
+                }));
+            }
         }
 
         // The post-round compaction. A round that dumped a large file can
@@ -1416,7 +1625,7 @@ async fn run_loop_inner<'a>(
         .iter()
         .any(|t| t.name == "run_command")
     {
-        sync_shell_file_diffs(context, &initial_git_diff, loop_state);
+        sync_shell_file_diffs(context, &initial_git_diff, loop_state).await;
     }
 
     if hit_round_limit && !is_cancelled(context.cancelled) {
@@ -1670,6 +1879,10 @@ async fn run_tool_call(
     }
 
     let mut undo_snapshot: Option<Value> = None;
+    // Images the tool produced. They cannot ride on the tool result itself —
+    // neither provider accepts an image there — so the caller turns them into
+    // a user message of their own.
+    let mut images: Vec<String> = Vec::new();
 
     let outcome = if let Some(reason) = refusal.as_deref() {
         Err(reason.to_string())
@@ -1730,6 +1943,23 @@ async fn run_tool_call(
                 ui_result: format!("Loaded skill '{name}'"),
                 content_for_model: content,
             })
+        } else if canonical_name == "read_file" {
+            // An image goes down a different path: the text reader cannot open
+            // one, so it is decoded, downscaled, and handed back as an image
+            // the caller attaches to a message the model can actually see.
+            match tools::read_image(context.workspace, &call.arguments) {
+                Ok(Some((outcome, data_url))) => {
+                    images.push(data_url);
+                    Ok(outcome)
+                }
+                Ok(None) => tools::execute_tool(
+                    context.workspace,
+                    context.graph,
+                    canonical_name,
+                    &call.arguments,
+                ),
+                Err(message) => Err(message),
+            }
         } else if canonical_name == "delegate" {
             run_delegate(context, &call.arguments).await
         } else if canonical_name == "probe_approaches" {
@@ -1746,6 +1976,21 @@ async fn run_tool_call(
             run_todo_tool(context, canonical_name, &call.arguments).await
         } else if matches!(canonical_name, "doc_toc" | "doc_search" | "doc_read_range") {
             run_doc_tool(context, canonical_name, &call.arguments).await
+        } else if canonical_name == "web_search" {
+            tools::web_search(&call.arguments).await
+        } else if canonical_name == "fetch_url" {
+            tools::fetch_url(&call.arguments).await
+        } else if matches!(
+            canonical_name,
+            "read_file" | "list_dir" | "search_code" | "run_command" | "write_file" | "edit_file"
+        ) {
+            let workspace = context.workspace.clone();
+            let name = canonical_name.to_string();
+            let args = call.arguments.clone();
+            tokio::task::spawn_blocking(move || tools::execute_tool(&workspace, None, &name, &args))
+                .await
+                .map_err(|err| format!("Tool worker failed: {err}"))
+                .and_then(|res| res)
         } else {
             tools::execute_tool(
                 context.workspace,
@@ -1763,6 +2008,7 @@ async fn run_tool_call(
             outcome,
             duration_ms,
             undo: undo_snapshot,
+            images,
         }),
         Err(message) => {
             let status = if refusal.is_some() {
@@ -1786,6 +2032,12 @@ struct ToolOutcome {
     outcome: tools::ToolOutcome,
     duration_ms: u64,
     undo: Option<Value>,
+    /// Images the tool produced, as data URLs.
+    ///
+    /// Kept beside the text result rather than inside it because neither
+    /// provider accepts an image on a tool message: the caller has to turn
+    /// these into a user message of their own.
+    images: Vec<String>,
 }
 
 /// The tool schemas a subagent is offered.

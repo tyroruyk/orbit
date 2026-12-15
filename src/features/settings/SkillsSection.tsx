@@ -2,31 +2,15 @@ import { useCallback, useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import {
+  ChevronDown,
+  ChevronRight,
   Download,
   FolderOpen,
   Plus,
   RefreshCw,
   Trash2,
 } from "lucide-react";
-
-type SkillScope = "global" | "workspace";
-type SkillSource = "orbit" | "claude";
-
-type SkillInfo = {
-  key: string;
-  name: string;
-  description: string;
-  scope: SkillScope;
-  source: SkillSource;
-  path: string;
-  dirPath: string;
-  enabled: boolean;
-  allowedTools: string[];
-  disableModelInvocation: boolean;
-  license?: string;
-  compatibility?: string;
-  removable: boolean;
-};
+import type { SkillInfo, SkillScope } from "../../lib/types";
 
 type SkillsSectionProps = {
   workspacePath: string | null;
@@ -38,6 +22,7 @@ export default function SkillsSection({ workspacePath }: SkillsSectionProps) {
   const [busy, setBusy] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [listOpen, setListOpen] = useState(false);
 
   const [gitSource, setGitSource] = useState("");
   const [installScope, setInstallScope] = useState<SkillScope>("global");
@@ -333,7 +318,15 @@ export default function SkillsSection({ workspacePath }: SkillsSectionProps) {
       {/* Installed skills list */}
       <div className="settings-row settings-row-stack">
         <div className="skills-list-header">
-          <strong>Installed skills ({skills.length})</strong>
+          <button
+            type="button"
+            className="skills-disclosure-toggle"
+            onClick={() => setListOpen((v) => !v)}
+            aria-expanded={listOpen}
+          >
+            {listOpen ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+            <strong>Installed skills ({skills.length})</strong>
+          </button>
           <button
             type="button"
             className="secondary-button"
@@ -345,57 +338,58 @@ export default function SkillsSection({ workspacePath }: SkillsSectionProps) {
           </button>
         </div>
 
-        {loading ? (
-          <p className="skills-empty">Scanning skill directories…</p>
-        ) : skills.length === 0 ? (
-          <p className="skills-empty">
-            No skills installed yet. Install one from GitHub, import a local
-            folder, or create a new <code>SKILL.md</code> above.
-          </p>
-        ) : (
-          <div className="skills-list">
-            {skills.map((skill) => (
-              <div
-                key={skill.key}
-                className={`skills-item${skill.enabled ? "" : " disabled"}`}
-              >
-                <div className="skills-item-main">
-                  <div className="skills-item-title">
-                    <code>/{skill.name}</code>
-                    <span className="skills-badge">
-                      {skill.scope === "workspace" ? "Workspace" : "Global"}
-                    </span>
-                    <span className="skills-badge">
-                      {skill.source === "claude" ? "Claude" : "ORBIT"}
-                    </span>
+        {listOpen &&
+          (loading ? (
+            <p className="skills-empty">Scanning skill directories…</p>
+          ) : skills.length === 0 ? (
+            <p className="skills-empty">
+              No skills installed yet. Install one from GitHub, import a local
+              folder, or create a new <code>SKILL.md</code> above.
+            </p>
+          ) : (
+            <div className="skills-list">
+              {skills.map((skill) => (
+                <div
+                  key={skill.key}
+                  className={`skills-item${skill.enabled ? "" : " disabled"}`}
+                >
+                  <div className="skills-item-main">
+                    <div className="skills-item-title">
+                      <code>/{skill.name}</code>
+                      <span className="skills-badge">
+                        {skill.scope === "workspace" ? "Workspace" : "Global"}
+                      </span>
+                      <span className="skills-badge">
+                        {skill.source === "claude" ? "Claude" : "ORBIT"}
+                      </span>
+                    </div>
+                    <p className="skills-item-desc">{skill.description}</p>
                   </div>
-                  <p className="skills-item-desc">{skill.description}</p>
-                </div>
-                <div className="skills-item-actions">
-                  <button
-                    type="button"
-                    className={`secondary-button skills-toggle-btn${skill.enabled ? " enabled" : ""}`}
-                    onClick={() => void handleToggle(skill)}
-                  >
-                    {skill.enabled ? "Enabled" : "Disabled"}
-                  </button>
-                  {skill.removable && (
+                  <div className="skills-item-actions">
                     <button
                       type="button"
-                      className="secondary-button skills-remove-btn"
-                      onClick={() => void handleRemove(skill)}
-                      disabled={busy === skill.key}
-                      title="Remove skill"
-                      aria-label={`Remove ${skill.name}`}
+                      className={`secondary-button skills-toggle-btn${skill.enabled ? " enabled" : ""}`}
+                      onClick={() => void handleToggle(skill)}
                     >
-                      <Trash2 size={13} />
+                      {skill.enabled ? "Enabled" : "Disabled"}
                     </button>
-                  )}
+                    {skill.removable && (
+                      <button
+                        type="button"
+                        className="secondary-button skills-remove-btn"
+                        onClick={() => void handleRemove(skill)}
+                        disabled={busy === skill.key}
+                        title="Remove skill"
+                        aria-label={`Remove ${skill.name}`}
+                      >
+                        <Trash2 size={13} />
+                      </button>
+                    )}
+                  </div>
                 </div>
-              </div>
-            ))}
-          </div>
-        )}
+              ))}
+            </div>
+          ))}
       </div>
     </section>
   );

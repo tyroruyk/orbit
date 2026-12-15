@@ -74,6 +74,9 @@ export function useAgentStream(options: UseAgentStreamOptions = {}): UseAgentStr
   const contentRef = useRef("");
   const thinkingRef = useRef("");
   const toolsRef = useRef<ToolExecutionTrace[]>([]);
+  const toolsVersionRef = useRef(0);
+  const publishedToolsVersionRef = useRef(-1);
+  const publishedToolsRef = useRef<ToolExecutionTrace[] | undefined>(undefined);
   const sourcesRef = useRef<ChatSource[]>([]);
   const startedAtRef = useRef<number>(Date.now());
   const frameRef = useRef<number | null>(null);
@@ -86,12 +89,17 @@ export function useAgentStream(options: UseAgentStreamOptions = {}): UseAgentStr
 
   const publish = useCallback(() => {
     frameRef.current = null;
+    if (toolsVersionRef.current !== publishedToolsVersionRef.current) {
+      publishedToolsRef.current =
+        toolsRef.current.length > 0 ? [...toolsRef.current] : undefined;
+      publishedToolsVersionRef.current = toolsVersionRef.current;
+    }
     const tail: StreamingTail = {
       id: TAIL_ID,
       role: "assistant",
       content: contentRef.current,
       thinking: thinkingRef.current,
-      toolCalls: toolsRef.current.length > 0 ? [...toolsRef.current] : undefined,
+      toolCalls: publishedToolsRef.current,
       sources: sourcesRef.current.length > 0 ? [...sourcesRef.current] : undefined,
       startedAt: startedAtRef.current,
       streaming: true,
@@ -119,6 +127,9 @@ export function useAgentStream(options: UseAgentStreamOptions = {}): UseAgentStr
     contentRef.current = "";
     thinkingRef.current = "";
     toolsRef.current = [];
+    toolsVersionRef.current += 1;
+    publishedToolsVersionRef.current = toolsVersionRef.current;
+    publishedToolsRef.current = undefined;
     sourcesRef.current = [];
     startedAtRef.current = Date.now();
     if (frameRef.current !== null) {
@@ -157,6 +168,7 @@ export function useAgentStream(options: UseAgentStreamOptions = {}): UseAgentStr
       const index = toolsRef.current.findIndex((tool) => tool.id === call.id);
       if (index >= 0) toolsRef.current[index] = call;
       else toolsRef.current.push(call);
+      toolsVersionRef.current += 1;
       schedulePublish();
     },
     [schedulePublish]
@@ -186,6 +198,9 @@ export function useAgentStream(options: UseAgentStreamOptions = {}): UseAgentStr
     contentRef.current = tail.content;
     thinkingRef.current = tail.thinking ?? "";
     toolsRef.current = tail.toolCalls ? [...tail.toolCalls] : [];
+    toolsVersionRef.current += 1;
+    publishedToolsVersionRef.current = toolsVersionRef.current;
+    publishedToolsRef.current = tail.toolCalls;
     sourcesRef.current = tail.sources ? [...tail.sources] : [];
     startedAtRef.current = tail.startedAt ?? Date.now();
     setStreamingMsg(tail);

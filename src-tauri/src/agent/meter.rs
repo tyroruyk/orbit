@@ -124,16 +124,85 @@ impl TurnMeter {
     }
 }
 
-/// Fast, dependency-free token estimate (~4 chars per token plus per-message overhead).
+/// Fast, allocation-free token estimate (~4 chars per token plus per-message overhead).
 pub fn estimate_conversation_tokens(conversation: &[Value]) -> usize {
     conversation
         .iter()
         .map(|message| {
-            let chars = message.to_string().len();
+            let chars = json_len(message);
             // ~4 bytes per token + 4 tokens of framing overhead per message.
             (chars / 4).saturating_add(4)
         })
         .sum()
+}
+
+/// Exact compact JSON byte length matching `serde_json::Value::to_string().len()`
+/// without allocating a serialized `String`.
+fn json_len(value: &Value) -> usize {
+    match value {
+        Value::Null => 4,
+        Value::Bool(true) => 4,
+        Value::Bool(false) => 5,
+        Value::Number(n) => {
+            if let Some(u) = n.as_u64() {
+                u64_decimal_len(u)
+            } else if let Some(i) = n.as_i64() {
+                i64_decimal_len(i)
+            } else {
+                n.to_string().len()
+            }
+        }
+        Value::String(s) => json_str_len(s),
+        Value::Array(arr) => {
+            let mut len = 2; // '[' and ']'
+            for (i, item) in arr.iter().enumerate() {
+                if i > 0 {
+                    len += 1; // ','
+                }
+                len += json_len(item);
+            }
+            len
+        }
+        Value::Object(map) => {
+            let mut len = 2; // '{' and '}'
+            for (i, (k, v)) in map.iter().enumerate() {
+                if i > 0 {
+                    len += 1; // ','
+                }
+                len += json_str_len(k) + 1 + json_len(v); // key + ':' + value
+            }
+            len
+        }
+    }
+}
+
+fn json_str_len(s: &str) -> usize {
+    let mut len = 2; // opening and closing '"'
+    for &b in s.as_bytes() {
+        len += match b {
+            b'"' | b'\\' | 0x08 | 0x0C | b'\n' | b'\r' | b'\t' => 2,
+            0x00..=0x1F => 6, // \u00XX
+            _ => 1,
+        };
+    }
+    len
+}
+
+fn u64_decimal_len(mut n: u64) -> usize {
+    let mut digits = 1;
+    while n >= 10 {
+        n /= 10;
+        digits += 1;
+    }
+    digits
+}
+
+fn i64_decimal_len(n: i64) -> usize {
+    if n < 0 {
+        1 + u64_decimal_len(n.unsigned_abs())
+    } else {
+        u64_decimal_len(n as u64)
+    }
 }
 
 fn format_tokens(tokens: usize) -> String {
@@ -148,6 +217,52 @@ fn format_tokens(tokens: usize) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn json_len_matches_serde_json_to_string_len() {
+        let cases = vec![
+            json!(null),
+            json!(true),
+            json!(false),
+            json!(0),
+            json!(42),
+            json!(-1),
+            json!(i64::MIN),
+            json!(u64::MAX),
+            json!(3.14159),
+            json!(-0.001),
+            json!(""),
+            json!("hello world"),
+            json!("quotes \" and backslash \\"),
+            json!("lines\n\r\tand\x08\x0c"),
+            json!("control\u{0000}\u{0001}\u{001f}chars"),
+            json!("utf8: café 日本語 🚀"),
+            json!([]),
+            json!({}),
+            json!([1, "two", null, true, false, {"nested": [1, 2, 3]}]),
+            json!({
+                "role": "assistant",
+                "content": "Line 1\n\"quoted\" \\ path\t🚀",
+                "tool_calls": [
+                    {
+                        "id": "call_1",
+                        "function": {
+                            "name": "edit_file",
+                            "arguments": "{\"path\":\"a.rs\",\"old\":\"\\n\"}"
+                        }
+                    }
+                ]
+            }),
+        ];
+
+        for value in cases {
+            assert_eq!(
+                json_len(&value),
+                value.to_string().len(),
+                "mismatch for value: {value}"
+            );
+        }
+    }
 
     #[test]
     fn estimates_tokens_and_clamps_percent() {

@@ -87,17 +87,25 @@ const SummaryPanel = memo(function SummaryPanel({
     }
   }, [refreshNonce, load]);
 
+  const isIndexing = indexProgress !== null;
+
   useEffect(() => {
-    const timer = window.setInterval(() => {
-      void load(true);
-    }, 5000);
     const onFocus = () => void load(true);
     window.addEventListener("focus", onFocus);
     return () => {
-      window.clearInterval(timer);
       window.removeEventListener("focus", onFocus);
     };
   }, [load]);
+
+  useEffect(() => {
+    if (!isIndexing) return;
+    const timer = window.setInterval(() => {
+      void load(true);
+    }, 5000);
+    return () => {
+      window.clearInterval(timer);
+    };
+  }, [isIndexing, load]);
 
   useEffect(() => {
     if (!workspace) return;

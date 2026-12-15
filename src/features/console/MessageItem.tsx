@@ -191,6 +191,60 @@ const MARKDOWN_COMPONENTS = {
   },
 };
 
+/**
+ * Split streaming markdown into a stable prefix (ending at the last `\n\n`
+ * boundary outside any open fenced code block) and a growing tail.
+ *
+ * Keeping the prefix string identical across streaming frames allows the first
+ * memoized `MarkdownBody` to skip re-parsing while only the tail updates.
+ */
+function splitStableMarkdown(content: string): {
+  stablePrefix: string;
+  tail: string;
+} {
+  let inFence = false;
+  let fenceChar = "";
+  let fenceLen = 0;
+  let lastSafeSplit = 0;
+
+  let pos = 0;
+  const len = content.length;
+  while (pos < len) {
+    const nl = content.indexOf("\n", pos);
+    const lineEnd = nl === -1 ? len : nl;
+    const line = content.slice(pos, lineEnd);
+
+    const fenceMatch = line.match(/^[ ]{0,3}(`{3,}|~{3,})/);
+    if (fenceMatch) {
+      const marker = fenceMatch[1];
+      if (!inFence) {
+        inFence = true;
+        fenceChar = marker[0];
+        fenceLen = marker.length;
+      } else if (marker[0] === fenceChar && marker.length >= fenceLen) {
+        inFence = false;
+        fenceChar = "";
+        fenceLen = 0;
+      }
+    }
+
+    if (!inFence && nl !== -1 && nl + 1 < len && content[nl + 1] === "\n") {
+      lastSafeSplit = nl + 2;
+    }
+
+    if (nl === -1) break;
+    pos = nl + 1;
+  }
+
+  if (lastSafeSplit === 0) {
+    return { stablePrefix: "", tail: content };
+  }
+  return {
+    stablePrefix: content.slice(0, lastSafeSplit),
+    tail: content.slice(lastSafeSplit),
+  };
+}
+
 /** Isolated memoized Markdown body so streaming thinking tokens never re-parse Markdown. */
 const MarkdownBody = memo(function MarkdownBody({
   content,
@@ -198,15 +252,13 @@ const MarkdownBody = memo(function MarkdownBody({
   content: string;
 }) {
   return (
-    <div className="msg-markdown">
-      <ReactMarkdown
-        remarkPlugins={MARKDOWN_PLUGINS}
-        rehypePlugins={REHYPE_PLUGINS}
-        components={MARKDOWN_COMPONENTS}
-      >
-        {normalizeLatexDelimiters(content)}
-      </ReactMarkdown>
-    </div>
+    <ReactMarkdown
+      remarkPlugins={MARKDOWN_PLUGINS}
+      rehypePlugins={REHYPE_PLUGINS}
+      components={MARKDOWN_COMPONENTS}
+    >
+      {normalizeLatexDelimiters(content)}
+    </ReactMarkdown>
   );
 });
 
@@ -326,18 +378,35 @@ const FileEditCard = memo(function FileEditCard({
   );
 });
 
-/** Boxed summary of files edited in this turn, rendered directly above the Copy button. */
+/**
+ * Boxed summary of files edited in this turn, rendered directly above the Copy
+ * button.
+ *
+ * Collapsed by default: the per-file diffs are long, and a turn that touches
+ * eight files would bury the answer they belong to. The header carries what
+ * the user needs while it is folded — how many files, the line totals, and,
+ * while the turn is still running, what the agent is doing right now.
+ */
 const EditedFilesBlock = memo(function EditedFilesBlock({
   edits,
 }: {
   edits: FileEditSummary[];
 }) {
+  const [open, setOpen] = useState(false);
   const totalAdded = edits.reduce((sum, item) => sum + item.added, 0);
   const totalRemoved = edits.reduce((sum, item) => sum + item.removed, 0);
 
   return (
     <div className="edited-files-box" aria-label="Edited files">
-      <div className="edited-files-box-head">
+      <button
+        type="button"
+        className="edited-files-box-head"
+        onClick={() => setOpen((v) => !v)}
+        aria-expanded={open}
+      >
+        <span className="tool-card-chevron">
+          {open ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+        </span>
         <FileDiff size={13} className="file-edit-icon" />
         <span className="edited-files-box-title">
           {edits.length === 1 ? "1 file edited" : `${edits.length} files edited`}
@@ -346,12 +415,15 @@ const EditedFilesBlock = memo(function EditedFilesBlock({
           <span className="file-edit-added">+{totalAdded}</span>
           <span className="file-edit-removed">-{totalRemoved}</span>
         </span>
-      </div>
-      <div className="edited-files-list">
-        {edits.map((edit) => (
-          <FileEditCard key={edit.path} edit={edit} />
-        ))}
-      </div>
+      </button>
+
+      {open && (
+        <div className="edited-files-list">
+          {edits.map((edit) => (
+            <FileEditCard key={edit.path} edit={edit} />
+          ))}
+        </div>
+      )}
     </div>
   );
 });
@@ -406,7 +478,7 @@ type MessageItemProps = {
   canUndo?: boolean;
   onRequestUndo?: (message: ChatMessage) => void;
   onOpenSource?: (path: string) => void;
-  onContinue?: () => void;
+  onContinue?: (message: ChatMessage) => void;
   /**
    * Whether the row settles in when it appears.
    *
@@ -425,6 +497,42 @@ type MessageItemProps = {
    */
   sessionModel?: string | null;
 };
+
+function toolActivityLabel(trace: ToolExecutionTrace): string {
+  switch (trace.name) {
+    case "edit_file":
+    case "write_file":
+      return "Editing file...";
+    case "read_file":
+      return "Reading file...";
+    case "run_command":
+      return "Running command...";
+    case "search_code":
+    case "search_workspace":
+      return "Searching code...";
+    case "list_dir":
+      return "Listing files...";
+    case "web_search":
+      return "Searching web...";
+    case "fetch_url":
+      return "Fetching page...";
+    case "find_symbol":
+    case "get_callers":
+    case "get_callees":
+    case "explain_symbol":
+    case "query_graph":
+    case "find_path":
+      return "Inspecting code...";
+    case "delegate":
+      return "Running subagent...";
+    case "todo_add":
+    case "todo_update":
+    case "todo_list":
+      return "Updating plan...";
+    default:
+      return trace.summary || "Working...";
+  }
+}
 
 function formatWorkingDuration(totalSeconds: number): string {
   const clamped = Math.max(0, Math.floor(totalSeconds));
@@ -464,7 +572,7 @@ const MessageItem = memo(function MessageItem({
       setLiveSeconds(Math.max(0, Math.floor((Date.now() - origin) / 1000)));
     };
     tick();
-    const timer = window.setInterval(tick, 250);
+    const timer = window.setInterval(tick, 1000);
     return () => window.clearInterval(timer);
   }, [isStreaming, message.startedAt]);
 
@@ -503,6 +611,20 @@ const MessageItem = memo(function MessageItem({
         : [],
     [message.toolCalls]
   );
+
+  // The call the agent is on right now, if any. Its `summary` is generated in
+  // Rust by `summarize_tool_call` ("Edit src/App.tsx", "Run `npm test`"), so
+  // the edited-files box can say what is happening without any new event.
+  const activeTrace = useMemo(() => {
+    const calls = message.toolCalls ?? [];
+    for (let i = calls.length - 1; i >= 0; i -= 1) {
+      const status = calls[i].status;
+      if (status === "running" || status === "awaiting_approval") {
+        return calls[i];
+      }
+    }
+    return null;
+  }, [message.toolCalls]);
 
   if (message.role === "system") {
     return (
@@ -639,7 +761,7 @@ const MessageItem = memo(function MessageItem({
               <button
                 type="button"
                 className="msg-continue-btn"
-                onClick={onContinue}
+                onClick={() => onContinue(message)}
               >
                 <Play size={11} />
                 <span>Retry / Continue</span>
@@ -648,7 +770,21 @@ const MessageItem = memo(function MessageItem({
           )}
         </>
       ) : hasContent ? (
-        <MarkdownBody content={message.content} />
+        isStreaming ? (
+          (() => {
+            const { stablePrefix, tail } = splitStableMarkdown(message.content);
+            return (
+              <div className="msg-markdown">
+                {stablePrefix && <MarkdownBody content={stablePrefix} />}
+                {tail && <MarkdownBody content={tail} />}
+              </div>
+            );
+          })()
+        ) : (
+          <div className="msg-markdown">
+            <MarkdownBody content={message.content} />
+          </div>
+        )
       ) : isStreaming && !hasThinking ? (
         <div className="msg-streaming-cursor">
           <span className="thinking-live-dot" aria-hidden="true" />
@@ -664,7 +800,7 @@ const MessageItem = memo(function MessageItem({
             <button
               type="button"
               className="msg-continue-btn"
-              onClick={onContinue}
+              onClick={() => onContinue(message)}
             >
               <Play size={12} />
               <span>Continue</span>
@@ -702,6 +838,20 @@ const MessageItem = memo(function MessageItem({
             >
               {isStreaming ? "Working for" : "Worked for"}{" "}
               {formatWorkingDuration(displaySeconds)}
+            </span>
+          )}
+
+          {isStreaming && (
+            <span className="msg-live-status-text" role="status" aria-live="polite">
+              {(() => {
+                if (activeTrace) return toolActivityLabel(activeTrace);
+                const calls = message.toolCalls;
+                const lastTrace =
+                  calls && calls.length > 0 ? calls[calls.length - 1] : null;
+                if (lastTrace && !hasContent) return toolActivityLabel(lastTrace);
+                if (isActivelyThinking) return "Thinking...";
+                return "Writing response...";
+              })()}
             </span>
           )}
 

@@ -237,6 +237,20 @@ kbd {
   }
 }
 
+/*
+ * The same idea, corner to corner. `background-position` moves the gradient
+ * along both axes at once, so the highlight travels top-left to bottom-right
+ * without the element itself moving.
+ */
+@keyframes orbit-sheen-diagonal {
+  from {
+    transform: translate(-100%, -100%);
+  }
+  to {
+    transform: translate(100%, 100%);
+  }
+}
+
 /* ---------- 3-Region AppFrame ---------- */
 .app-frame {
   display: flex;
@@ -465,12 +479,12 @@ kbd {
   transform: translateX(calc(100% + 3px));
 }
 
-.rail.settings-active > :not(.rail-footer) {
+.rail.settings-active > :not(.rail-header):not(.rail-footer):not(.rail-brand-btn) {
   opacity: 0.48;
   transition: opacity 150ms ease;
 }
 
-.rail.settings-active:hover > :not(.rail-footer) {
+.rail.settings-active:hover > :not(.rail-header):not(.rail-footer):not(.rail-brand-btn) {
   opacity: 1;
 }
 
@@ -2278,6 +2292,7 @@ kbd {
     rgba(139, 124, 246, 0.11) 50%,
     transparent 80%
   );
+  will-change: transform;
   animation: orbit-sheen 2.2s var(--ease-out) infinite;
 }
 
@@ -2393,6 +2408,7 @@ kbd {
 
 /* ---------- Edited Files (Code Mode) ---------- */
 .edited-files-box {
+  position: relative;
   margin-top: 8px;
   margin-bottom: 4px;
   border-radius: 9px;
@@ -2402,15 +2418,24 @@ kbd {
 }
 
 .edited-files-box-head {
+  width: 100%;
   display: flex;
   align-items: center;
   gap: 7px;
   padding: 6px 10px;
+  border: none;
   background: rgba(255, 255, 255, 0.02);
-  border-bottom: 1px solid var(--border);
+  font: inherit;
   font-size: 11.5px;
   font-weight: 600;
   color: var(--text-1);
+  text-align: left;
+  cursor: pointer;
+  transition: background var(--dur-fast) var(--ease-out);
+}
+
+.edited-files-box-head:hover {
+  background: var(--bg-hover);
 }
 
 .edited-files-box-title {
@@ -2418,9 +2443,96 @@ kbd {
   min-width: 0;
 }
 
+.edited-files-box-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+  padding: 1px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--text-0);
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+
+.edited-files-box-status {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 5px 10px 6px;
+  border-top: 1px solid var(--border);
+  background: rgba(139, 124, 246, 0.05);
+  font-size: 11.5px;
+  color: var(--text-2);
+}
+
+.edited-files-box-status-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* The sheen that says the box is live. It runs corner to corner, top-left to
+   bottom-right, so it reads as a sweep rather than the horizontal pass the
+   tool cards use. */
+.edited-files-box.is-working::after {
+  content: "";
+  position: absolute;
+  top: -100%;
+  left: -100%;
+  width: 300%;
+  height: 300%;
+  pointer-events: none;
+  background: linear-gradient(
+    135deg,
+    transparent 35%,
+    rgba(139, 124, 246, 0.13) 50%,
+    transparent 65%
+  );
+  will-change: transform;
+  animation: orbit-sheen-diagonal 2.4s var(--ease-out) infinite;
+}
+
+@keyframes orbit-text-shine {
+  0% {
+    background-position: 200% 0;
+  }
+  100% {
+    background-position: 0% 0;
+  }
+}
+
+.msg-live-status-text {
+  display: inline-block;
+  max-width: 300px;
+  font-size: 11.5px;
+  font-weight: 700;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  background: linear-gradient(
+    115deg,
+    var(--text-2) 0%,
+    var(--text-2) 35%,
+    var(--text-0) 50%,
+    var(--text-2) 65%,
+    var(--text-2) 100%
+  );
+  background-size: 200% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  animation: orbit-text-shine 2.8s linear infinite;
+}
+
 .edited-files-list {
   display: flex;
   flex-direction: column;
+  border-top: 1px solid var(--border);
 }
 
 .file-edit-row + .file-edit-row {
@@ -2830,6 +2942,62 @@ kbd {
   color: var(--text-2);
   font-size: 12px;
   margin-left: auto;
+}
+
+.composer-popup-skill-icon {
+  color: var(--accent);
+  flex-shrink: 0;
+}
+
+.composer-popup-kind {
+  flex-shrink: 0;
+  font-size: 10px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--text-1);
+}
+
+.composer-skill-chip {
+  display: inline-flex;
+  align-items: center;
+  align-self: flex-start;
+  gap: 6px;
+  max-width: 100%;
+  padding: 3px 6px 3px 8px;
+  border-radius: 7px;
+  border: 1px solid var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--text-1);
+  font-size: 12px;
+}
+
+.composer-skill-chip-icon {
+  color: var(--accent);
+  flex-shrink: 0;
+}
+
+.composer-skill-chip-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+}
+
+.composer-skill-chip-label {
+  flex-shrink: 0;
+  font-size: 10px;
+  letter-spacing: 0.02em;
+  text-transform: uppercase;
+  color: var(--text-2);
+}
+
+.composer-popup-desc {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 60%;
 }
 
 .composer-popup-path {
@@ -5639,7 +5807,40 @@ kbd {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 8px;
   width: 100%;
+}
+
+.skills-disclosure-toggle {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  margin-left: -8px;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-0);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: background var(--dur-fast) var(--ease-out);
+}
+
+.skills-disclosure-toggle:hover {
+  background: var(--bg-hover);
+}
+
+.skills-disclosure-toggle > svg {
+  flex-shrink: 0;
+  color: var(--text-2);
+}
+
+.skills-disclosure-toggle strong {
+  font-size: 13px;
+  font-weight: 500;
 }
 
 .skills-empty {

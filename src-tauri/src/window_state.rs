@@ -189,10 +189,7 @@ impl WindowStateStore {
 }
 
 async fn tokio_sleep(duration: Duration) {
-    let _ = tauri::async_runtime::spawn_blocking(move || {
-        std::thread::sleep(duration);
-    })
-    .await;
+    tokio::time::sleep(duration).await;
 }
 
 fn read_window_geometry(window: &WebviewWindow, maximized: bool) -> Option<SavedWindowState> {

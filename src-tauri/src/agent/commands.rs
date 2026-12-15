@@ -77,6 +77,7 @@ pub async fn agent_chat(
     harness_profile: Option<agent::HarnessProfile>,
     mode: Option<String>,
     strict_folder: Option<bool>,
+    web_search: Option<bool>,
     overview_requested: Option<bool>,
     on_event: Channel<AgentEvent>,
 ) -> Result<agent::AgentChatResponse, String> {
@@ -100,6 +101,7 @@ pub async fn agent_chat(
 
     let is_chat_mode = mode.as_deref() == Some("chat");
     let strict_folder = strict_folder.unwrap_or(false);
+    let web_search = web_search.unwrap_or(false);
     let overview_requested = overview_requested.unwrap_or(false);
 
     // Load the graph so the agent can query it (Code mode only).
@@ -245,14 +247,20 @@ pub async fn agent_chat(
             None
         };
 
-        let system_prompt = crate::chat_rag::build_chat_system_prompt(
+        let mut system_prompt = crate::chat_rag::build_chat_system_prompt(
             folder_name,
             retrieval.as_ref(),
             strict_folder && has_workspace,
         );
+        if web_search {
+            system_prompt.push_str(
+                "\n\nInternet access is enabled for this turn. You may call `web_search` to look up current information and `fetch_url` to read specific web pages, and cite the source URLs in your answer.",
+            );
+        }
         Some(agent::ChatModeContext {
             system_prompt,
             has_workspace,
+            web_search,
         })
     } else {
         None
@@ -1127,16 +1135,22 @@ async fn refresh_external_provider(pool: &SqlitePool, state: &AgentState) {
     let configs = providers::list_external_providers(pool)
         .await
         .unwrap_or_default();
-    let mut map = std::collections::BTreeMap::new();
-    for config in configs {
-        if config.is_configured() {
-            map.insert(
-                config.provider_id,
-                OpenAiProvider::with_base_url(&config.base_url, &config.api_key),
-            );
-        }
+    let configured: Vec<_> = configs.into_iter().filter(|c| c.is_configured()).collect();
+    let fingerprint: Vec<(String, String, String)> = configured
+        .iter()
+        .map(|c| (c.provider_id.clone(), c.base_url.clone(), c.api_key.clone()))
+        .collect();
+    if state.external_providers_fingerprint_matches(&fingerprint) {
+        return;
     }
-    state.set_external_providers(map);
+    let mut map = std::collections::BTreeMap::new();
+    for config in configured {
+        map.insert(
+            config.provider_id,
+            OpenAiProvider::with_base_url(&config.base_url, &config.api_key),
+        );
+    }
+    state.set_external_providers_with_fingerprint(map, fingerprint);
 }
 
 /// List all configured external OpenAI-compatible providers (without API keys).
@@ -1182,6 +1196,7 @@ pub async fn upsert_external_provider(
     };
 
     let saved = providers::upsert_external_provider(&pool, &config).await?;
+    state.invalidate_external_providers_fingerprint();
     refresh_external_provider(&pool, &state).await;
 
     Ok(providers::PublicExternalProviderConfig::from(&saved))
@@ -1196,6 +1211,7 @@ pub async fn delete_external_provider(
 ) -> Result<(), String> {
     let pool = pool_for(&db);
     providers::delete_external_provider(&pool, &provider_id).await?;
+    state.invalidate_external_providers_fingerprint();
     refresh_external_provider(&pool, &state).await;
     Ok(())
 }

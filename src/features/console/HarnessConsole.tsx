@@ -12,6 +12,7 @@ import { bottomScrollTop, isNearBottom } from "../../lib/agentScroll";
 import { isFolderOverviewRequest } from "../../lib/chatIntent";
 import type { AgentModel } from "../../lib/externalProvider";
 import { SLASH_COMMANDS, parseSlashCommand } from "../../lib/slashCommands";
+import { isSkillInvocation } from "../../lib/skills";
 import type { ThinkingPolicy } from "../../lib/thinking";
 import {
   mergeTranscript,
@@ -30,6 +31,7 @@ import type {
   InspectorTab,
   MeterSnapshot,
   PendingApproval,
+  SkillInfo,
   StoredAgentMessage,
   TopbarIndexStats,
   WorkspaceEntry,
@@ -266,10 +268,12 @@ export default function HarnessConsole({
   const [attachments, setAttachments] = useState<ChatAttachment[]>([]);
   const [attachmentNotice, setAttachmentNotice] = useState<string | null>(null);
   const [strictFolder, setStrictFolder] = useState(false);
+  const [webSearch, setWebSearch] = useState(false);
   const [isStreaming, setIsStreaming] = useState(false);
   const [isStopping, setIsStopping] = useState(false);
   const [meter, setMeter] = useState<MeterSnapshot | null>(null);
   const [todoNonce, setTodoNonce] = useState(0);
+  const [skills, setSkills] = useState<SkillInfo[]>([]);
   const [indexingMetadataWorkspace, setIndexingMetadataWorkspace] = useState<
     string | null
   >(null);
@@ -297,6 +301,25 @@ export default function HarnessConsole({
   const isIndexingMetadata = Boolean(
     workspace?.path && indexingMetadataWorkspace === workspace.path
   );
+
+  // Skills are filesystem state, so the list is re-read whenever the folder
+  // changes. `list_agent_skills` tolerates a null workspace, which is what
+  // makes the global skills show up before a folder is chosen.
+  const workspacePath = workspace?.path ?? null;
+  useEffect(() => {
+    let cancelled = false;
+    void invoke<SkillInfo[]>("list_agent_skills", { workspace: workspacePath })
+      .then((list) => {
+        if (!cancelled) setSkills(list);
+      })
+      .catch(() => {
+        if (!cancelled) setSkills([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [workspacePath]);
+
   const [undoTarget, setUndoTarget] = useState<ChatMessage | null>(null);
   const [isUndoing, setIsUndoing] = useState(false);
   /**
@@ -429,7 +452,7 @@ export default function HarnessConsole({
         startedAt: streamStartedAtRef.current,
       });
     };
-    const timer = window.setInterval(persistDraft, 2000);
+    const timer = window.setInterval(persistDraft, 10000);
     window.addEventListener("beforeunload", persistDraft);
     window.addEventListener("pagehide", persistDraft);
     return () => {
@@ -604,11 +627,45 @@ export default function HarnessConsole({
 
   const hasStreamingMsg = Boolean(visibleStreamingMsg);
 
+  const scrollRafRef = useRef<number | null>(null);
+  const pendingAutoScrollRef = useRef(false);
+  const pendingScrollCheckRef = useRef(false);
+
+  const scheduleScrollWork = useCallback(() => {
+    if (scrollRafRef.current !== null) return;
+    scrollRafRef.current = requestAnimationFrame(() => {
+      scrollRafRef.current = null;
+      const el = scrollRef.current;
+      const checkScroll = pendingScrollCheckRef.current;
+      const autoScroll = pendingAutoScrollRef.current;
+      pendingScrollCheckRef.current = false;
+      pendingAutoScrollRef.current = false;
+      if (!el) return;
+      if (checkScroll) {
+        isNearBottomRef.current = isNearBottom(
+          el.scrollHeight,
+          el.scrollTop,
+          el.clientHeight
+        );
+      }
+      if (autoScroll && isNearBottomRef.current) {
+        el.scrollTop = bottomScrollTop(el.scrollHeight, el.clientHeight);
+      }
+    });
+  }, []);
+
   useEffect(() => {
-    const el = scrollRef.current;
-    if (el && isNearBottomRef.current) {
-      el.scrollTop = bottomScrollTop(el.scrollHeight, el.clientHeight);
-    }
+    return () => {
+      if (scrollRafRef.current !== null) {
+        cancelAnimationFrame(scrollRafRef.current);
+        scrollRafRef.current = null;
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    pendingAutoScrollRef.current = true;
+    scheduleScrollWork();
   }, [
     messages.length,
     hasStreamingMsg,
@@ -617,6 +674,7 @@ export default function HarnessConsole({
     visibleToolCount,
     hasAnyThinking,
     pendingApprovals.length,
+    scheduleScrollWork,
   ]);
 
   // Pin a freshly loaded transcript to its end.
@@ -678,13 +736,8 @@ export default function HarnessConsole({
   }, [loadedTranscriptCount]);
 
   function handleScroll() {
-    const el = scrollRef.current;
-    if (!el) return;
-    isNearBottomRef.current = isNearBottom(
-      el.scrollHeight,
-      el.scrollTop,
-      el.clientHeight
-    );
+    pendingScrollCheckRef.current = true;
+    scheduleScrollWork();
   }
 
   const handleStop = useCallback(async () => {
@@ -909,12 +962,19 @@ export default function HarnessConsole({
       if (mode === "code" && !workspace) return;
 
       // 1. Handle slash commands locally in Code mode (or /clear in Chat mode).
-      const parsed =
+      let parsed =
         mode === "code"
           ? parseSlashCommand(trimmed)
           : trimmed === "/clear" || trimmed === "/new"
           ? ({ kind: "clear" } as const)
           : null;
+      // `/<skill-name>` is not a built-in, so `parseSlashCommand` reports it as
+      // unknown — but the backend matches it against the installed skills and
+      // injects the SKILL.md body. Dropping the parse result here is what lets
+      // the prompt reach `agent_chat` instead of dying as a system note.
+      if (parsed?.kind === "error" && isSkillInvocation(trimmed, skills)) {
+        parsed = null;
+      }
       if (parsed) {
         setInput("");
         switch (parsed.kind) {
@@ -1149,6 +1209,7 @@ export default function HarnessConsole({
           harnessProfile,
           mode,
           strictFolder: mode === "chat" ? strictFolder : false,
+          webSearch: mode === "chat" ? webSearch : false,
           overviewRequested,
           onEvent: channel,
         });
@@ -1226,7 +1287,33 @@ export default function HarnessConsole({
             mapped[mapped.length - 1].content = `${mapped[mapped.length - 1].content}\n\n*(Stopped)*`;
           }
           if (stillViewing) {
-            setMessages(mapped);
+            setMessages((prev) => {
+              const prevById = new Map(prev.map((m) => [m.id, m]));
+              return mapped.map((next) => {
+                const old = prevById.get(next.id);
+                if (!old) return next;
+                const oldTools = old.toolCalls;
+                const nextTools = next.toolCalls;
+                const oldSig =
+                  oldTools && oldTools.length > 0
+                    ? `${oldTools.length}:${oldTools[oldTools.length - 1].id}:${oldTools[oldTools.length - 1].status}`
+                    : "";
+                const nextSig =
+                  nextTools && nextTools.length > 0
+                    ? `${nextTools.length}:${nextTools[nextTools.length - 1].id}:${nextTools[nextTools.length - 1].status}`
+                    : "";
+                if (
+                  old.role === next.role &&
+                  old.content === next.content &&
+                  old.durationMs === next.durationMs &&
+                  old.model === next.model &&
+                  oldSig === nextSig
+                ) {
+                  return old;
+                }
+                return next;
+              });
+            });
           }
         } else {
           const assistantMsg: ChatMessage = {
@@ -1339,9 +1426,12 @@ export default function HarnessConsole({
       attachments,
       session,
       messages,
+      skills,
       commandMode,
       harnessProfile,
       thinkingPolicy,
+      strictFolder,
+      webSearch,
       onEnsureSession,
       onSelectProfile,
       onToggleInspector,
@@ -1361,6 +1451,35 @@ export default function HarnessConsole({
       endTurn,
     ]
   );
+
+  const sendPromptRef = useRef(sendPrompt);
+  sendPromptRef.current = sendPrompt;
+
+  const handleRequestUndo = useCallback((target: ChatMessage) => {
+    setUndoTarget(target);
+  }, []);
+
+  const handleOpenSource = useCallback(
+    (path: string) => {
+      if (!workspace?.path) return;
+      void invoke("open_workspace_file", {
+        workspace: workspace.path,
+        path,
+      }).catch(() => {});
+    },
+    [workspace?.path]
+  );
+
+  const handleContinue = useCallback((msg: ChatMessage) => {
+    if (msg.isError) {
+      const sid = activeSessionIdRef.current;
+      if (sid) {
+        sessionErrorsRef.current.delete(sid);
+      }
+      setMessages((prev) => prev.filter((m) => m.id !== msg.id));
+    }
+    void sendPromptRef.current("continue");
+  }, []);
 
   const needsWorkspaceSelection = mode === "code" && !workspace;
 
@@ -1465,34 +1584,15 @@ export default function HarnessConsole({
                 message={msg}
                 canUndo={!isStreaming}
                 sessionModel={session?.model}
-                onRequestUndo={
-                  msg.role === "user" ? (target) => setUndoTarget(target) : undefined
-                }
+                onRequestUndo={msg.role === "user" ? handleRequestUndo : undefined}
                 onContinue={
                   !isStreaming &&
                   msg.role === "assistant" &&
                   idx === messages.length - 1
-                    ? () => {
-                        if (msg.isError) {
-                          if (session?.id) {
-                            sessionErrorsRef.current.delete(session.id);
-                          }
-                          setMessages((prev) => prev.filter((m) => m.id !== msg.id));
-                        }
-                        void sendPrompt("continue");
-                      }
+                    ? handleContinue
                     : undefined
                 }
-                onOpenSource={
-                  workspace
-                    ? (path) => {
-                        void invoke("open_workspace_file", {
-                          workspace: workspace.path,
-                          path,
-                        }).catch(() => {});
-                      }
-                    : undefined
-                }
+                onOpenSource={workspace ? handleOpenSource : undefined}
               />
             ))}
             {visibleStreamingMsg && (
@@ -1501,16 +1601,7 @@ export default function HarnessConsole({
                 isStreaming
                 animate
                 sessionModel={session?.model}
-                onOpenSource={
-                  workspace
-                    ? (path) => {
-                        void invoke("open_workspace_file", {
-                          workspace: workspace.path,
-                          path,
-                        }).catch(() => {});
-                      }
-                    : undefined
-                }
+                onOpenSource={workspace ? handleOpenSource : undefined}
               />
             )}
             {pendingApprovals.map((approval) => (
@@ -1550,6 +1641,7 @@ export default function HarnessConsole({
               : `Work in ${workspace?.name ?? "workspace"} — type / for commands or @ for files...`
           }
           workspaceFiles={workspaceFiles}
+          skills={skills}
           models={models}
           selectedModelKey={selectedModelKey}
           supportsVision={supportsVision}
@@ -1562,6 +1654,8 @@ export default function HarnessConsole({
           hasWorkspace={Boolean(workspace)}
           strictFolder={strictFolder}
           onToggleStrictFolder={() => setStrictFolder((v) => !v)}
+          webSearch={webSearch}
+          onToggleWebSearch={() => setWebSearch((v) => !v)}
           onSelectModel={onSelectModel}
           onSelectProfile={onSelectProfile}
           onSelectThinkingPolicy={onSelectThinkingPolicy}

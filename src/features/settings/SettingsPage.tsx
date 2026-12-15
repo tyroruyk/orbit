@@ -602,7 +602,7 @@ export default function SettingsPage({
             <div className="settings-row">
               <div className="settings-row-label">
                 <strong>
-                  ORBIT v{updater.currentVersion ?? "0.2.8"}
+                  ORBIT v{updater.currentVersion ?? "0.2.9"}
                 </strong>
                 <span>
                   {updater.status === "checking"
@@ -705,7 +705,7 @@ export default function SettingsPage({
           {/* Quiet Footer */}
           <footer className="settings-footer">
             <span>
-              ORBIT Harness · v{updater.currentVersion ?? "0.2.8"} · Local-first
+              ORBIT Harness · v{updater.currentVersion ?? "0.2.9"} · Local-first
               private workspace
             </span>
             <button

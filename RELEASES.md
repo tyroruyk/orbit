@@ -6,6 +6,17 @@ All notable changes and features in **ORBIT** are documented in this file.
 
 ---
 
+## v0.2.9
+
+### Highlights
+- **Low-End Device Performance Pass**: Eliminated 60fps streaming lag and end-of-turn freezes by stabilizing `MessageItem` callbacks and `toolCalls` references, splitting streaming Markdown into a fence-aware stable prefix + growing tail, reconciling reloaded transcripts by message identity, coalescing scroll reads/writes into a single animation frame, batching Rust stream events every 16ms, and replacing JSON string-allocating token estimates with a byte-exact allocation-free walker. Offloaded workspace indexing, text extraction, git diff capture, and blocking filesystem/command tools to `spawn_blocking`, batched indexing writes into 64-file transactions, capped `run_command` capture buffers, cached external provider clients by config fingerprint, and split KaTeX into its own bundle chunk.
+- **Chat Mode Web Access (`Web` Toggle)**: Added an opt-in **Web** toggle button in Chat mode (next to **Strict folder**) that enables `web_search` (DuckDuckGo search) and `fetch_url` (public HTTP/HTTPS page text extraction with SSRF protection) so Chat sessions can look up live information when needed while staying offline by default.
+- **Skills Autocomplete Badge & Collapsible Settings**: Enabled skills now appear in `/` autocomplete and convert into a removable skill badge above the composer, and installed skills in **Settings** sit inside a full-row expandable disclosure.
+- **Vision-Aware `read_file` for Images**: Reading an image file with `read_file` now automatically routes through `read_image` (up to 8 MiB, downscaled to max 1568px JPEG q82) and passes it to vision-capable models.
+- **Code-Mode Todos & Console Polish**: Enabled persistent session todo tools (`todo_list`, `todo_add`, `todo_update`) in Code mode alongside Chat mode, collapsed the **Edited files** box by default, added a smooth neutral shining tool-activity status next to `Working for …`, and kept the ORBIT sidebar header undimmed on the Settings page.
+
+---
+
 ## v0.2.8
 
 ### Highlights

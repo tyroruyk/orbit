@@ -1,6 +1,6 @@
 [package]
 name = "orbit"
-version = "0.2.8"
+version = "0.2.9"
 description = "Open Recursive Base for Intelligent Tooling"
 authors = ["Avishek Dutta"]
 edition = "2024"
@@ -43,6 +43,7 @@ zip = "4"
 roxmltree = "0.20"
 pdf-extract = "0.7"
 encoding_rs = "0.8"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp", "bmp", "tiff"] }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
