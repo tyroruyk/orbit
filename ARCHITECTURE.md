@@ -1368,3 +1368,23 @@ When changing:
 - **Skills UX (`src/features/console/Composer.tsx`, `src/features/settings/SkillsSection.tsx`, `src/lib/skills.ts`)**: Enabled skills appear in `/` autocomplete and convert into a skill badge above the composer; installed skills in Settings live in a full-row expandable disclosure.
 - **Image reads (`src-tauri/src/agent/tools.rs`, `src-tauri/src/agent/mod.rs`)**: `read_file` automatically routes image files through `read_image` (up to 8 MiB, downscaled to max 1568px JPEG q82) for vision-capable models.
 - **Todos & live status (`src-tauri/src/agent/mod.rs`, `src/features/console/MessageItem.tsx`, `src/App.css`)**: Exposed todo tools in Code mode alongside Chat mode; collapsed the Edited Files box by default; added a neutral shining tool-activity status next to `Working for …`; and kept the sidebar brand header undimmed on the Settings page.
+
+---
+
+## 17. v0.2.10 Architecture Updates
+
+### 17.1 Live Split-Screen Artifacts
+- **Artifact extraction (`src/lib/artifacts.ts`)**: Parses assistant message Markdown fences for `html`, `svg`, `mermaid`, substantial `markdown` (6+ lines or 240+ chars), and substantial code blocks (10+ lines), inferring a title and file extension per artifact.
+- **Inline cards & split-screen canvas (`src/features/console/MessageItem.tsx`, `src/features/artifacts/ArtifactPanel.tsx`, `src/App.tsx`)**: Assistant messages render clickable inline Artifact cards below the message body. Clicking a card lazy-loads `ArtifactPanel` in a split-screen pane next to `HarnessConsole` and automatically collapses `InspectorDrawer` (and vice versa). `ArtifactPanel` provides a **Preview / Code** toggle (sandboxed `<iframe>` for HTML, SVG, and Mermaid; `MarkdownBody` for Markdown; line-numbered source for Code), plus **Copy** and **Download**.
+
+### 17.2 Resilient OpenAI-Compatible Streaming & Autopilot Recovery
+- **SSE reader & client hardening (`src-tauri/src/providers/openai.rs`)**: Stops reading immediately upon receiving `data: [DONE]` so servers that drop connections without a clean chunk terminator do not trigger `error decoding response body`; switches to line-by-line CRLF-safe parsing; sends `Accept: text/event-stream` and `Cache-Control: no-cache`; enables 30s TCP keep-alive and 30s idle pool timeout; and formats the full `std::error::Error` source chain via `format_error_chain`.
+- **Mid-stream drop recovery (`src-tauri/src/agent/mod.rs`)**: Expands `is_transient_provider_error` to cover stream decode/EOF/HTTP2/connection drops and transient 5xx/52x errors, increases retries to 4 with cancellable exponential backoff (2s–16s), and preserves partial `round_content` with a continuation prompt so Autopilot recovers seamlessly from mid-stream drops.
+
+### 17.3 Skill Badge Undo, Live Reload & Clipboard Identity
+- **Controlled skill badge & undo restoration (`src/lib/skills.ts`, `src/features/console/Composer.tsx`, `src/features/console/HarnessConsole.tsx`)**: Added `parseSkillInvocation` and lifted `selectedSkillName` to `HarnessConsole`. Undoing a user message reconstructs invoked skills as the composer's skill badge and restores `<attached_file>` / `<attached_image>` entries as composer attachment chips.
+- **Live skill sync (`src/features/settings/SkillsSection.tsx`, `src/features/console/HarnessConsole.tsx`)**: Mutating skills in Settings dispatches `orbit:skills-changed`, prompting `HarnessConsole` to re-run `list_agent_skills` so the `/` skill picker updates immediately.
+- **Copy/paste skill identity (`src/features/console/Composer.tsx`)**: Copying from the composer with an active skill badge writes `/<skill-name> <task>`, and pasting `/<skill-name> <task>` into an empty or fully-selected composer promotes `/<skill-name>` back into a skill badge.
+
+### 17.4 Minimal Updater & Release Tag Links
+- **Release tag links (`src/components/UpdateBanner.tsx`, `src/features/settings/SettingsPage.tsx`)**: Replaced inline Markdown release notes with a compact banner/section layout and a direct `releaseTagUrl` (`https://github.com/tyroruyk/orbit/releases/tag/v<version>`) opened via `@tauri-apps/plugin-opener`.

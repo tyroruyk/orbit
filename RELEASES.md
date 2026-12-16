@@ -6,6 +6,16 @@ All notable changes and features in **ORBIT** are documented in this file.
 
 ---
 
+## v0.2.10
+
+### Highlights
+- **Live Split-Screen Artifacts**: Assistant messages containing HTML, SVG, Mermaid diagrams, substantial Markdown, or substantial code blocks now render inline clickable Artifact cards that open a dedicated split-screen **Artifact** canvas with live interactive preview / line-numbered code toggle, copy, and file download. Opening an artifact automatically collapses the right-hand Inspector drawer (and vice versa) to keep the workspace uncluttered.
+- **Resilient Autopilot & OpenAI-Compatible Streaming**: Fixed premature `error decoding response body` stream drops by stopping SSE reads immediately on `[DONE]`, switching to line-by-line CRLF-safe SSE parsing, adding `Accept: text/event-stream` / `Cache-Control: no-cache` headers and TCP keep-alive, and surfacing full underlying error causes. Expanded the agent loop's transient-error classifier and added mid-stream drop recovery (up to 4 retries with cancellable exponential backoff, preserving partial text so Autopilot continues seamlessly instead of aborting).
+- **Skill Badges, Undo & Copy/Paste Ergonomics**: Undoing a user message now restores invoked skills and file/image attachments as composer badges instead of plain text or empty state. Installing, importing, creating, toggling, or removing a skill in Settings automatically refreshes the composer's `/` skill picker in real time, and copying/pasting `/<skill-name> <task>` preserves the skill badge identity.
+- **Minimal Update Banner & Release Tag Links**: Replaced inline full release notes in both the update banner and the Settings **Updates** section with a compact layout and a direct `Release notes ↗` link to the corresponding GitHub release tag.
+
+---
+
 ## v0.2.9
 
 ### Highlights

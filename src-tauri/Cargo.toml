@@ -1,6 +1,6 @@
 [package]
 name = "orbit"
-version = "0.2.9"
+version = "0.2.10"
 description = "Open Recursive Base for Intelligent Tooling"
 authors = ["Avishek Dutta"]
 edition = "2024"
