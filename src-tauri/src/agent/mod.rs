@@ -12,6 +12,7 @@ pub mod autocompact;
 pub mod commands;
 pub mod context;
 pub mod diff;
+pub mod mcp;
 pub mod memory;
 pub mod meter;
 pub mod permissions;
@@ -336,6 +337,8 @@ pub struct AgentState {
     /// has a turn in flight: the transcript would otherwise keep changing
     /// under a session the user believes is put away.
     pub active_chat_sessions: Arc<Mutex<std::collections::HashMap<u64, String>>>,
+    /// Active MCP server connections and tool routing table.
+    pub mcp: Arc<mcp::McpManager>,
 }
 
 impl Default for AgentState {
@@ -348,6 +351,7 @@ impl Default for AgentState {
             pending_approvals: Arc::new(Mutex::new(std::collections::HashMap::new())),
             session_allowed_tools: Arc::new(Mutex::new(std::collections::HashMap::new())),
             active_chat_sessions: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            mcp: Arc::new(mcp::McpManager::new()),
         }
     }
 }
@@ -766,7 +770,7 @@ pub async fn run_agent_turn(
         }));
     }
 
-    let (tool_definitions, allowed_chat_tools) = if let Some(ref chat_ctx) = chat_mode {
+    let (mut tool_definitions, mut allowed_chat_tools) = if let Some(ref chat_ctx) = chat_mode {
         if enable_tools {
             let defs = tools::chat_tool_definitions(chat_ctx.has_workspace, chat_ctx.web_search);
             let mut allowed = vec![
@@ -796,6 +800,29 @@ pub async fn run_agent_turn(
     } else {
         (Vec::new(), None)
     };
+
+    if enable_tools
+        && let Some(db_pool) = pool
+    {
+        let mcp_defs = state
+            .mcp
+            .tool_definitions_for_workspace(db_pool, Some(workspace.root()))
+            .await;
+        if !mcp_defs.is_empty() {
+            if let Some(ref mut allowed) = allowed_chat_tools {
+                for def in &mcp_defs {
+                    if let Some(name) = def
+                        .get("function")
+                        .and_then(|f| f.get("name"))
+                        .and_then(|n| n.as_str())
+                    {
+                        allowed.push(name.to_string());
+                    }
+                }
+            }
+            tool_definitions.extend(mcp_defs);
+        }
+    }
 
     let mut loop_state = LoopState {
         content: String::new(),
@@ -1979,6 +2006,12 @@ async fn run_tool_call(
                 ui_result: format!("Loaded skill '{name}'"),
                 content_for_model: content,
             })
+        } else if mcp::is_mcp_tool_name(canonical_name) {
+            context
+                .state
+                .mcp
+                .call_tool(canonical_name, &call.arguments)
+                .await
         } else if canonical_name == "read_file" {
             // An image goes down a different path: the text reader cannot open
             // one, so it is decoded, downscaled, and handed back as an image

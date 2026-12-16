@@ -1,6 +1,6 @@
 [package]
 name = "orbit"
-version = "0.2.10"
+version = "0.3.0"
 description = "Open Recursive Base for Intelligent Tooling"
 authors = ["Avishek Dutta"]
 edition = "2024"
@@ -28,7 +28,7 @@ tauri-plugin-dialog = "2"
 tauri-plugin-updater = "2"
 tauri-plugin-process = "2"
 tempfile = "3"
-tokio = { version = "1", features = ["sync", "macros", "time"] }
+tokio = { version = "1", features = ["sync", "macros", "time", "process", "io-util"] }
 tree-sitter = "0.25"
 tree-sitter-language = "0.1"
 tree-sitter-rust = "0.24"

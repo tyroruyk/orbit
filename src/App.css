@@ -3392,6 +3392,19 @@ kbd {
   padding: 12px;
 }
 
+.inspector-body.inspector-body-split {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  padding: 0;
+}
+
+.inspector-body.inspector-body-split > .inspector-pane-host {
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+}
+
 .inspector-pane {
   display: flex;
   flex-direction: column;
@@ -3412,6 +3425,8 @@ kbd {
 .inspector-pane-host {
   display: flex;
   flex-direction: column;
+  flex: 1;
+  min-height: 0;
   min-width: 0;
 }
 

@@ -12,6 +12,7 @@ import {
   Trash2,
 } from "lucide-react";
 import ExternalApiSettings from "../../components/ExternalApiSettings";
+import McpSection from "./McpSection";
 import SkillsSection from "./SkillsSection";
 import { releaseTagUrl, type UpdaterState } from "../../components/UpdateBanner";
 import type {
@@ -226,6 +227,7 @@ export default function SettingsPage({
           <a href="#settings-runtime">Runtime</a>
           <a href="#settings-harness">Harness</a>
           <a href="#settings-skills">Skills</a>
+          <a href="#settings-mcp">MCP</a>
           <a href="#settings-providers">Providers</a>
           <a href="#settings-storage">Storage</a>
           <a href="#settings-updates">Updates</a>
@@ -460,6 +462,8 @@ export default function SettingsPage({
           {/* 2b. Agent Skills */}
           <SkillsSection workspacePath={workspacePath} />
 
+          <McpSection workspacePath={workspacePath} />
+
           {/* 3. External API Providers */}
           <section id="settings-providers" className="settings-section">
             <div className="settings-section-head">
@@ -600,7 +604,7 @@ export default function SettingsPage({
             <div className="settings-row">
               <div className="settings-row-label">
                 <strong>
-                  ORBIT v{updater.currentVersion ?? "0.2.10"}
+                  ORBIT v{updater.currentVersion ?? "0.3.0"}
                 </strong>
                 <span>
                   {updater.status === "checking"
@@ -704,7 +708,7 @@ export default function SettingsPage({
           {/* Quiet Footer */}
           <footer className="settings-footer">
             <span>
-              ORBIT Harness · v{updater.currentVersion ?? "0.2.10"} · Local-first
+              ORBIT Harness · v{updater.currentVersion ?? "0.3.0"} · Local-first
               private workspace
             </span>
             <button

@@ -47,6 +47,7 @@ import type {
 import ApprovalCard from "../console/ApprovalCard";
 import SearchPanel from "./SearchPanel";
 import SummaryPanel from "./SummaryPanel";
+import VersionPanel from "./VersionPanel";
 
 type InspectorDrawerProps = {
   workspace: string;
@@ -370,7 +371,7 @@ const InspectorDrawer = memo(function InspectorDrawer({
                 onClick={() => onTabChange("changes")}
               >
                 <FileDiff size={13} />
-                <span>Changes</span>
+                <span>Version</span>
                 {pendingApprovals.length > 0 && (
                   <span className="inspector-tab-count">
                     {pendingApprovals.length}
@@ -435,7 +436,9 @@ const InspectorDrawer = memo(function InspectorDrawer({
         </div>
       </div>
 
-      <div className="inspector-body">
+      <div
+        className={`inspector-body ${activeTab === "changes" ? "inspector-body-split" : ""}`}
+      >
         {/*
           The pane is keyed on the tab and the mode. The mode is part of the
           key because the two modes show different tabs — landing on "files"
@@ -444,26 +447,30 @@ const InspectorDrawer = memo(function InspectorDrawer({
         */}
         <div className="inspector-pane-host" key={`${mode}:${activeTab}`}>
         {activeTab === "changes" && (
-          <div className="inspector-pane">
-            {pendingApprovals.length === 0 ? (
-              <div className="inspector-empty">
-                <FileDiff size={22} />
-                <p>No pending file diffs or command approvals.</p>
-                <small>
-                  File edits and guarded commands appear here for line-by-line
-                  review.
-                </small>
-              </div>
-            ) : (
-              pendingApprovals.map((approval) => (
-                <ApprovalCard
-                  key={approval.id}
-                  approval={approval}
-                  onResolve={onResolveApproval}
-                />
-              ))
-            )}
-          </div>
+          <VersionPanel
+            workspace={workspace}
+            pendingApprovalCount={pendingApprovals.length}
+            approvalsSlot={
+              pendingApprovals.length === 0 ? (
+                <div className="inspector-empty">
+                  <FileDiff size={22} />
+                  <p>No pending file diffs or command approvals.</p>
+                  <small>
+                    File edits and guarded commands appear here for line-by-line
+                    review.
+                  </small>
+                </div>
+              ) : (
+                pendingApprovals.map((approval) => (
+                  <ApprovalCard
+                    key={approval.id}
+                    approval={approval}
+                    onResolve={onResolveApproval}
+                  />
+                ))
+              )
+            }
+          />
         )}
 
         {activeTab === "files" && (

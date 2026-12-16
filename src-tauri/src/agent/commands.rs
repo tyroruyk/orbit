@@ -1126,6 +1126,117 @@ pub async fn remove_agent_skill(dir_path: String, workspace: Option<String>) -> 
     agent::skills::remove_skill(&PathBuf::from(dir_path.trim()), ws_root.as_deref())
 }
 
+/// List all discovered MCP servers (global + workspace) with live connection status.
+#[tauri::command]
+pub async fn list_mcp_servers(
+    db: tauri::State<'_, DbState>,
+    state: tauri::State<'_, AgentState>,
+    workspace: Option<String>,
+) -> Result<Vec<agent::mcp::McpServerInfo>, String> {
+    let ws_root = workspace
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|p| Workspace::new(&PathBuf::from(p)).ok())
+        .map(|w| w.root().to_path_buf());
+    Ok(state.mcp.list_servers(&db.pool, ws_root.as_deref()).await)
+}
+
+/// Add or update an MCP server entry in `~/.orbit/mcp.json` or `<ws>/.orbit/mcp.json`.
+#[tauri::command]
+pub async fn upsert_mcp_server(
+    db: tauri::State<'_, DbState>,
+    state: tauri::State<'_, AgentState>,
+    workspace: Option<String>,
+    input: agent::mcp::UpsertMcpServerInput,
+) -> Result<Vec<agent::mcp::McpServerInfo>, String> {
+    let ws_root = workspace
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|p| Workspace::new(&PathBuf::from(p)).ok())
+        .map(|w| w.root().to_path_buf());
+    let key = agent::mcp::upsert_server_config(ws_root.as_deref(), input)?;
+    state.mcp.disconnect(&key).await;
+    Ok(state.mcp.list_servers(&db.pool, ws_root.as_deref()).await)
+}
+
+/// Remove an ORBIT-managed MCP server entry.
+#[tauri::command]
+pub async fn remove_mcp_server(
+    db: tauri::State<'_, DbState>,
+    state: tauri::State<'_, AgentState>,
+    workspace: Option<String>,
+    scope: agent::mcp::McpScope,
+    name: String,
+) -> Result<Vec<agent::mcp::McpServerInfo>, String> {
+    let ws_root = workspace
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|p| Workspace::new(&PathBuf::from(p)).ok())
+        .map(|w| w.root().to_path_buf());
+    let key = agent::mcp::remove_server_config(ws_root.as_deref(), scope, name.trim())?;
+    state.mcp.disconnect(&key).await;
+    Ok(state.mcp.list_servers(&db.pool, ws_root.as_deref()).await)
+}
+
+/// Enable or disable an MCP server by its stable key.
+#[tauri::command]
+pub async fn toggle_mcp_server(
+    db: tauri::State<'_, DbState>,
+    state: tauri::State<'_, AgentState>,
+    server_key: String,
+    enabled: bool,
+) -> Result<(), String> {
+    agent::mcp::set_server_enabled(&db.pool, &server_key, enabled).await?;
+    if !enabled {
+        state.mcp.disconnect(&server_key).await;
+    }
+    Ok(())
+}
+
+/// Connect (or reconnect) an MCP server and discover its tools.
+#[tauri::command]
+pub async fn test_mcp_server(
+    db: tauri::State<'_, DbState>,
+    state: tauri::State<'_, AgentState>,
+    workspace: Option<String>,
+    server_key: String,
+) -> Result<agent::mcp::McpServerInfo, String> {
+    let ws_root = workspace
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|p| Workspace::new(&PathBuf::from(p)).ok())
+        .map(|w| w.root().to_path_buf());
+    state
+        .mcp
+        .test_server(&db.pool, ws_root.as_deref(), &server_key)
+        .await
+}
+
+/// Unpack and install a `.mcpb` (or `.dxt`) MCP bundle.
+#[tauri::command]
+pub async fn install_mcpb_bundle(
+    db: tauri::State<'_, DbState>,
+    state: tauri::State<'_, AgentState>,
+    workspace: Option<String>,
+    bundle_path: String,
+    scope: agent::mcp::McpScope,
+) -> Result<Vec<agent::mcp::McpServerInfo>, String> {
+    let ws_root = workspace
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|p| Workspace::new(&PathBuf::from(p)).ok())
+        .map(|w| w.root().to_path_buf());
+    let (key, _name) =
+        agent::mcp::install_mcpb_bundle(&PathBuf::from(bundle_path.trim()), ws_root.as_deref(), scope)?;
+    state.mcp.disconnect(&key).await;
+    Ok(state.mcp.list_servers(&db.pool, ws_root.as_deref()).await)
+}
+
 /// Rebuild the external provider from the stored config.
 ///
 /// The settings may have changed since the app launched, so the provider is

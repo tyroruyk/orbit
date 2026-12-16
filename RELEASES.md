@@ -6,6 +6,14 @@ All notable changes and features in **ORBIT** are documented in this file.
 
 ---
 
+## v0.3.0
+
+### Highlights
+- **Model Context Protocol (MCP) & `.mcpb` Bundle Support**: Built a native Rust MCP client & connection manager supporting both local **stdio** subprocesses (JSON-RPC 2.0 over stdin/stdout with working directory & `stderr` diagnostics) and remote **Streamable HTTP / SSE** servers. Automatically discovers `~/.orbit/mcp.json` (global), `<ws>/.mcp.json` (Claude Code compatibility), and `<ws>/.orbit/mcp.json`, exposes enabled server tools as `mcp__<server>__<tool>` in both **Code** and tool-enabled **Chat** turns, and adds **Settings → MCP** with one-click `.mcpb` / `.dxt` bundle unpacking & variable resolution (`${__dirname}`, `${user_config.<key>}`).
+- **Built-In Git & Split `Version` Inspector Tab**: Renamed the Inspector's **Changes** tab to **Version** with a dedicated **60% / 40%** dual-scroll split layout. The top pane provides full Git working-tree management (clickable branch switcher & `+` new branch creation, ahead/behind indicators, Pull/Push/Refresh, stage/unstage/discard, click-to-preview inline file diffs, Commit box, and one-click `Initialize Git` for non-repo folders). The bottom pane toggles cleanly between recent **Commits** (`git log`) and pending **Approvals** (auto-focusing Approvals whenever an approval arrives).
+
+---
+
 ## v0.2.10
 
 ### Highlights

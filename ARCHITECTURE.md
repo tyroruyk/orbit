@@ -1388,3 +1388,16 @@ When changing:
 
 ### 17.4 Minimal Updater & Release Tag Links
 - **Release tag links (`src/components/UpdateBanner.tsx`, `src/features/settings/SettingsPage.tsx`)**: Replaced inline Markdown release notes with a compact banner/section layout and a direct `releaseTagUrl` (`https://github.com/tyroruyk/orbit/releases/tag/v<version>`) opened via `@tauri-apps/plugin-opener`.
+
+---
+
+## 18. v0.3.0 Architecture Updates
+
+### 18.1 Model Context Protocol (MCP) & `.mcpb` Bundles
+- **Rust MCP runtime (`src-tauri/src/agent/mcp.rs`, `src-tauri/src/agent/mod.rs`)**: `McpManager` lives on `AgentState` and manages persistent JSON-RPC 2.0 connections over **stdio** (`tokio::process::Command` with per-entry `cwd` and buffered `stderr` diagnostics) and **Streamable HTTP / SSE** (`reqwest`, supporting `Mcp-Session-Id` and SSE `data:` frames). Discovers `~/.orbit/mcp.json`, `<ws>/.mcp.json`, and `<ws>/.orbit/mcp.json`, persists per-server enable/disable state in SQLite (`agent_disabled_mcp_servers`), exposes tools as `mcp__<server>__<tool>`, and routes `tools/call` back into `ToolOutcome`.
+- **`.mcpb` bundle installer (`install_mcpb_bundle`)**: Safely extracts `.mcpb` / `.dxt` ZIP archives (with zip-slip path validation and Unix executable mode preservation) into `~/.orbit/mcp-bundles/<name>/` or `<ws>/.orbit/mcp-bundles/<name>/`, resolves `${__dirname}` and `${user_config.<key>}` defaults from `manifest.json`, and registers the server with `cwd` pointing to the unpacked bundle directory.
+- **Settings UI (`src/features/settings/McpSection.tsx`, `src/lib/mcp.ts`)**: Provides Global/Workspace & stdio/HTTP switchers, `.mcpb` file import, live connection testing with discovered tool counts, enable/disable toggles, and removal.
+
+### 18.2 Built-In Git & Split `Version` Inspector Tab
+- **Git command module (`src-tauri/src/git.rs`, `src-tauri/src/lib.rs`)**: Wraps the system `git` binary via `spawn_blocking` commands (`git_status`, `git_diff`, `git_stage`, `git_unstage`, `git_discard`, `git_commit`, `git_log`, `git_init`, `git_pull`, `git_push`, `git_branches`, `git_checkout`) and parses `git status --porcelain=v1 -b` into structured branch, ahead/behind, staged, unstaged, and untracked state.
+- **Split `Version` tab (`src/features/inspector/VersionPanel.tsx`, `src/features/inspector/InspectorDrawer.tsx`, `src/App.css`)**: Renames **Changes** to **Version** (retaining internal tab key `"changes"`) and applies `.inspector-body-split` so the top Git working-tree pane (60%) and bottom Commits / Approvals pane (40%) maintain independent scrollbars.

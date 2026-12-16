@@ -5,6 +5,7 @@ pub mod chat_rag;
 pub mod code_graph;
 pub mod db;
 pub mod extraction;
+pub mod git;
 pub mod providers;
 pub mod search;
 mod window_state;
@@ -90,6 +91,103 @@ async fn clear_completed_todos(
     let count = db::clear_completed_todos(&db.pool, &session_id).await?;
     let _ = app.emit("todos:updated", &session_id);
     Ok(count)
+}
+
+#[tauri::command]
+async fn git_status(workspace: String) -> Result<git::GitStatus, String> {
+    let ws = PathBuf::from(workspace);
+    tokio::task::spawn_blocking(move || git::status(&ws))
+        .await
+        .map_err(|e| format!("git status task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn git_diff(workspace: String, path: String, staged: bool) -> Result<String, String> {
+    let ws = PathBuf::from(workspace);
+    tokio::task::spawn_blocking(move || git::diff_file(&ws, &path, staged))
+        .await
+        .map_err(|e| format!("git diff task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn git_stage(workspace: String, paths: Vec<String>) -> Result<(), String> {
+    let ws = PathBuf::from(workspace);
+    tokio::task::spawn_blocking(move || git::stage_paths(&ws, &paths))
+        .await
+        .map_err(|e| format!("git stage task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn git_unstage(workspace: String, paths: Vec<String>) -> Result<(), String> {
+    let ws = PathBuf::from(workspace);
+    tokio::task::spawn_blocking(move || git::unstage_paths(&ws, &paths))
+        .await
+        .map_err(|e| format!("git unstage task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn git_discard(workspace: String, path: String, untracked: bool) -> Result<(), String> {
+    let ws = PathBuf::from(workspace);
+    tokio::task::spawn_blocking(move || git::discard_file(&ws, &path, untracked))
+        .await
+        .map_err(|e| format!("git discard task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn git_commit(workspace: String, message: String) -> Result<String, String> {
+    let ws = PathBuf::from(workspace);
+    tokio::task::spawn_blocking(move || git::commit(&ws, &message))
+        .await
+        .map_err(|e| format!("git commit task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn git_log(workspace: String, limit: Option<usize>) -> Result<Vec<git::GitCommitEntry>, String> {
+    let ws = PathBuf::from(workspace);
+    let cap = limit.unwrap_or(20);
+    tokio::task::spawn_blocking(move || git::log(&ws, cap))
+        .await
+        .map_err(|e| format!("git log task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn git_init(workspace: String) -> Result<String, String> {
+    let ws = PathBuf::from(workspace);
+    tokio::task::spawn_blocking(move || git::init_repo(&ws))
+        .await
+        .map_err(|e| format!("git init task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn git_pull(workspace: String) -> Result<String, String> {
+    let ws = PathBuf::from(workspace);
+    tokio::task::spawn_blocking(move || git::pull(&ws))
+        .await
+        .map_err(|e| format!("git pull task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn git_push(workspace: String) -> Result<String, String> {
+    let ws = PathBuf::from(workspace);
+    tokio::task::spawn_blocking(move || git::push(&ws))
+        .await
+        .map_err(|e| format!("git push task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn git_branches(workspace: String) -> Result<Vec<String>, String> {
+    let ws = PathBuf::from(workspace);
+    tokio::task::spawn_blocking(move || git::list_branches(&ws))
+        .await
+        .map_err(|e| format!("git branches task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn git_checkout(workspace: String, branch: String, create: bool) -> Result<String, String> {
+    let ws = PathBuf::from(workspace);
+    tokio::task::spawn_blocking(move || git::checkout_branch(&ws, &branch, create))
+        .await
+        .map_err(|e| format!("git checkout task failed: {e}"))?
 }
 
 const OLLAMA_TAGS_URL: &str = "http://127.0.0.1:11434/api/tags";
@@ -476,6 +574,18 @@ pub fn run() {
             update_todo,
             delete_todo,
             clear_completed_todos,
+            git_status,
+            git_diff,
+            git_stage,
+            git_unstage,
+            git_discard,
+            git_commit,
+            git_log,
+            git_init,
+            git_pull,
+            git_push,
+            git_branches,
+            git_checkout,
             agent::commands::build_agent_graph,
             agent::commands::agent_chat,
             agent::commands::resolve_agent_approval,
@@ -513,6 +623,12 @@ pub fn run() {
             agent::commands::install_skill_from_folder,
             agent::commands::create_agent_skill,
             agent::commands::remove_agent_skill,
+            agent::commands::list_mcp_servers,
+            agent::commands::upsert_mcp_server,
+            agent::commands::remove_mcp_server,
+            agent::commands::toggle_mcp_server,
+            agent::commands::test_mcp_server,
+            agent::commands::install_mcpb_bundle,
             agent::commands::set_agent_permissions,
             agent::commands::get_agent_auto_compact,
             agent::commands::set_agent_auto_compact,
