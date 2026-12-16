@@ -142,7 +142,10 @@ async fn git_commit(workspace: String, message: String) -> Result<String, String
 }
 
 #[tauri::command]
-async fn git_log(workspace: String, limit: Option<usize>) -> Result<Vec<git::GitCommitEntry>, String> {
+async fn git_log(
+    workspace: String,
+    limit: Option<usize>,
+) -> Result<Vec<git::GitCommitEntry>, String> {
     let ws = PathBuf::from(workspace);
     let cap = limit.unwrap_or(20);
     tokio::task::spawn_blocking(move || git::log(&ws, cap))

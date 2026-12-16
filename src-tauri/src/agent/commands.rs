@@ -1231,8 +1231,11 @@ pub async fn install_mcpb_bundle(
         .filter(|s| !s.is_empty())
         .and_then(|p| Workspace::new(&PathBuf::from(p)).ok())
         .map(|w| w.root().to_path_buf());
-    let (key, _name) =
-        agent::mcp::install_mcpb_bundle(&PathBuf::from(bundle_path.trim()), ws_root.as_deref(), scope)?;
+    let (key, _name) = agent::mcp::install_mcpb_bundle(
+        &PathBuf::from(bundle_path.trim()),
+        ws_root.as_deref(),
+        scope,
+    )?;
     state.mcp.disconnect(&key).await;
     Ok(state.mcp.list_servers(&db.pool, ws_root.as_deref()).await)
 }

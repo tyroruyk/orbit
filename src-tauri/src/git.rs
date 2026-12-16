@@ -226,7 +226,10 @@ pub fn commit(workspace: &Path, message: &str) -> Result<String, String> {
 pub fn log(workspace: &Path, limit: usize) -> Result<Vec<GitCommitEntry>, String> {
     let cap = limit.clamp(1, 100).to_string();
     let format = "%H%x1f%h%x1f%s%x1f%an%x1f%cr";
-    let raw = match run_git(workspace, &["log", "-n", &cap, &format!("--format={format}")]) {
+    let raw = match run_git(
+        workspace,
+        &["log", "-n", &cap, &format!("--format={format}")],
+    ) {
         Ok(out) => out,
         Err(_) => return Ok(Vec::new()),
     };

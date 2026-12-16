@@ -801,9 +801,7 @@ pub async fn run_agent_turn(
         (Vec::new(), None)
     };
 
-    if enable_tools
-        && let Some(db_pool) = pool
-    {
+    if enable_tools && let Some(db_pool) = pool {
         let mcp_defs = state
             .mcp
             .tool_definitions_for_workspace(db_pool, Some(workspace.root()))

@@ -341,11 +341,10 @@ pub async fn load_disabled_servers(pool: &SqlitePool) -> HashSet<String> {
     if ensure_disabled_table(pool).await.is_err() {
         return HashSet::new();
     }
-    let rows: Vec<(String,)> =
-        sqlx::query_as("SELECT server_key FROM agent_disabled_mcp_servers")
-            .fetch_all(pool)
-            .await
-            .unwrap_or_default();
+    let rows: Vec<(String,)> = sqlx::query_as("SELECT server_key FROM agent_disabled_mcp_servers")
+        .fetch_all(pool)
+        .await
+        .unwrap_or_default();
     rows.into_iter().map(|(k,)| k).collect()
 }
 
@@ -406,7 +405,12 @@ impl StdioConnection {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        if let Some(entry_cwd) = entry.cwd.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(entry_cwd) = entry
+            .cwd
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             cmd.current_dir(entry_cwd);
         } else if let Some(dir) = cwd {
             cmd.current_dir(dir);
@@ -526,9 +530,12 @@ impl StdioConnection {
             }
         };
 
-        tokio::time::timeout(timeout, read_fut)
-            .await
-            .map_err(|_| format!("MCP request '{method}' timed out after {}s.", timeout.as_secs()))?
+        tokio::time::timeout(timeout, read_fut).await.map_err(|_| {
+            format!(
+                "MCP request '{method}' timed out after {}s.",
+                timeout.as_secs()
+            )
+        })?
     }
 
     async fn initialize(&mut self) -> Result<(), String> {
@@ -1151,8 +1158,9 @@ pub fn upsert_server_config(
         McpScope::Global => global_orbit_mcp_path()
             .ok_or_else(|| "Could not resolve home directory for global MCP config.".to_string())?,
         McpScope::Workspace => {
-            let ws = workspace_root
-                .ok_or_else(|| "No active workspace selected for workspace MCP server.".to_string())?;
+            let ws = workspace_root.ok_or_else(|| {
+                "No active workspace selected for workspace MCP server.".to_string()
+            })?;
             workspace_orbit_mcp_path(ws)
         }
     };
@@ -1209,15 +1217,17 @@ pub fn remove_server_config(
         McpScope::Global => global_orbit_mcp_path()
             .ok_or_else(|| "Could not resolve home directory for global MCP config.".to_string())?,
         McpScope::Workspace => {
-            let ws = workspace_root
-                .ok_or_else(|| "No active workspace selected.".to_string())?;
+            let ws = workspace_root.ok_or_else(|| "No active workspace selected.".to_string())?;
             workspace_orbit_mcp_path(ws)
         }
     };
 
     let mut cfg = read_config_file(&path);
     if cfg.mcp_servers.remove(name).is_none() {
-        return Err(format!("MCP server '{name}' not found in {}.", path.display()));
+        return Err(format!(
+            "MCP server '{name}' not found in {}.",
+            path.display()
+        ));
     }
     write_config_file(&path, &cfg)?;
     Ok(server_key(scope, McpSource::Orbit, name))
@@ -1275,17 +1285,15 @@ fn substitute_mcpb_vars(
     out
 }
 
-fn bundles_root_dir(
-    workspace_root: Option<&Path>,
-    scope: McpScope,
-) -> Result<PathBuf, String> {
+fn bundles_root_dir(workspace_root: Option<&Path>, scope: McpScope) -> Result<PathBuf, String> {
     match scope {
         McpScope::Global => home_dir()
             .map(|h| h.join(".orbit").join("mcp-bundles"))
             .ok_or_else(|| "Could not resolve home directory for MCP bundles.".to_string()),
         McpScope::Workspace => {
-            let ws = workspace_root
-                .ok_or_else(|| "No active workspace selected for workspace MCP bundle.".to_string())?;
+            let ws = workspace_root.ok_or_else(|| {
+                "No active workspace selected for workspace MCP bundle.".to_string()
+            })?;
             Ok(ws.join(".orbit").join("mcp-bundles"))
         }
     }
@@ -1327,8 +1335,12 @@ pub fn install_mcpb_bundle(
         fs::remove_dir_all(&dest_dir)
             .map_err(|e| format!("Failed to replace existing bundle directory: {e}"))?;
     }
-    fs::create_dir_all(&dest_dir)
-        .map_err(|e| format!("Failed to create bundle directory {}: {e}", dest_dir.display()))?;
+    fs::create_dir_all(&dest_dir).map_err(|e| {
+        format!(
+            "Failed to create bundle directory {}: {e}",
+            dest_dir.display()
+        )
+    })?;
 
     // Safely extract all archive entries (preventing zip-slip path traversal).
     for i in 0..archive.len() {
@@ -1424,7 +1436,8 @@ mod tests {
 
     #[test]
     fn parses_sse_json_rpc_payload() {
-        let sse = "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[]}}\n\n";
+        let sse =
+            "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[]}}\n\n";
         let val = parse_sse_json_rpc(sse).expect("should parse SSE");
         assert_eq!(val["id"], 1);
     }
