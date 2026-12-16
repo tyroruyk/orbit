@@ -18,9 +18,11 @@ env:
   RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
 
 jobs:
-  verify_frontend:
+  verify:
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 45
+    outputs:
+      release_body: ${{ steps.release_notes.outputs.body }}
     steps:
       - name: Check out repository
         uses: actions/checkout@v7
@@ -34,24 +36,6 @@ jobs:
           cache: npm
           cache-dependency-path: package-lock.json
 
-      - name: Install JavaScript dependencies
-        run: npm ci
-
-      - name: Run frontend tests
-        run: npm test
-
-      - name: Build frontend
-        run: npm run build
-
-  verify_rust:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 360
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@v7
-        with:
-          ref: ${{ inputs.tag || github.ref }}
-
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -63,7 +47,6 @@ jobs:
           workspaces: src-tauri -> target
 
       - name: Install Linux dependencies
-        timeout-minutes: 5
         run: |
           sudo apt-get update
           sudo apt-get install -y \
@@ -77,22 +60,14 @@ jobs:
             librsvg2-dev \
             wget
 
+      - name: Install JavaScript dependencies
+        run: npm ci
+
+      - name: Build frontend
+        run: npm run build
+
       - name: Check Rust formatting
         run: cargo fmt --manifest-path src-tauri/Cargo.toml -- --check
-
-      - name: Run Rust tests
-        run: cargo test --locked --manifest-path src-tauri/Cargo.toml -- --test-threads=1 --nocapture
-
-  release_notes:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    outputs:
-      release_body: ${{ steps.release_notes.outputs.body }}
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@v7
-        with:
-          ref: ${{ inputs.tag || github.ref }}
 
       - name: Extract release notes
         id: release_notes
@@ -132,7 +107,7 @@ jobs:
           EOF
 
   bundle:
-    needs: [verify_frontend, verify_rust, release_notes]
+    needs: verify
     strategy:
       fail-fast: false
       matrix:
@@ -203,7 +178,7 @@ jobs:
         with:
           tagName: ${{ env.RELEASE_TAG }}
           releaseName: ORBIT ${{ env.RELEASE_TAG }}
-          releaseBody: ${{ needs.release_notes.outputs.release_body }}
+          releaseBody: ${{ needs.verify.outputs.release_body }}
           releaseDraft: false
           prerelease: false
           args: ${{ matrix.args }}

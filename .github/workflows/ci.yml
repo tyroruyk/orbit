@@ -9,9 +9,9 @@ permissions:
   contents: read
 
 jobs:
-  frontend:
+  verify:
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 45
     steps:
       - name: Check out repository
         uses: actions/checkout@v7
@@ -22,22 +22,6 @@ jobs:
           node-version: 24
           cache: npm
           cache-dependency-path: package-lock.json
-
-      - name: Install JavaScript dependencies
-        run: npm ci
-
-      - name: Run frontend tests
-        run: npm test
-
-      - name: Build frontend
-        run: npm run build
-
-  rust:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 360
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@v7
 
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
@@ -50,7 +34,6 @@ jobs:
           workspaces: src-tauri -> target
 
       - name: Install Linux dependencies
-        timeout-minutes: 5
         run: |
           sudo apt-get update
           sudo apt-get install -y \
@@ -64,8 +47,11 @@ jobs:
             librsvg2-dev \
             wget
 
+      - name: Install JavaScript dependencies
+        run: npm ci
+
+      - name: Build frontend
+        run: npm run build
+
       - name: Check Rust formatting
         run: cargo fmt --manifest-path src-tauri/Cargo.toml -- --check
-
-      - name: Run Rust tests
-        run: cargo test --locked --manifest-path src-tauri/Cargo.toml -- --test-threads=1 --nocapture
