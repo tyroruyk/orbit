@@ -10,6 +10,7 @@ import {
   RefreshCw,
   Trash2,
 } from "lucide-react";
+import { notifySkillsChanged } from "../../lib/skills";
 import type { SkillInfo, SkillScope } from "../../lib/types";
 
 type SkillsSectionProps = {
@@ -65,6 +66,7 @@ export default function SkillsSection({ workspacePath }: SkillsSectionProps) {
         skillKey: skill.key,
         enabled: nextEnabled,
       });
+      notifySkillsChanged();
     } catch (e) {
       setError(String(e));
       void loadSkills();
@@ -90,6 +92,7 @@ export default function SkillsSection({ workspacePath }: SkillsSectionProps) {
           .join(", ")}).`
       );
       await loadSkills();
+      notifySkillsChanged();
     } catch (e) {
       setError(String(e));
     } finally {
@@ -119,6 +122,7 @@ export default function SkillsSection({ workspacePath }: SkillsSectionProps) {
           .join(", ")}).`
       );
       await loadSkills();
+      notifySkillsChanged();
     } catch (e) {
       setError(String(e));
     } finally {
@@ -144,6 +148,7 @@ export default function SkillsSection({ workspacePath }: SkillsSectionProps) {
       setShowCreate(false);
       setNotice(`Created skill '${created.name}'.`);
       await loadSkills();
+      notifySkillsChanged();
     } catch (e) {
       setError(String(e));
     } finally {
@@ -162,6 +167,7 @@ export default function SkillsSection({ workspacePath }: SkillsSectionProps) {
       });
       setNotice(`Removed skill '${skill.name}'.`);
       await loadSkills();
+      notifySkillsChanged();
     } catch (e) {
       setError(String(e));
     } finally {

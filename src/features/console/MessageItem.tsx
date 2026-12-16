@@ -12,12 +12,22 @@ import {
   ChevronDown,
   ChevronRight,
   Copy,
+  FileCode,
   FileDiff,
   FileText,
+  GitBranch,
+  Globe,
+  Image as ImageIcon,
   Play,
   RotateCcw,
 } from "lucide-react";
 import AgentCodeBlock from "../../components/AgentCodeBlock";
+import {
+  artifactKindLabel,
+  extractArtifacts,
+  type ArtifactItem,
+  type ArtifactKind,
+} from "../../lib/artifacts";
 import {
   collectFileEdits,
   hasRoundLimitNotice,
@@ -246,7 +256,7 @@ function splitStableMarkdown(content: string): {
 }
 
 /** Isolated memoized Markdown body so streaming thinking tokens never re-parse Markdown. */
-const MarkdownBody = memo(function MarkdownBody({
+export const MarkdownBody = memo(function MarkdownBody({
   content,
 }: {
   content: string;
@@ -478,6 +488,8 @@ type MessageItemProps = {
   canUndo?: boolean;
   onRequestUndo?: (message: ChatMessage) => void;
   onOpenSource?: (path: string) => void;
+  onOpenArtifact?: (artifact: ArtifactItem) => void;
+  activeArtifactId?: string | null;
   onContinue?: (message: ChatMessage) => void;
   /**
    * Whether the row settles in when it appears.
@@ -554,6 +566,8 @@ const MessageItem = memo(function MessageItem({
   canUndo = false,
   onRequestUndo,
   onOpenSource,
+  onOpenArtifact,
+  activeArtifactId = null,
   onContinue,
   animate = false,
   sessionModel = null,
@@ -610,6 +624,14 @@ const MessageItem = memo(function MessageItem({
         ? message.toolCalls.filter((trace) => trace.name !== "file_diff")
         : [],
     [message.toolCalls]
+  );
+
+  const artifacts = useMemo(
+    () =>
+      !isStreaming && message.role === "assistant" && !message.isError
+        ? extractArtifacts(message.id, message.content)
+        : [],
+    [isStreaming, message.role, message.isError, message.id, message.content]
   );
 
   // The call the agent is on right now, if any. Its `summary` is generated in
@@ -807,6 +829,50 @@ const MessageItem = memo(function MessageItem({
             </button>
           </div>
         )}
+
+      {artifacts.length > 0 && onOpenArtifact && (
+        <div className="artifact-cards-row">
+          {artifacts.map((artifact) => {
+            const isOpen = activeArtifactId === artifact.id;
+            const iconFor = (kind: ArtifactKind) => {
+              switch (kind) {
+                case "html":
+                  return <Globe size={14} />;
+                case "svg":
+                  return <ImageIcon size={14} />;
+                case "mermaid":
+                  return <GitBranch size={14} />;
+                case "markdown":
+                  return <FileText size={14} />;
+                case "code":
+                  return <FileCode size={14} />;
+              }
+            };
+            return (
+              <button
+                key={artifact.id}
+                type="button"
+                className={`artifact-inline-card ${isOpen ? "is-active" : ""}`}
+                onClick={() => onOpenArtifact(artifact)}
+                title={`Open ${artifact.title} in split view`}
+              >
+                <span className="artifact-inline-icon" aria-hidden="true">
+                  {iconFor(artifact.kind)}
+                </span>
+                <span className="artifact-inline-info">
+                  <span className="artifact-inline-title">{artifact.title}</span>
+                  <span className="artifact-inline-meta">
+                    {artifactKindLabel(artifact)} · {artifact.lineCount}{" "}
+                    {artifact.lineCount === 1 ? "line" : "lines"} ·{" "}
+                    {isOpen ? "Viewing" : "Click to open"}
+                  </span>
+                </span>
+                <ChevronRight size={14} className="artifact-inline-chevron" />
+              </button>
+            );
+          })}
+        </div>
+      )}
 
       {message.sources && message.sources.length > 0 && (
         <SourcesBlock sources={message.sources} onOpenSource={onOpenSource} />

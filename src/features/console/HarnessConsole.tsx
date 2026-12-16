@@ -12,7 +12,12 @@ import { bottomScrollTop, isNearBottom } from "../../lib/agentScroll";
 import { isFolderOverviewRequest } from "../../lib/chatIntent";
 import type { AgentModel } from "../../lib/externalProvider";
 import { SLASH_COMMANDS, parseSlashCommand } from "../../lib/slashCommands";
-import { isSkillInvocation } from "../../lib/skills";
+import type { ArtifactItem } from "../../lib/artifacts";
+import {
+  isSkillInvocation,
+  parseSkillInvocation,
+  SKILLS_CHANGED_EVENT,
+} from "../../lib/skills";
 import type { ThinkingPolicy } from "../../lib/thinking";
 import {
   mergeTranscript,
@@ -81,6 +86,8 @@ type HarnessConsoleProps = {
   ) => void;
   composerInsertText: string | null;
   onConsumeComposerInsert: () => void;
+  activeArtifactId?: string | null;
+  onOpenArtifact?: (artifact: ArtifactItem) => void;
 };
 
 type FileRestoreEntry = {
@@ -262,6 +269,8 @@ export default function HarnessConsole({
   onResolveApproval,
   composerInsertText,
   onConsumeComposerInsert,
+  activeArtifactId = null,
+  onOpenArtifact,
 }: HarnessConsoleProps) {
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [input, setInput] = useState("");
@@ -274,6 +283,9 @@ export default function HarnessConsole({
   const [meter, setMeter] = useState<MeterSnapshot | null>(null);
   const [todoNonce, setTodoNonce] = useState(0);
   const [skills, setSkills] = useState<SkillInfo[]>([]);
+  const [selectedSkillName, setSelectedSkillName] = useState<string | null>(
+    null
+  );
   const [indexingMetadataWorkspace, setIndexingMetadataWorkspace] = useState<
     string | null
   >(null);
@@ -308,15 +320,20 @@ export default function HarnessConsole({
   const workspacePath = workspace?.path ?? null;
   useEffect(() => {
     let cancelled = false;
-    void invoke<SkillInfo[]>("list_agent_skills", { workspace: workspacePath })
-      .then((list) => {
-        if (!cancelled) setSkills(list);
-      })
-      .catch(() => {
-        if (!cancelled) setSkills([]);
-      });
+    const loadSkills = () => {
+      void invoke<SkillInfo[]>("list_agent_skills", { workspace: workspacePath })
+        .then((list) => {
+          if (!cancelled) setSkills(list);
+        })
+        .catch(() => {
+          if (!cancelled) setSkills([]);
+        });
+    };
+    loadSkills();
+    window.addEventListener(SKILLS_CHANGED_EVENT, loadSkills);
     return () => {
       cancelled = true;
+      window.removeEventListener(SKILLS_CHANGED_EVENT, loadSkills);
     };
   }, [workspacePath]);
 
@@ -830,8 +847,58 @@ export default function HarnessConsole({
         cleanPrompt === "Please review the attached image(s)."
           ? ""
           : cleanPrompt;
-      setInput(restoredInput);
-      setAttachments([]);
+
+      // Restore skill badge if the undone message invoked an enabled skill.
+      const parsedSkill =
+        mode === "code" ? parseSkillInvocation(restoredInput, skills) : null;
+      if (parsedSkill) {
+        setSelectedSkillName(parsedSkill.skillName);
+        setInput(parsedSkill.task);
+      } else {
+        setSelectedSkillName(null);
+        setInput(restoredInput);
+      }
+
+      // Restore attached files and images as composer attachment badges.
+      const restoredAttachments: ChatAttachment[] = [];
+      const fileRegex =
+        /\n*<attached_file name="([^"]+)"( \(truncated\))?>([\s\S]*?)<\/attached_file>/g;
+      let fileMatch: RegExpExecArray | null;
+      let attIdx = 0;
+      while ((fileMatch = fileRegex.exec(undoTarget.content)) !== null) {
+        const name = fileMatch[1];
+        const truncated = Boolean(fileMatch[2]);
+        const textContent = fileMatch[3].replace(/^\n|\n$/g, "");
+        restoredAttachments.push({
+          id: `undo_file_${Date.now()}_${attIdx++}`,
+          kind: "file",
+          name,
+          mimeType: "text/plain",
+          textContent,
+          sizeBytes: textContent.length,
+          truncated,
+        });
+      }
+      if (undoTarget.images && undoTarget.images.length > 0) {
+        const imageNames: string[] = [];
+        const imageRegex = /\n*<attached_image name="([^"]+)"\s*\/>/g;
+        let imgMatch: RegExpExecArray | null;
+        while ((imgMatch = imageRegex.exec(undoTarget.content)) !== null) {
+          imageNames.push(imgMatch[1]);
+        }
+        undoTarget.images.forEach((dataUrl, i) => {
+          const mimeMatch = dataUrl.match(/^data:([^;]+);/);
+          restoredAttachments.push({
+            id: `undo_img_${Date.now()}_${attIdx++}`,
+            kind: "image",
+            name: imageNames[i] ?? `image-${i + 1}.png`,
+            mimeType: mimeMatch?.[1] ?? "image/png",
+            dataUrl,
+          });
+        });
+      }
+
+      setAttachments(restoredAttachments);
       setAttachmentNotice(null);
       setUndoTarget(null);
       onTurnCompleted(edits.length > 0);
@@ -851,7 +918,7 @@ export default function HarnessConsole({
     } finally {
       setIsUndoing(false);
     }
-  }, [mode, undoTarget, workspace, isUndoing, messages, session, onTurnCompleted]);
+  }, [mode, undoTarget, workspace, isUndoing, messages, session, skills, onTurnCompleted]);
 
   const handleAddAttachments = useCallback((files: FileList | File[]) => {
     const MAX_BYTES = 8 * 1024 * 1024;
@@ -1593,6 +1660,8 @@ export default function HarnessConsole({
                     : undefined
                 }
                 onOpenSource={workspace ? handleOpenSource : undefined}
+                onOpenArtifact={onOpenArtifact}
+                activeArtifactId={activeArtifactId}
               />
             ))}
             {visibleStreamingMsg && (
@@ -1602,6 +1671,8 @@ export default function HarnessConsole({
                 animate
                 sessionModel={session?.model}
                 onOpenSource={workspace ? handleOpenSource : undefined}
+                onOpenArtifact={onOpenArtifact}
+                activeArtifactId={activeArtifactId}
               />
             )}
             {pendingApprovals.map((approval) => (
@@ -1642,6 +1713,8 @@ export default function HarnessConsole({
           }
           workspaceFiles={workspaceFiles}
           skills={skills}
+          selectedSkillName={selectedSkillName}
+          onSelectSkillName={setSelectedSkillName}
           models={models}
           selectedModelKey={selectedModelKey}
           supportsVision={supportsVision}

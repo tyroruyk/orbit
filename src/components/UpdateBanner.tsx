@@ -1,10 +1,14 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import ReactMarkdown from "react-markdown";
-import remarkGfm from "remark-gfm";
 import { getVersion } from "@tauri-apps/api/app";
+import { openUrl } from "@tauri-apps/plugin-opener";
 import { check, type Update } from "@tauri-apps/plugin-updater";
 import { relaunch } from "@tauri-apps/plugin-process";
-import { AlertCircle, Download, RefreshCw, X } from "lucide-react";
+import { AlertCircle, Download, ExternalLink, RefreshCw, X } from "lucide-react";
+
+export function releaseTagUrl(version: string): string {
+  const tag = version.startsWith("v") ? version : `v${version}`;
+  return `https://github.com/tyroruyk/orbit/releases/tag/${tag}`;
+}
 
 export type UpdateStatus =
   | "idle"
@@ -212,32 +216,34 @@ export function UpdateBanner({ updater }: { updater: UpdaterState }) {
             {showInstallError
               ? `Failed to update to v${updater.version ?? ""}`
               : updater.status === "ready"
-                ? `ORBIT v${updater.version ?? ""} is ready to install`
+                ? `ORBIT v${updater.version ?? ""} ready`
                 : updater.status === "downloading"
-                  ? `Downloading ORBIT v${updater.version ?? ""}…`
-                  : `ORBIT v${updater.version ?? ""} is available`}
+                  ? `Downloading v${updater.version ?? ""}…`
+                  : `ORBIT v${updater.version ?? ""} available`}
           </div>
+          {updater.version && !showInstallError && (
+            <button
+              type="button"
+              className="update-banner-link"
+              onClick={() => void openUrl(releaseTagUrl(updater.version!))}
+              title={`Open v${updater.version} release notes on GitHub`}
+            >
+              <span>Release notes</span>
+              <ExternalLink size={11} />
+            </button>
+          )}
         </div>
 
         <div className="update-banner-actions">
           {updater.status === "available" && (
-            <>
-              <button
-                type="button"
-                className="update-banner-btn primary"
-                onClick={() => void updater.installUpdate()}
-              >
-                <Download size={13} />
-                Update now
-              </button>
-              <button
-                type="button"
-                className="update-banner-btn"
-                onClick={updater.dismiss}
-              >
-                Later
-              </button>
-            </>
+            <button
+              type="button"
+              className="update-banner-btn primary"
+              onClick={() => void updater.installUpdate()}
+            >
+              <Download size={12} />
+              Update
+            </button>
           )}
 
           {updater.status === "ready" && (
@@ -246,8 +252,8 @@ export function UpdateBanner({ updater }: { updater: UpdaterState }) {
               className="update-banner-btn primary"
               onClick={() => void updater.restartApp()}
             >
-              <RefreshCw size={13} />
-              Restart to update
+              <RefreshCw size={12} />
+              Restart
             </button>
           )}
 
@@ -257,7 +263,7 @@ export function UpdateBanner({ updater }: { updater: UpdaterState }) {
               className="update-banner-btn primary"
               onClick={() => void updater.installUpdate()}
             >
-              <RefreshCw size={13} />
+              <RefreshCw size={12} />
               Retry
             </button>
           )}
@@ -269,19 +275,11 @@ export function UpdateBanner({ updater }: { updater: UpdaterState }) {
               onClick={updater.dismiss}
               aria-label="Dismiss update notification"
             >
-              <X size={14} />
+              <X size={13} />
             </button>
           )}
         </div>
       </div>
-
-      {updater.notes && updater.status === "available" && (
-        <div className="update-banner-notes update-banner-notes-md">
-          <ReactMarkdown remarkPlugins={[remarkGfm]}>
-            {updater.notes}
-          </ReactMarkdown>
-        </div>
-      )}
 
       {showInstallError && updater.error && (
         <p className="update-banner-notes">{updater.error}</p>

@@ -16,9 +16,13 @@ import { UpdateBanner, useUpdater } from "./components/UpdateBanner";
 import HarnessConsole from "./features/console/HarnessConsole";
 import CommandPalette from "./features/palette/CommandPalette";
 import WorkspaceRail from "./features/workspaces/WorkspaceRail";
+import type { ArtifactItem } from "./lib/artifacts";
 
-// The Settings view and the Inspector drawer are only needed on demand, so
-// they are split out of the initial bundle and fetched when first opened.
+// The Settings view, Inspector drawer, and Artifact panel are only needed on
+// demand, so they are split out of the initial bundle and fetched when opened.
+const ArtifactPanel = lazy(
+  () => import("./features/artifacts/ArtifactPanel")
+);
 const InspectorDrawer = lazy(
   () => import("./features/inspector/InspectorDrawer")
 );
@@ -1037,12 +1041,31 @@ export default function App() {
     []
   );
 
+  const [activeArtifact, setActiveArtifact] = useState<ArtifactItem | null>(
+    null
+  );
+
+  // Close the artifact panel when switching chats so stale artifacts aren't shown.
+  useEffect(() => {
+    setActiveArtifact(null);
+  }, [activeSession?.id]);
+
+  const handleOpenArtifact = useCallback((artifact: ArtifactItem) => {
+    setActiveArtifact(artifact);
+    setInspectorOpen(false);
+  }, []);
+
   const handleToggleInspector = useCallback((tab?: InspectorTab) => {
     if (tab) {
       setInspectorTab(tab);
       setInspectorOpen(true);
+      setActiveArtifact(null);
     } else {
-      setInspectorOpen((v) => !v);
+      setInspectorOpen((v) => {
+        const next = !v;
+        if (next) setActiveArtifact(null);
+        return next;
+      });
     }
   }, []);
 
@@ -1168,9 +1191,20 @@ export default function App() {
             }
             composerInsertText={composerInsertText}
             onConsumeComposerInsert={() => setComposerInsertText(null)}
+            activeArtifactId={activeArtifact?.id ?? null}
+            onOpenArtifact={handleOpenArtifact}
           />
         </div>
       </main>
+
+      {activeView === "console" && activeArtifact && (
+        <Suspense fallback={<InspectorFallback />}>
+          <ArtifactPanel
+            artifact={activeArtifact}
+            onClose={() => setActiveArtifact(null)}
+          />
+        </Suspense>
+      )}
 
       {activeView === "console" &&
         inspectorOpen &&

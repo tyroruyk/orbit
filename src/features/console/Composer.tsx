@@ -16,7 +16,7 @@ import {
 import CustomSelect from "../../components/CustomSelect";
 import type { AgentModel } from "../../lib/externalProvider";
 import { filterSlashCommands, type SlashCommandDef } from "../../lib/slashCommands";
-import { skillSlashCommands } from "../../lib/skills";
+import { parseSkillInvocation, skillSlashCommands } from "../../lib/skills";
 import {
   thinkingPolicyDescription,
   type ThinkingLevel,
@@ -41,6 +41,8 @@ type ComposerProps = {
   placeholder: string;
   workspaceFiles: WorkspaceFileEntry[];
   skills?: SkillInfo[];
+  selectedSkillName?: string | null;
+  onSelectSkillName?: (name: string | null) => void;
   models: AgentModel[];
   selectedModelKey: string;
   supportsVision: boolean;
@@ -108,6 +110,8 @@ const Composer = memo(function Composer({
   placeholder,
   workspaceFiles,
   skills = [],
+  selectedSkillName: controlledSkillName,
+  onSelectSkillName,
   models,
   selectedModelKey,
   attachments,
@@ -143,9 +147,16 @@ const Composer = memo(function Composer({
    * command sitting in the prompt. Keeping the name here renders it as a
    * badge instead, and the prefix is only put back together on submit.
    */
-  const [selectedSkillName, setSelectedSkillName] = useState<string | null>(
-    null
-  );
+  const [localSkillName, setLocalSkillName] = useState<string | null>(null);
+  const selectedSkillName =
+    controlledSkillName !== undefined ? controlledSkillName : localSkillName;
+  const setSelectedSkillName = (name: string | null) => {
+    if (onSelectSkillName) {
+      onSelectSkillName(name);
+    } else {
+      setLocalSkillName(name);
+    }
+  };
 
   // Auto-resize textarea cleanly; hide vertical scrollbar until max height is exceeded.
   useEffect(() => {
@@ -435,6 +446,18 @@ const Composer = memo(function Composer({
           disabled={disabled}
           onChange={(e) => onChange(e.target.value)}
           onKeyDown={handleKeyDown}
+          onCopy={(e) => {
+            if (!selectedSkill) return;
+            const el = e.currentTarget;
+            const selStart = el.selectionStart ?? 0;
+            const selEnd = el.selectionEnd ?? 0;
+            const allSelected =
+              value.length === 0 || (selStart === 0 && selEnd === value.length);
+            if (allSelected) {
+              e.preventDefault();
+              e.clipboardData.setData("text/plain", composedText());
+            }
+          }}
           onPaste={(e) => {
             if (disabled) return;
             const imageFiles = Array.from(e.clipboardData.files).filter((f) =>
@@ -443,6 +466,23 @@ const Composer = memo(function Composer({
             if (imageFiles.length > 0) {
               e.preventDefault();
               onAddAttachments(imageFiles);
+              return;
+            }
+            if (mode === "code" && !selectedSkill) {
+              const el = e.currentTarget;
+              const selStart = el.selectionStart ?? 0;
+              const selEnd = el.selectionEnd ?? 0;
+              const replacesAll =
+                value.length === 0 || (selStart === 0 && selEnd === value.length);
+              if (replacesAll) {
+                const pastedText = e.clipboardData.getData("text/plain");
+                const parsed = parseSkillInvocation(pastedText, skills);
+                if (parsed) {
+                  e.preventDefault();
+                  setSelectedSkillName(parsed.skillName);
+                  onChange(parsed.task);
+                }
+              }
             }
           }}
           placeholder={selectedSkill ? "Describe the task…" : placeholder}

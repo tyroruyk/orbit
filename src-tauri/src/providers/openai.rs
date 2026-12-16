@@ -44,6 +44,8 @@ impl OpenAiProvider {
             // loopback Ollama client.
             .connect_timeout(Duration::from_secs(10))
             .read_timeout(Duration::from_secs(300))
+            .tcp_keepalive(Some(Duration::from_secs(30)))
+            .pool_idle_timeout(Duration::from_secs(30))
             .pool_max_idle_per_host(4)
             .build()
             .expect("valid reqwest client configuration");
@@ -512,10 +514,18 @@ impl Provider for OpenAiProvider {
 
             let mut response = self
                 .request(reqwest::Method::POST, "/chat/completions")
+                .header(reqwest::header::ACCEPT, "text/event-stream")
+                .header(reqwest::header::CACHE_CONTROL, "no-cache")
                 .json(&payload)
                 .send()
                 .await
-                .map_err(|error| format!("Could not reach {url}: {error}", url = self.base_url))?;
+                .map_err(|error| {
+                    format!(
+                        "Could not reach {url}: {detail}",
+                        url = self.base_url,
+                        detail = format_error_chain(&error)
+                    )
+                })?;
 
             let status = response.status();
             if !status.is_success() {
@@ -525,63 +535,66 @@ impl Provider for OpenAiProvider {
 
             let mut pending = String::new();
             let mut tool_calls = ToolCallAccumulator::default();
+            let mut done = false;
 
-            while let Some(bytes) = response
-                .chunk()
-                .await
-                .map_err(|error| format!("Could not read the streaming response: {error}"))?
-            {
+            while !done {
+                let Some(bytes) = response.chunk().await.map_err(|error| {
+                    format!(
+                        "Could not read the streaming response: {}",
+                        format_error_chain(&error)
+                    )
+                })?
+                else {
+                    break;
+                };
+
                 pending.push_str(&String::from_utf8_lossy(&bytes));
 
-                // SSE events are separated by a blank line.
-                while let Some(split) = pending.find("\n\n") {
-                    let event: String = pending.drain(..=split).collect();
-                    let trimmed = event.trim();
-                    if trimmed.is_empty() {
+                // Process complete lines as they arrive (handles both `\n` and `\r\n`).
+                while let Some(newline) = pending.find('\n') {
+                    let line: String = pending.drain(..=newline).collect();
+                    let trimmed = line.trim();
+                    let Some(payload) = trimmed.strip_prefix("data:") else {
+                        continue;
+                    };
+                    let payload = payload.trim();
+                    if payload.is_empty() {
                         continue;
                     }
+                    if payload == "[DONE]" {
+                        done = true;
+                        break;
+                    }
 
-                    // A chunk may hold several `data:` lines; each is its own
-                    // event payload.
-                    for line in trimmed.lines() {
-                        let Some(payload) = line.strip_prefix("data:") else {
-                            continue;
-                        };
-                        let payload = payload.trim();
-                        if payload.is_empty() || payload == "[DONE]" {
-                            continue;
-                        }
+                    let Ok(parsed) = serde_json::from_str::<OpenAiStreamChunk>(payload) else {
+                        continue;
+                    };
 
-                        let Ok(parsed) = serde_json::from_str::<OpenAiStreamChunk>(payload) else {
-                            continue;
-                        };
+                    if let Some(error) = parsed.error {
+                        return Err(format!("The server reported an error: {error}"));
+                    }
 
-                        if let Some(error) = parsed.error {
-                            return Err(format!("The server reported an error: {error}"));
-                        }
+                    let Some(delta) = parsed.delta() else {
+                        continue;
+                    };
 
-                        let Some(delta) = parsed.delta() else {
-                            continue;
-                        };
+                    if let Some(thinking) = delta
+                        .reasoning_content
+                        .as_ref()
+                        .or(delta.reasoning.as_ref())
+                        && !thinking.is_empty()
+                    {
+                        on_chunk.push(StreamChunk::Thinking(thinking.clone()));
+                    }
 
-                        if let Some(thinking) = delta
-                            .reasoning_content
-                            .as_ref()
-                            .or(delta.reasoning.as_ref())
-                            && !thinking.is_empty()
-                        {
-                            on_chunk.push(StreamChunk::Thinking(thinking.clone()));
-                        }
+                    if let Some(content) = delta.content.as_ref()
+                        && !content.is_empty()
+                    {
+                        on_chunk.push(StreamChunk::Content(content.clone()));
+                    }
 
-                        if let Some(content) = delta.content.as_ref()
-                            && !content.is_empty()
-                        {
-                            on_chunk.push(StreamChunk::Content(content.clone()));
-                        }
-
-                        for call in &delta.tool_calls {
-                            tool_calls.push(call.clone());
-                        }
+                    for call in &delta.tool_calls {
+                        tool_calls.push(call.clone());
                     }
                 }
             }
@@ -595,6 +608,20 @@ impl Provider for OpenAiProvider {
             Ok(())
         })
     }
+}
+
+/// Format a `reqwest` (or any) error together with its underlying cause chain,
+/// since `reqwest::Error`'s `Display` output omits the inner hyper/IO reason
+/// (e.g. `error decoding response body` without `unexpected EOF`).
+fn format_error_chain(error: &(dyn std::error::Error + 'static)) -> String {
+    let mut out = error.to_string();
+    let mut source = error.source();
+    while let Some(cause) = source {
+        out.push_str(": ");
+        out.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    out
 }
 
 #[cfg(test)]

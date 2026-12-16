@@ -31,7 +31,29 @@ export function isSkillInvocation(
   text: string,
   skills: SkillInfo[]
 ): boolean {
-  const name = slashCommandName(text);
-  if (!name || isBuiltinCommandName(name)) return false;
-  return skills.some((skill) => skill.enabled && skill.name === name);
+  return parseSkillInvocation(text, skills) !== null;
+}
+
+/**
+ * Parse a leading `/<skill-name> [task]` invocation if it matches an enabled,
+ * non-builtin skill. Returns the skill name and remaining task text, or null.
+ */
+export function parseSkillInvocation(
+  text: string,
+  skills: SkillInfo[]
+): { skillName: string; task: string } | null {
+  const trimmed = text.trimStart();
+  const name = slashCommandName(trimmed);
+  if (!name || isBuiltinCommandName(name)) return null;
+  if (!skills.some((skill) => skill.enabled && skill.name === name)) {
+    return null;
+  }
+  const rest = trimmed.slice(name.length + 1).trimStart();
+  return { skillName: name, task: rest };
+}
+
+export const SKILLS_CHANGED_EVENT = "orbit:skills-changed";
+
+export function notifySkillsChanged(): void {
+  window.dispatchEvent(new CustomEvent(SKILLS_CHANGED_EVENT));
 }

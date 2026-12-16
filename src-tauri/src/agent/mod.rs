@@ -1220,7 +1220,7 @@ async fn run_loop_inner<'a>(
             meter: meter_snapshot,
         });
 
-        let request = ChatRequest {
+        let mut request = ChatRequest {
             model: context.model.to_string(),
             messages: conversation.clone(),
             tools: if attach_tools {
@@ -1350,14 +1350,35 @@ async fn run_loop_inner<'a>(
             match call_res {
                 Ok(()) => break,
                 Err(err)
-                    if attempt < 3
-                        && round_content.is_empty()
+                    if attempt < 4
                         && round_tool_calls.is_empty()
                         && is_transient_provider_error(&err) =>
                 {
                     attempt += 1;
-                    let delay_secs = 2u64.pow(attempt);
-                    tokio::time::sleep(std::time::Duration::from_secs(delay_secs)).await;
+                    // If the stream dropped mid-response after emitting partial
+                    // text, feed that partial text back so the retry continues
+                    // seamlessly instead of repeating or aborting autopilot.
+                    if !round_content.is_empty() {
+                        let partial = std::mem::take(&mut round_content);
+                        request.messages.push(json!({
+                            "role": "assistant",
+                            "content": partial,
+                        }));
+                        request.messages.push(json!({
+                            "role": "system",
+                            "content": "Your previous response was interrupted by a network drop. Continue directly from where you left off without repeating what you already wrote.",
+                        }));
+                    }
+                    let delay = std::time::Duration::from_secs(2u64.pow(attempt).min(16));
+                    if let Some(token) = context.cancelled {
+                        tokio::select! {
+                            biased;
+                            _ = token.cancelled() => break,
+                            _ = tokio::time::sleep(delay) => {}
+                        }
+                    } else {
+                        tokio::time::sleep(delay).await;
+                    }
                     if is_cancelled(context.cancelled) {
                         break;
                     }
@@ -1646,10 +1667,25 @@ fn is_transient_provider_error(err: &str) -> bool {
         || lower.contains("too many requests")
         || lower.contains("timeout")
         || lower.contains("timed out")
+        || lower.contains("500")
         || lower.contains("502")
         || lower.contains("503")
         || lower.contains("504")
+        || lower.contains("520")
+        || lower.contains("522")
+        || lower.contains("524")
+        || lower.contains("overloaded")
+        || lower.contains("service unavailable")
+        || lower.contains("temporarily unavailable")
         || lower.contains("connection reset")
+        || lower.contains("connection closed")
+        || lower.contains("broken pipe")
+        || lower.contains("unexpected eof")
+        || lower.contains("incomplete message")
+        || lower.contains("stream reset")
+        || lower.contains("http2 error")
+        || lower.contains("error decoding response body")
+        || lower.contains("could not read the streaming response")
 }
 
 /// Compact the conversation when it is over the workspace's threshold.

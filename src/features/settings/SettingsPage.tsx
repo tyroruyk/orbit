@@ -1,6 +1,4 @@
 import { useEffect, useState } from "react";
-import ReactMarkdown from "react-markdown";
-import remarkGfm from "remark-gfm";
 import { invoke } from "@tauri-apps/api/core";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import {
@@ -15,7 +13,7 @@ import {
 } from "lucide-react";
 import ExternalApiSettings from "../../components/ExternalApiSettings";
 import SkillsSection from "./SkillsSection";
-import type { UpdaterState } from "../../components/UpdateBanner";
+import { releaseTagUrl, type UpdaterState } from "../../components/UpdateBanner";
 import type {
   AgentModel,
   ExternalProviderConfig,
@@ -686,18 +684,19 @@ export default function SettingsPage({
               </div>
             )}
 
-            {updater.notes &&
+            {updater.version &&
               (updater.status === "available" ||
+                updater.status === "downloading" ||
                 updater.status === "ready") && (
-                <div className="settings-update-notes">
-                  <div className="settings-update-notes-label">
-                    Release notes · v{updater.version}
-                  </div>
-                  <div className="settings-update-notes-md">
-                    <ReactMarkdown remarkPlugins={[remarkGfm]}>
-                      {updater.notes}
-                    </ReactMarkdown>
-                  </div>
+                <div className="settings-update-release-row">
+                  <button
+                    type="button"
+                    className="settings-link-btn"
+                    onClick={() => void openUrl(releaseTagUrl(updater.version!))}
+                  >
+                    <span>Release notes for v{updater.version}</span>
+                    <ExternalLink size={12} />
+                  </button>
                 </div>
               )}
           </section>
