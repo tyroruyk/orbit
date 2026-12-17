@@ -46,7 +46,7 @@ use workspace::Workspace as AgentWorkspace;
 pub const MAX_AGENT_TOOL_ROUNDS: usize = 25;
 pub const MAX_AUTOPILOT_TOOL_ROUNDS: usize = 500;
 /// Maximum number of tool calls executed per round.
-pub const MAX_AGENT_TOOL_CALLS_PER_ROUND: usize = 8;
+pub const MAX_AGENT_TOOL_CALLS_PER_ROUND: usize = 16;
 
 /// Harness execution profile controlling prompt scaffolding and tool surface.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -90,6 +90,12 @@ impl HarnessProfile {
                 "todo_update",
             ]),
             Self::Hybrid => Some(&[
+                "read_file",
+                "edit_file",
+                "write_file",
+                "list_dir",
+                "search_code",
+                "search_workspace",
                 "run_command",
                 "manage_context",
                 "read_skill",
@@ -98,6 +104,7 @@ impl HarnessProfile {
                 "explain_symbol",
                 "get_callers",
                 "get_callees",
+                "find_path",
                 "delegate",
                 "probe_approaches",
                 "todo_list",
@@ -196,6 +203,26 @@ pub enum AgentEvent {
     /// Retrieved folder sources for a Chat mode turn.
     Sources {
         sources: Vec<crate::chat_rag::ChatSource>,
+    },
+    /// Live progress update for a running subagent or parallel probe lane.
+    SubagentProgress {
+        #[serde(rename = "parentCallId")]
+        parent_call_id: String,
+        #[serde(rename = "laneId")]
+        lane_id: String,
+        label: String,
+        status: String,
+        #[serde(
+            rename = "currentTool",
+            default,
+            skip_serializing_if = "Option::is_none"
+        )]
+        current_tool: Option<String>,
+        steps: usize,
+        #[serde(rename = "elapsedMs")]
+        elapsed_ms: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        preview: Option<String>,
     },
 }
 
@@ -520,12 +547,18 @@ pub fn build_system_prompt_for_profile(
         ),
         HarnessProfile::Hybrid => String::from(
             "You are ORBIT's Coding Agent running locally inside the user's workspace.\n\
-             You have `run_command` for shell execution, `manage_context` to control your own \
-             context window when `[METER]` shows high usage, and deterministic Code Knowledge Graph \
-             tools (`find_symbol`, `query_graph`, `explain_symbol`, `get_callers`, `get_callees`) \
-             for instant structural navigation.\n\n\
-             Work autonomously: choose your own workflow, verify changes directly, and cite exact \
-             file paths and line numbers. Respect user approvals/rejections.",
+             You have dedicated file tools (`read_file`, `edit_file`, `write_file`, `list_dir`, \
+             `search_code`), deterministic Code Knowledge Graph tools (`find_symbol`, `query_graph`, \
+             `explain_symbol`, `get_callers`, `get_callees`, `find_path`), `run_command` for builds, \
+             tests, and git, and `manage_context` to control your context window when `[METER]` \
+             shows high usage.\n\n\
+             Work autonomously and efficiently:\n\
+             - Prefer `read_file`, `edit_file`, `write_file`, and `search_code` over shell commands \
+             for inspecting and editing files (they are faster, safer, and preserve diff/undo history).\n\
+             - Batch independent read/search/graph tool calls in the same round — ORBIT executes \
+             read-only calls in parallel.\n\
+             - Verify changes directly (tests/build), cite exact file paths and line numbers, and \
+             respect user approvals/rejections.",
         ),
         HarnessProfile::Auto | HarnessProfile::Guided => String::from(
             "You are ORBIT's Coding Agent, running locally on the user's machine.\n\
@@ -562,14 +595,25 @@ pub fn build_system_prompt_for_profile(
 
     prompt.push_str(
         "\n\nPlanning multi-step work:\n\
-         - When a request spans several steps or several files, plan it before you act: call \
-         `todo_add` once per step, then start.\n\
+         - When a request spans several steps or several files, plan it before you act: pass all \
+         steps in a single `todo_add` call using the `items` array (do not waste multiple rounds \
+         adding todos one by one), then start.\n\
          - Mark the step you are on `in_progress` with `todo_update`, and `done` once it is \
          actually verified — not when you have merely written the code.\n\
          - The list is what the user reads to follow along, so keep it truthful: if a step \
          turns out to be unnecessary, mark it `skipped` rather than leaving it pending.\n\
          - A one-line change is not a plan. Do not create todos for work you can finish in a \
          single obvious step.",
+    );
+
+    prompt.push_str(
+        "\n\nError recovery:\n\
+         - When a tool call, edit, or command fails, do not give up or blindly repeat the exact \
+         same call. Diagnose the error and immediately try a concrete alternative (for example: \
+         re-read the file to fix an `edit_file` mismatch, switch between `search_code` and \
+         `find_symbol`/`list_dir`, or use an equivalent command/flag).\n\
+         - Exception: if the user explicitly rejected an action or a deny rule blocked it, \
+         respect that decision and ask or choose an approach that stays within the allowed bounds.",
     );
 
     prompt.push_str(&format!("\n\nWorkspace root: {workspace_root}"));
@@ -1212,10 +1256,12 @@ async fn run_loop_inner<'a>(
     let mut auto_compact_state = autocompact::AutoCompactState::default();
 
     let mut hit_round_limit = false;
-    let initial_git_diff =
-        capture_git_diff_by_file_async(context.workspace.root().to_path_buf()).await;
+    // Lazily captured before the first `run_command` in the turn so pure
+    // read/edit/graph turns pay zero git subprocess startup latency.
+    let mut initial_git_diff: Option<std::collections::BTreeMap<String, String>> = None;
     let mut last_tool_sig: Option<String> = None;
     let mut repeat_tool_count: usize = 0;
+    let mut consecutive_error_rounds: usize = 0;
 
     for round in 0..max_rounds {
         // The user asked to stop: stop before doing any more work.
@@ -1489,163 +1535,241 @@ async fn run_loop_inner<'a>(
             "tool_calls": assistant_tool_calls,
         }));
 
-        for (index, call) in round_tool_calls.iter().enumerate() {
-            // The user asked to stop: do not run any more tools.
+        let mut round_ran_shell_command = false;
+        let mut round_had_recoverable_error = false;
+        let mut cursor = 0usize;
+        while cursor < round_tool_calls.len() {
             if is_cancelled(context.cancelled) {
                 break;
             }
 
-            let call_id = call_ids[index].clone();
+            let mut batch_end = cursor;
+            while batch_end < round_tool_calls.len()
+                && is_parallel_safe_tool(&round_tool_calls[batch_end].name)
+            {
+                batch_end += 1;
+            }
 
-            let outcome = if call.name == "manage_context" {
-                let started = std::time::Instant::now();
-                let running_trace = ToolExecutionTrace {
-                    id: call_id.clone(),
-                    name: call.name.clone(),
-                    arguments: call.arguments.clone(),
-                    summary: tools::summarize_tool_call(&call.name, &call.arguments),
-                    status: "running".into(),
-                    result: None,
-                    error: None,
-                    duration_ms: None,
-                };
-                let _ = context.on_event.send(AgentEvent::ToolCall {
-                    call: running_trace,
-                });
-                match context::apply_manage_context(
-                    &call.arguments,
-                    &mut conversation,
-                    &mut context_pins,
-                ) {
-                    Ok((content_for_model, ui_result)) => Ok(ToolOutcome {
-                        outcome: tools::ToolOutcome {
-                            content_for_model,
-                            ui_result,
-                        },
-                        duration_ms: started.elapsed().as_millis() as u64,
-                        undo: None,
-                        images: Vec::new(),
-                    }),
-                    Err(message) => Err(ToolFailure {
-                        message,
-                        status: "failed".into(),
-                        duration_ms: started.elapsed().as_millis() as u64,
-                    }),
-                }
-            } else {
-                run_tool_call(context, call, &call_id).await
-            };
+            let batch_outcomes: Vec<(usize, Result<ToolOutcome, ToolFailure>)> =
+                if batch_end > cursor + 1 {
+                    let indices: Vec<usize> = (cursor..batch_end).collect();
+                    let futs: Vec<
+                        std::pin::Pin<
+                            Box<
+                                dyn std::future::Future<
+                                        Output = (usize, Result<ToolOutcome, ToolFailure>),
+                                    > + Send
+                                    + '_,
+                            >,
+                        >,
+                    > = indices
+                        .into_iter()
+                        .map(|idx| {
+                            let call = &round_tool_calls[idx];
+                            let call_id = call_ids[idx].clone();
+                            Box::pin(async move {
+                                let res = run_tool_call(context, call, &call_id).await;
+                                (idx, res)
+                            }) as _
+                        })
+                        .collect();
+                    cursor = batch_end;
+                    join_all_boxed(futs).await
+                } else {
+                    let index = cursor;
+                    cursor += 1;
+                    let call = &round_tool_calls[index];
+                    let call_id = call_ids[index].clone();
 
-            let canonical_name = tools::canonical_tool_name(&call.name);
-            let trace = match &outcome {
-                Ok(outcome) => {
-                    let mut arguments = call.arguments.clone();
-                    if let (Some(undo), Some(obj)) = (&outcome.undo, arguments.as_object_mut()) {
-                        obj.insert("_undo".to_string(), undo.clone());
+                    if call.name == "run_command" && initial_git_diff.is_none() {
+                        initial_git_diff = Some(
+                            capture_git_diff_by_file_async(context.workspace.root().to_path_buf())
+                                .await,
+                        );
                     }
-                    ToolExecutionTrace {
+
+                    let outcome = if call.name == "manage_context" {
+                        let started = std::time::Instant::now();
+                        let running_trace = ToolExecutionTrace {
+                            id: call_id.clone(),
+                            name: call.name.clone(),
+                            arguments: call.arguments.clone(),
+                            summary: tools::summarize_tool_call(&call.name, &call.arguments),
+                            status: "running".into(),
+                            result: None,
+                            error: None,
+                            duration_ms: None,
+                        };
+                        let _ = context.on_event.send(AgentEvent::ToolCall {
+                            call: running_trace,
+                        });
+                        match context::apply_manage_context(
+                            &call.arguments,
+                            &mut conversation,
+                            &mut context_pins,
+                        ) {
+                            Ok((content_for_model, ui_result)) => Ok(ToolOutcome {
+                                outcome: tools::ToolOutcome {
+                                    content_for_model,
+                                    ui_result,
+                                },
+                                duration_ms: started.elapsed().as_millis() as u64,
+                                undo: None,
+                                lanes: None,
+                                images: Vec::new(),
+                            }),
+                            Err(message) => Err(ToolFailure {
+                                message,
+                                status: "failed".into(),
+                                duration_ms: started.elapsed().as_millis() as u64,
+                            }),
+                        }
+                    } else {
+                        run_tool_call(context, call, &call_id).await
+                    };
+                    vec![(index, outcome)]
+                };
+
+            for (index, outcome) in batch_outcomes {
+                let call = &round_tool_calls[index];
+                let call_id = call_ids[index].clone();
+                let canonical_name = tools::canonical_tool_name(&call.name);
+                let trace = match &outcome {
+                    Ok(outcome) => {
+                        let mut arguments = call.arguments.clone();
+                        if let Some(obj) = arguments.as_object_mut() {
+                            if let Some(undo) = &outcome.undo {
+                                obj.insert("_undo".to_string(), undo.clone());
+                            }
+                            if let Some(lanes) = &outcome.lanes {
+                                obj.insert("_lanes".to_string(), lanes.clone());
+                            }
+                        }
+                        ToolExecutionTrace {
+                            id: call_id.clone(),
+                            name: canonical_name.to_string(),
+                            arguments,
+                            summary: tools::summarize_tool_call(canonical_name, &call.arguments),
+                            status: "completed".into(),
+                            result: Some(outcome.outcome.ui_result.clone()),
+                            error: None,
+                            duration_ms: Some(outcome.duration_ms),
+                        }
+                    }
+                    Err(error) => ToolExecutionTrace {
                         id: call_id.clone(),
                         name: canonical_name.to_string(),
-                        arguments,
+                        arguments: call.arguments.clone(),
                         summary: tools::summarize_tool_call(canonical_name, &call.arguments),
-                        status: "completed".into(),
-                        result: Some(outcome.outcome.ui_result.clone()),
-                        error: None,
-                        duration_ms: Some(outcome.duration_ms),
+                        status: error.status.clone(),
+                        result: None,
+                        error: Some(error.message.clone()),
+                        duration_ms: Some(error.duration_ms),
+                    },
+                };
+
+                let _ = context.on_event.send(AgentEvent::ToolResult {
+                    call: trace.clone(),
+                });
+                loop_state.tool_calls.push(trace);
+
+                if call.name == "run_command" && outcome.is_ok() {
+                    round_ran_shell_command = true;
+                }
+
+                let mut tool_content = match &outcome {
+                    Ok(outcome) => outcome.outcome.content_for_model.clone(),
+                    Err(error) => {
+                        let is_policy_or_user_block =
+                            matches!(error.status.as_str(), "rejected" | "blocked");
+                        if is_policy_or_user_block {
+                            json!({ "error": error.message }).to_string()
+                        } else {
+                            round_had_recoverable_error = true;
+                            json!({
+                                "error": error.message,
+                                "hint": "Diagnose why this failed and try an alternative approach, tool, or arguments rather than repeating the same call."
+                            })
+                            .to_string()
+                        }
+                    }
+                };
+
+                let is_last_tool_in_round = index + 1 == round_tool_calls.len();
+                if is_last_tool_in_round {
+                    let post_round_meter =
+                        turn_meter.snapshot(round, &conversation, loop_state.tool_calls.len());
+                    let _ = context.on_event.send(AgentEvent::MeterUpdate {
+                        meter: post_round_meter.clone(),
+                    });
+                    tool_content.push_str("\n\n");
+                    tool_content.push_str(&post_round_meter.format_for_model());
+
+                    if let Some(pool) = context.pool
+                        && let Ok(todos) = crate::db::list_todos(pool, &context.session_id).await
+                        && !todos.is_empty()
+                    {
+                        let done = todos
+                            .iter()
+                            .filter(|t| t.status == "done" || t.status == "skipped")
+                            .count();
+                        let current = todos
+                            .iter()
+                            .find(|t| t.status == "in_progress")
+                            .or_else(|| todos.iter().find(|t| t.status == "pending"))
+                            .map(|t| t.title.as_str())
+                            .unwrap_or("none left");
+                        tool_content.push_str(&format!(
+                            "\n[TODOS] {done}/{} done — current: {current}. \
+                             Mark finished steps with todo_update.",
+                            todos.len()
+                        ));
                     }
                 }
-                Err(error) => ToolExecutionTrace {
-                    id: call_id.clone(),
-                    name: canonical_name.to_string(),
-                    arguments: call.arguments.clone(),
-                    summary: tools::summarize_tool_call(canonical_name, &call.arguments),
-                    status: error.status.clone(),
-                    result: None,
-                    error: Some(error.message.clone()),
-                    duration_ms: Some(error.duration_ms),
-                },
-            };
 
-            let _ = context.on_event.send(AgentEvent::ToolResult {
-                call: trace.clone(),
-            });
-            loop_state.tool_calls.push(trace);
+                let tool_images: &[String] = match &outcome {
+                    Ok(outcome) => &outcome.images,
+                    Err(_) => &[],
+                };
 
-            if call.name == "run_command" && outcome.is_ok() {
-                sync_shell_file_diffs(context, &initial_git_diff, loop_state).await;
-            }
+                if !tool_images.is_empty() && !capabilities.supports_vision {
+                    tool_content.push_str(
+                        "\n\nThis model cannot view images, so the image itself was not attached. \
+                         Use the path, width, and height above if they help.",
+                    );
+                }
 
-            let mut tool_content = match &outcome {
-                Ok(outcome) => outcome.outcome.content_for_model.clone(),
-                Err(error) => json!({ "error": error.message }).to_string(),
-            };
+                conversation.push(crate::providers::tool_result_message(
+                    &call_id,
+                    &call.name,
+                    &tool_content,
+                ));
 
-            let is_last_tool_in_round = index + 1 == round_tool_calls.len();
-            if is_last_tool_in_round {
-                let post_round_meter =
-                    turn_meter.snapshot(round, &conversation, loop_state.tool_calls.len());
-                let _ = context.on_event.send(AgentEvent::MeterUpdate {
-                    meter: post_round_meter.clone(),
-                });
-                tool_content.push_str("\n\n");
-                tool_content.push_str(&post_round_meter.format_for_model());
-
-                // Where the plan stands, alongside the meter. A model that has
-                // drifted into side quests gets pulled back to the list it
-                // wrote, and a model that finished a step gets told to mark it.
-                if let Some(pool) = context.pool
-                    && let Ok(todos) = crate::db::list_todos(pool, &context.session_id).await
-                    && !todos.is_empty()
-                {
-                    let done = todos
-                        .iter()
-                        .filter(|t| t.status == "done" || t.status == "skipped")
-                        .count();
-                    let current = todos
-                        .iter()
-                        .find(|t| t.status == "in_progress")
-                        .or_else(|| todos.iter().find(|t| t.status == "pending"))
-                        .map(|t| t.title.as_str())
-                        .unwrap_or("none left");
-                    tool_content.push_str(&format!(
-                        "\n[TODOS] {done}/{} done — current: {current}. \
-                         Mark finished steps with todo_update.",
-                        todos.len()
-                    ));
+                if !tool_images.is_empty() && capabilities.supports_vision {
+                    conversation.push(json!({
+                        "role": "user",
+                        "content": "Here is the image the tool just read.",
+                        "images": tool_images,
+                    }));
                 }
             }
+        }
 
-            // An image cannot ride on a tool result — OpenAI requires tool
-            // message content to be a string, and both translators drop
-            // `images` on a tool role — so it goes out as a user message of
-            // its own, immediately after the result it belongs to.
-            let tool_images: &[String] = match &outcome {
-                Ok(outcome) => &outcome.images,
-                Err(_) => &[],
-            };
+        if round_ran_shell_command && let Some(ref base_diff) = initial_git_diff {
+            sync_shell_file_diffs(context, base_diff, loop_state).await;
+        }
 
-            if !tool_images.is_empty() && !capabilities.supports_vision {
-                // A text-only model gets the dimensions and nothing else.
-                // Saying so plainly beats letting it guess at the contents.
-                tool_content.push_str(
-                    "\n\nThis model cannot view images, so the image itself was not attached. \
-                     Use the path, width, and height above if they help.",
-                );
-            }
-
-            conversation.push(crate::providers::tool_result_message(
-                &call_id,
-                &call.name,
-                &tool_content,
-            ));
-
-            if !tool_images.is_empty() && capabilities.supports_vision {
+        if round_had_recoverable_error {
+            consecutive_error_rounds += 1;
+            if consecutive_error_rounds >= 2 {
                 conversation.push(json!({
-                    "role": "user",
-                    "content": "Here is the image the tool just read.",
-                    "images": tool_images,
+                    "role": "system",
+                    "content": "Multiple consecutive tool calls have failed. Step back, examine the root cause of the errors, and switch to a different tool or strategy instead of retrying the same failing path."
                 }));
+                consecutive_error_rounds = 0;
             }
+        } else {
+            consecutive_error_rounds = 0;
         }
 
         // The post-round compaction. A round that dumped a large file can
@@ -1666,12 +1790,13 @@ async fn run_loop_inner<'a>(
         .await;
     }
 
-    if loop_state
-        .tool_calls
-        .iter()
-        .any(|t| t.name == "run_command")
+    if let Some(ref base_diff) = initial_git_diff
+        && loop_state
+            .tool_calls
+            .iter()
+            .any(|t| t.name == "run_command")
     {
-        sync_shell_file_diffs(context, &initial_git_diff, loop_state).await;
+        sync_shell_file_diffs(context, base_diff, loop_state).await;
     }
 
     if hit_round_limit && !is_cancelled(context.cancelled) {
@@ -1683,6 +1808,58 @@ async fn run_loop_inner<'a>(
     }
 
     Ok(())
+}
+
+fn is_parallel_safe_tool(name: &str) -> bool {
+    matches!(
+        tools::canonical_tool_name(name),
+        "read_file"
+            | "list_dir"
+            | "search_code"
+            | "search_workspace"
+            | "find_symbol"
+            | "get_callers"
+            | "get_callees"
+            | "explain_symbol"
+            | "query_graph"
+            | "find_path"
+            | "read_skill"
+            | "web_search"
+            | "fetch_url"
+            | "calculate_math"
+            | "convert_units"
+            | "get_current_datetime"
+            | "todo_list"
+            | "delegate"
+    )
+}
+
+async fn join_all_boxed<'a, T>(
+    mut futs: Vec<std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>>,
+) -> Vec<T> {
+    let mut results: Vec<Option<T>> = (0..futs.len()).map(|_| None).collect();
+    std::future::poll_fn(|cx| {
+        let mut all_done = true;
+        for (idx, fut) in futs.iter_mut().enumerate() {
+            if results[idx].is_some() {
+                continue;
+            }
+            match fut.as_mut().poll(cx) {
+                std::task::Poll::Ready(val) => results[idx] = Some(val),
+                std::task::Poll::Pending => all_done = false,
+            }
+        }
+        if all_done {
+            std::task::Poll::Ready(())
+        } else {
+            std::task::Poll::Pending
+        }
+    })
+    .await;
+    results
+        .into_iter()
+        .map(|opt| opt.expect("all futures completed"))
+        .collect()
 }
 
 fn is_transient_provider_error(err: &str) -> bool {
@@ -1944,6 +2121,7 @@ async fn run_tool_call(
     // neither provider accepts an image there — so the caller turns them into
     // a user message of their own.
     let mut images: Vec<String> = Vec::new();
+    let mut lanes_snapshot: Option<Value> = None;
 
     let outcome = if let Some(reason) = refusal.as_deref() {
         Err(reason.to_string())
@@ -2028,9 +2206,21 @@ async fn run_tool_call(
                 Err(message) => Err(message),
             }
         } else if canonical_name == "delegate" {
-            run_delegate(context, &call.arguments).await
+            match run_delegate(context, call_id, &call.arguments).await {
+                Ok((outcome, lanes)) => {
+                    lanes_snapshot = lanes;
+                    Ok(outcome)
+                }
+                Err(e) => Err(e),
+            }
         } else if canonical_name == "probe_approaches" {
-            run_probe_approaches(context, &call.arguments).await
+            match run_probe_approaches(context, call_id, &call.arguments).await {
+                Ok((outcome, lanes)) => {
+                    lanes_snapshot = lanes;
+                    Ok(outcome)
+                }
+                Err(e) => Err(e),
+            }
         } else if canonical_name == "search_workspace" {
             match context.pool {
                 Some(pool) => {
@@ -2075,6 +2265,7 @@ async fn run_tool_call(
             outcome,
             duration_ms,
             undo: undo_snapshot,
+            lanes: lanes_snapshot,
             images,
         }),
         Err(message) => {
@@ -2099,6 +2290,7 @@ struct ToolOutcome {
     outcome: tools::ToolOutcome,
     duration_ms: u64,
     undo: Option<Value>,
+    lanes: Option<Value>,
     /// Images the tool produced, as data URLs.
     ///
     /// Kept beside the text result rather than inside it because neither
@@ -2222,10 +2414,45 @@ async fn run_todo_tool(
             })
         }
         "todo_add" => {
+            if let Some(items) = arguments.get("items").and_then(|v| v.as_array()) {
+                if items.is_empty() {
+                    return Err("The 'items' array must not be empty.".to_string());
+                }
+                let mut created = Vec::with_capacity(items.len());
+                for entry in items {
+                    let title = entry
+                        .get("title")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| {
+                            "Each item in 'items' must have a non-empty 'title'.".to_string()
+                        })?;
+                    let description = entry.get("description").and_then(|v| v.as_str());
+                    let priority = entry.get("priority").and_then(|v| v.as_i64());
+                    let item = crate::db::create_todo(
+                        pool,
+                        session_id,
+                        &workspace_key,
+                        title,
+                        description,
+                        priority,
+                    )
+                    .await?;
+                    created.push(item);
+                }
+                let count = created.len();
+                return Ok(tools::ToolOutcome {
+                    content_for_model: serde_json::to_string_pretty(&created)
+                        .unwrap_or_else(|_| format!("Created {count} todo(s)")),
+                    ui_result: format!("Added {count} todo(s)"),
+                });
+            }
+
             let title = arguments
                 .get("title")
                 .and_then(|v| v.as_str())
-                .ok_or_else(|| "Missing required 'title' argument.".to_string())?;
+                .ok_or_else(|| "Missing required 'title' or 'items' argument.".to_string())?;
             let description = arguments.get("description").and_then(|v| v.as_str());
             let priority = arguments.get("priority").and_then(|v| v.as_i64());
             let item = crate::db::create_todo(
@@ -2264,10 +2491,49 @@ async fn run_todo_tool(
     }
 }
 
+fn make_subagent_progress_channel(
+    parent_channel: Channel<AgentEvent>,
+    parent_call_id: String,
+    lane_id: String,
+    label: String,
+    started: std::time::Instant,
+) -> Channel<AgentEvent> {
+    let steps = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    Channel::new(move |body| {
+        if let tauri::ipc::InvokeResponseBody::Json(raw) = body
+            && let Ok(parsed) = serde_json::from_str::<Value>(&raw)
+        {
+            let kind = parsed.get("kind").and_then(Value::as_str).unwrap_or("");
+            if kind == "toolCall" || kind == "toolResult" {
+                if kind == "toolResult" {
+                    steps.fetch_add(1, Ordering::Relaxed);
+                }
+                let tool_summary = parsed
+                    .pointer("/call/summary")
+                    .and_then(Value::as_str)
+                    .or_else(|| parsed.pointer("/call/name").and_then(Value::as_str))
+                    .map(str::to_string);
+                let _ = parent_channel.send(AgentEvent::SubagentProgress {
+                    parent_call_id: parent_call_id.clone(),
+                    lane_id: lane_id.clone(),
+                    label: label.clone(),
+                    status: "running".to_string(),
+                    current_tool: tool_summary,
+                    steps: steps.load(Ordering::Relaxed),
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                    preview: None,
+                });
+            }
+        }
+        Ok(())
+    })
+}
+
 async fn run_delegate(
     context: &LoopContext<'_>,
+    parent_call_id: &str,
     arguments: &Value,
-) -> Result<tools::ToolOutcome, String> {
+) -> Result<(tools::ToolOutcome, Option<Value>), String> {
     let agent_name = arguments
         .get("agent")
         .and_then(|value| value.as_str())
@@ -2290,12 +2556,22 @@ async fn run_delegate(
         ));
     };
 
-    // A subagent's tools are its own. A read-only agent cannot write, even
-    // though the main agent can.
-    let tool_definitions = tools_for_agent(definition);
+    let started = std::time::Instant::now();
+    let lane_id = format!("{parent_call_id}:{}", definition.name);
+    let label = definition.name.clone();
 
-    // The schemas above are only a suggestion — a model can ask for any tool
-    // by name. This is the real allowlist, enforced at dispatch.
+    let _ = context.on_event.send(AgentEvent::SubagentProgress {
+        parent_call_id: parent_call_id.to_string(),
+        lane_id: lane_id.clone(),
+        label: label.clone(),
+        status: "running".to_string(),
+        current_tool: Some("Starting specialist...".to_string()),
+        steps: 0,
+        elapsed_ms: 0,
+        preview: None,
+    });
+
+    let tool_definitions = tools_for_agent(definition);
     let tool_names: Vec<String> = tool_definitions
         .iter()
         .filter_map(|schema| schema["function"]["name"].as_str().map(str::to_string))
@@ -2318,9 +2594,13 @@ async fn run_delegate(
         }),
     ];
 
-    // The subagent's events go to a channel nobody reads, so the UI sees only
-    // the delegation and its result.
-    let discarded: Channel<AgentEvent> = Channel::new(|_| Ok(()));
+    let progress_channel = make_subagent_progress_channel(
+        context.on_event.clone(),
+        parent_call_id.to_string(),
+        lane_id.clone(),
+        label.clone(),
+        started,
+    );
     let mut sub_state = LoopState {
         content: String::new(),
         thinking: String::new(),
@@ -2332,48 +2612,46 @@ async fn run_delegate(
         workspace: context.workspace,
         graph: context.graph,
         model: context.model,
-        // The subagent talks to the same backend as its parent.
         provider: Arc::clone(&context.provider),
         thinking_policy: context.thinking_policy,
-        // A subagent inherits the parent's gate. It does not get a wider one:
-        // a deny rule that blocks the caller blocks the callee too, and the
-        // same approval mode applies.
         command_mode: context.command_mode,
         permissions: context.permissions,
-        // The dispatch allowlist. Without this, a model could ask for
-        // `write_file` by name even when the agent definition forbids it.
         allowed_tools: Some(&tool_names),
         agents: &[],
         skills: context.skills,
-        on_event: &discarded,
-        // The subagent's traffic is discarded, but its approval requests are
-        // not: the user has to see the card and answer it. Sending the
-        // request to the discarded channel would block the turn forever on a
-        // reply nobody could give.
+        on_event: &progress_channel,
         approval_channel: Some(context.on_event),
-        // A cancelled turn cancels its subagents too.
         cancelled: context.cancelled,
-        // The subagent's approvals belong to the same turn as the parent's, so
-        // cancelling the turn releases them too.
         request_id: context.request_id,
         session_id: context.session_id.clone(),
-        // Its own namespace for tool call ids. The subagent numbers its calls
-        // from zero just like the parent does, so without this the two would
-        // generate the same fallback id and overwrite each other's pending
-        // approval.
         agent_scope: format!("{}/{}", context.agent_scope, definition.name),
         auto_compact: context.auto_compact,
         pool: context.pool,
     };
 
-    run_loop(
+    let loop_res = run_loop(
         &sub_context,
         conversation,
         tool_definitions,
         definition.max_turns,
         &mut sub_state,
     )
-    .await?;
+    .await;
+
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    if let Err(err) = loop_res {
+        let _ = context.on_event.send(AgentEvent::SubagentProgress {
+            parent_call_id: parent_call_id.to_string(),
+            lane_id: lane_id.clone(),
+            label: label.clone(),
+            status: "failed".to_string(),
+            current_tool: None,
+            steps: sub_state.tool_calls.len(),
+            elapsed_ms,
+            preview: Some(err.clone()),
+        });
+        return Err(err);
+    }
 
     let report = sub_state.content.trim().to_string();
     let report = if report.is_empty() {
@@ -2385,6 +2663,27 @@ async fn run_delegate(
         report
     };
 
+    let preview: String = report.chars().take(240).collect();
+    let _ = context.on_event.send(AgentEvent::SubagentProgress {
+        parent_call_id: parent_call_id.to_string(),
+        lane_id: lane_id.clone(),
+        label: label.clone(),
+        status: "completed".to_string(),
+        current_tool: None,
+        steps: sub_state.tool_calls.len(),
+        elapsed_ms,
+        preview: Some(preview.clone()),
+    });
+
+    let lanes = json!([{
+        "laneId": lane_id,
+        "label": label,
+        "status": "completed",
+        "steps": sub_state.tool_calls.len(),
+        "elapsedMs": elapsed_ms,
+        "preview": preview,
+    }]);
+
     let model_content = json!({
         "agent": definition.name,
         "report": report,
@@ -2392,18 +2691,20 @@ async fn run_delegate(
     })
     .to_string();
 
-    Ok(tools::ToolOutcome {
-        ui_result: report.clone(),
-        content_for_model: model_content,
-    })
+    Ok((
+        tools::ToolOutcome {
+            ui_result: report,
+            content_for_model: model_content,
+        },
+        Some(lanes),
+    ))
 }
 
-/// Run Propose–Probe–Compose (Harness² task-level recursion): execute 2–3
-/// isolated read-only subagent probes and return a contrastive comparison.
 async fn run_probe_approaches(
     context: &LoopContext<'_>,
+    parent_call_id: &str,
     arguments: &Value,
-) -> Result<tools::ToolOutcome, String> {
+) -> Result<(tools::ToolOutcome, Option<Value>), String> {
     let req = probe::parse_probe_request(arguments)?;
 
     let tool_definitions: Vec<Value> = tools::tool_definitions()
@@ -2420,99 +2721,172 @@ async fn run_probe_approaches(
         .filter_map(|schema| schema["function"]["name"].as_str().map(str::to_string))
         .collect();
 
-    let mut reports = Vec::with_capacity(req.approaches.len());
+    let probe_futs: Vec<
+        std::pin::Pin<
+            Box<dyn std::future::Future<Output = (probe::ProbeReport, Value)> + Send + '_>,
+        >,
+    > = req
+        .approaches
+        .iter()
+        .enumerate()
+        .map(|(index, approach)| {
+            let tool_definitions = tool_definitions.clone();
+            let tool_names = tool_names.clone();
+            let task = req.task.clone();
+            let verification_hint = req.verification_hint.clone();
+            let approach = approach.clone();
+            let parent_call_id = parent_call_id.to_string();
 
-    for (index, approach) in req.approaches.iter().enumerate() {
-        if is_cancelled(context.cancelled) {
-            break;
-        }
+            Box::pin(async move {
+                let started = std::time::Instant::now();
+                let lane_id = format!("{parent_call_id}:probe-{}", index + 1);
+                let short_approach: String = approach.chars().take(72).collect();
+                let label = format!("Approach {}: {short_approach}", index + 1);
 
-        let started = std::time::Instant::now();
-        let hint_line = req
-            .verification_hint
-            .as_deref()
-            .map(|h| format!("\nVerification / risk criteria: {h}"))
-            .unwrap_or_default();
+                let _ = context.on_event.send(AgentEvent::SubagentProgress {
+                    parent_call_id: parent_call_id.clone(),
+                    lane_id: lane_id.clone(),
+                    label: label.clone(),
+                    status: "running".to_string(),
+                    current_tool: Some("Inspecting codebase...".to_string()),
+                    steps: 0,
+                    elapsed_ms: 0,
+                    preview: None,
+                });
 
-        let system_prompt = format!(
-            "You are Probe {} in ORBIT's Propose–Probe–Compose loop.\n\
-             Inspect the codebase read-only to evaluate this candidate approach. Report:\n\
-             1. Exact files and symbols affected (with paths and line numbers)\n\
-             2. Concrete implementation steps\n\
-             3. Edge cases, risks, and blast radius\n\
-             Be concise, factual, and grounded in the code.",
-            index + 1
-        );
+                let hint_line = verification_hint
+                    .as_deref()
+                    .map(|h| format!("\nVerification / risk criteria: {h}"))
+                    .unwrap_or_default();
 
-        let conversation = vec![
-            json!({ "role": "system", "content": system_prompt }),
-            json!({
-                "role": "user",
-                "content": format!(
-                    "Task: {}\n\nCandidate approach to evaluate:\n{}{}\n\nInvestigate and report.",
-                    req.task, approach, hint_line
-                ),
-            }),
-        ];
+                let system_prompt = format!(
+                    "You are Probe {} in ORBIT's Propose–Probe–Compose loop.\n\
+                     Inspect the codebase read-only to evaluate this candidate approach. Report:\n\
+                     1. Exact files and symbols affected (with paths and line numbers)\n\
+                     2. Concrete implementation steps\n\
+                     3. Edge cases, risks, and blast radius\n\
+                     Be concise, factual, and grounded in the code.",
+                    index + 1
+                );
 
-        let discarded: Channel<AgentEvent> = Channel::new(|_| Ok(()));
-        let mut sub_state = LoopState {
-            content: String::new(),
-            thinking: String::new(),
-            tool_calls: Vec::new(),
-        };
+                let conversation = vec![
+                    json!({ "role": "system", "content": system_prompt }),
+                    json!({
+                        "role": "user",
+                        "content": format!(
+                            "Task: {task}\n\nCandidate approach to evaluate:\n{approach}{hint_line}\n\nInvestigate and report."
+                        ),
+                    }),
+                ];
 
-        let sub_context = LoopContext {
-            state: context.state,
-            workspace: context.workspace,
-            graph: context.graph,
-            model: context.model,
-            provider: Arc::clone(&context.provider),
-            command_mode: context.command_mode,
-            permissions: context.permissions,
-            agents: context.agents,
-            skills: context.skills,
-            on_event: &discarded,
-            allowed_tools: Some(&tool_names),
-            approval_channel: Some(context.approvals()),
-            cancelled: context.cancelled,
-            request_id: context.request_id,
-            session_id: context.session_id.clone(),
-            // A probe is one of several parallel explorations. It has to be
-            // cheap: it is looking for one answer, not reasoning about the
-            // whole problem.
-            thinking_policy: thinking::ThinkingPolicy::Fixed {
-                level: thinking::ThinkingLevel::Off,
-            },
-            agent_scope: format!("{}/probe-{}", context.agent_scope, index + 1),
-            auto_compact: context.auto_compact,
-            pool: context.pool,
-        };
+                let progress_channel = make_subagent_progress_channel(
+                    context.on_event.clone(),
+                    parent_call_id.clone(),
+                    lane_id.clone(),
+                    label.clone(),
+                    started,
+                );
+                let mut sub_state = LoopState {
+                    content: String::new(),
+                    thinking: String::new(),
+                    tool_calls: Vec::new(),
+                };
 
-        let outcome = run_loop(
-            &sub_context,
-            conversation,
-            tool_definitions.clone(),
-            probe::PROBE_MAX_ROUNDS,
-            &mut sub_state,
-        )
-        .await;
+                let sub_context = LoopContext {
+                    state: context.state,
+                    workspace: context.workspace,
+                    graph: context.graph,
+                    model: context.model,
+                    provider: Arc::clone(&context.provider),
+                    command_mode: context.command_mode,
+                    permissions: context.permissions,
+                    agents: context.agents,
+                    skills: context.skills,
+                    on_event: &progress_channel,
+                    allowed_tools: Some(&tool_names),
+                    approval_channel: Some(context.approvals()),
+                    cancelled: context.cancelled,
+                    request_id: context.request_id,
+                    session_id: context.session_id.clone(),
+                    thinking_policy: thinking::ThinkingPolicy::Fixed {
+                        level: thinking::ThinkingLevel::Off,
+                    },
+                    agent_scope: format!("{}/probe-{}", context.agent_scope, index + 1),
+                    auto_compact: context.auto_compact,
+                    pool: context.pool,
+                };
 
-        reports.push(probe::ProbeReport {
-            index,
-            approach: approach.clone(),
-            findings: sub_state.content,
-            tool_calls: sub_state.tool_calls.len(),
-            elapsed_ms: started.elapsed().as_millis() as u64,
-            error: outcome.err(),
-        });
+                let outcome = run_loop(
+                    &sub_context,
+                    conversation,
+                    tool_definitions,
+                    probe::PROBE_MAX_ROUNDS,
+                    &mut sub_state,
+                )
+                .await;
+
+                let elapsed_ms = started.elapsed().as_millis() as u64;
+                let err_opt = outcome.err();
+                let status = if err_opt.is_some() {
+                    "failed"
+                } else {
+                    "completed"
+                };
+                let preview: String = match &err_opt {
+                    Some(err) => err.chars().take(240).collect(),
+                    None => sub_state.content.trim().chars().take(240).collect(),
+                };
+
+                let _ = context.on_event.send(AgentEvent::SubagentProgress {
+                    parent_call_id,
+                    lane_id: lane_id.clone(),
+                    label: label.clone(),
+                    status: status.to_string(),
+                    current_tool: None,
+                    steps: sub_state.tool_calls.len(),
+                    elapsed_ms,
+                    preview: Some(preview.clone()),
+                });
+
+                let lane_json = json!({
+                    "laneId": lane_id,
+                    "label": label,
+                    "status": status,
+                    "steps": sub_state.tool_calls.len(),
+                    "elapsedMs": elapsed_ms,
+                    "preview": preview,
+                });
+
+                let report = probe::ProbeReport {
+                    index,
+                    approach,
+                    findings: sub_state.content,
+                    tool_calls: sub_state.tool_calls.len(),
+                    elapsed_ms,
+                    error: err_opt,
+                };
+
+                (report, lane_json)
+            }) as _
+        })
+        .collect();
+
+    let results = join_all_boxed(probe_futs).await;
+    let mut reports = Vec::with_capacity(results.len());
+    let mut lanes = Vec::with_capacity(results.len());
+    for (report, lane) in results {
+        reports.push(report);
+        lanes.push(lane);
     }
 
     let (content_for_model, ui_result) = probe::format_contrastive_report(&req.task, &reports);
-    Ok(tools::ToolOutcome {
-        content_for_model,
-        ui_result,
-    })
+    Ok((
+        tools::ToolOutcome {
+            content_for_model,
+            ui_result,
+        },
+        Some(Value::Array(lanes)),
+    ))
 }
 
 #[cfg(test)]
@@ -3129,5 +3503,51 @@ mod tests {
         assert!(!needs_round_separator("Done.\n", "Let's do"));
         assert!(!needs_round_separator("Done.", " Let's do"));
         assert!(!needs_round_separator("Done.", "\nLet's do"));
+    }
+
+    #[test]
+    fn hybrid_profile_retains_file_and_search_tools() {
+        let filtered = HarnessProfile::Hybrid.filter_tools(tools::tool_definitions());
+        let names: Vec<&str> = filtered
+            .iter()
+            .filter_map(|t| t.pointer("/function/name").and_then(Value::as_str))
+            .collect();
+        for required in [
+            "read_file",
+            "edit_file",
+            "write_file",
+            "list_dir",
+            "search_code",
+            "run_command",
+            "find_symbol",
+            "read_skill",
+        ] {
+            assert!(
+                names.contains(&required),
+                "Hybrid profile missing expected tool '{required}'"
+            );
+        }
+    }
+
+    #[test]
+    fn parallel_safe_tool_classification_separates_reads_from_mutations() {
+        assert!(is_parallel_safe_tool("read_file"));
+        assert!(is_parallel_safe_tool("search_code"));
+        assert!(is_parallel_safe_tool("find_symbol"));
+        assert!(is_parallel_safe_tool("read_skill"));
+        assert!(is_parallel_safe_tool("delegate"));
+
+        assert!(!is_parallel_safe_tool("edit_file"));
+        assert!(!is_parallel_safe_tool("write_file"));
+        assert!(!is_parallel_safe_tool("run_command"));
+        assert!(!is_parallel_safe_tool("manage_context"));
+        assert!(!is_parallel_safe_tool("todo_add"));
+    }
+
+    #[test]
+    fn system_prompt_includes_error_recovery_guidance() {
+        let prompt = build_system_prompt("/tmp/project", None, None, &[]);
+        assert!(prompt.contains("Error recovery:"));
+        assert!(prompt.contains("alternative"));
     }
 }

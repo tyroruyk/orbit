@@ -18,6 +18,8 @@ import {
   GitBranch,
   Globe,
   Image as ImageIcon,
+  Layers,
+  Loader2,
   Play,
   RotateCcw,
 } from "lucide-react";
@@ -34,7 +36,11 @@ import {
   type FileEditSummary,
 } from "../../lib/diff";
 import { formatModelLabel, formatModelTitle } from "../../lib/modelLabel";
-import type { ChatMessage, ToolExecutionTrace } from "../../lib/types";
+import type {
+  ChatMessage,
+  SubagentLane,
+  ToolExecutionTrace,
+} from "../../lib/types";
 
 type ParsedUserFile = { name: string; stem: string; ext: string; truncated: boolean };
 
@@ -510,6 +516,136 @@ type MessageItemProps = {
   sessionModel?: string | null;
 };
 
+function extractSubagentLanes(trace: ToolExecutionTrace): SubagentLane[] {
+  const raw = trace.arguments?._lanes;
+  if (!Array.isArray(raw)) return [];
+  return raw.filter(
+    (item): item is SubagentLane =>
+      Boolean(item) &&
+      typeof item === "object" &&
+      typeof (item as SubagentLane).laneId === "string" &&
+      typeof (item as SubagentLane).label === "string"
+  );
+}
+
+function MultiAgentLaneCard({ trace }: { trace: ToolExecutionTrace }) {
+  const isProbe = trace.name === "probe_approaches";
+  const lanes = extractSubagentLanes(trace);
+  const isRunning = trace.status === "running";
+  const [expanded, setExpanded] = useState(false);
+
+  const completedCount = lanes.filter((l) => l.status === "completed").length;
+  const headerTitle = isProbe
+    ? "Parallel Strategy Probe"
+    : `Specialist · ${String(trace.arguments?.agent ?? "subagent")}`;
+  const badgeText = isProbe
+    ? lanes.length > 0
+      ? isRunning
+        ? `${completedCount}/${lanes.length} lanes done`
+        : `${lanes.length} approaches compared`
+      : "Running probes"
+    : isRunning
+    ? "Exploring"
+    : `${lanes[0]?.steps ?? 0} steps`;
+
+  return (
+    <div
+      className={`multi-agent-card ${isProbe ? "is-probe" : "is-delegate"} ${
+        isRunning ? "is-running" : ""
+      }`}
+    >
+      <div className="multi-agent-head">
+        <div className="multi-agent-title-row">
+          <span className="multi-agent-icon" aria-hidden="true">
+            {isRunning ? (
+              <Loader2 size={13} className="spin" />
+            ) : (
+              <Layers size={13} />
+            )}
+          </span>
+          <span className="multi-agent-title">{headerTitle}</span>
+          <span className="multi-agent-badge">{badgeText}</span>
+        </div>
+        <div className="multi-agent-head-right">
+          {trace.durationMs != null && !isRunning && (
+            <span className="multi-agent-duration">
+              {(trace.durationMs / 1000).toFixed(1)}s
+            </span>
+          )}
+          {trace.result && !isRunning && (
+            <button
+              type="button"
+              className="multi-agent-toggle"
+              onClick={() => setExpanded((v) => !v)}
+            >
+              {expanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+              <span>{expanded ? "Hide report" : "Full report"}</span>
+            </button>
+          )}
+        </div>
+      </div>
+
+      {lanes.length > 0 && (
+        <div className={`multi-agent-lanes ${lanes.length > 1 ? "is-grid" : ""}`}>
+          {lanes.map((lane) => {
+            const laneRunning = lane.status === "running";
+            const laneFailed = lane.status === "failed";
+            return (
+              <div
+                key={lane.laneId}
+                className={`multi-agent-lane is-${lane.status}`}
+              >
+                <div className="multi-agent-lane-top">
+                  <span className="multi-agent-lane-status" aria-hidden="true">
+                    {laneRunning ? (
+                      <Loader2 size={11} className="spin" />
+                    ) : laneFailed ? (
+                      <AlertCircle size={11} />
+                    ) : (
+                      <Check size={11} />
+                    )}
+                  </span>
+                  <span className="multi-agent-lane-label" title={lane.label}>
+                    {lane.label}
+                  </span>
+                </div>
+                <div className="multi-agent-lane-meta">
+                  {laneRunning && lane.currentTool ? (
+                    <span className="multi-agent-lane-tool" title={lane.currentTool}>
+                      {lane.currentTool}
+                    </span>
+                  ) : (
+                    <span className="multi-agent-lane-stats">
+                      {lane.steps} {lane.steps === 1 ? "tool" : "tools"} ·{" "}
+                      {(lane.elapsedMs / 1000).toFixed(1)}s
+                    </span>
+                  )}
+                </div>
+                {!laneRunning && lane.preview && (
+                  <p className="multi-agent-lane-preview">{lane.preview}</p>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      {trace.error && (
+        <div className="multi-agent-error">
+          <AlertCircle size={12} />
+          <span>{trace.error}</span>
+        </div>
+      )}
+
+      {expanded && trace.result && (
+        <div className="multi-agent-report">
+          <MarkdownBody content={trace.result} />
+        </div>
+      )}
+    </div>
+  );
+}
+
 function toolActivityLabel(trace: ToolExecutionTrace): string {
   switch (trace.name) {
     case "edit_file":
@@ -537,6 +673,8 @@ function toolActivityLabel(trace: ToolExecutionTrace): string {
       return "Inspecting code...";
     case "delegate":
       return "Running subagent...";
+    case "probe_approaches":
+      return "Probing parallel strategies...";
     case "todo_add":
     case "todo_update":
     case "todo_list":
@@ -766,9 +904,13 @@ const MessageItem = memo(function MessageItem({
 
       {visibleToolCalls.length > 0 && (
         <div className="tool-calls-stack">
-          {visibleToolCalls.map((trace) => (
-            <ToolCallCard key={trace.id} trace={trace} />
-          ))}
+          {visibleToolCalls.map((trace) =>
+            trace.name === "probe_approaches" || trace.name === "delegate" ? (
+              <MultiAgentLaneCard key={trace.id} trace={trace} />
+            ) : (
+              <ToolCallCard key={trace.id} trace={trace} />
+            )
+          )}
         </div>
       )}
 

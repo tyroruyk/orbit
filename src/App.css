@@ -6250,3 +6250,268 @@ kbd {
 .settings-update-release-row {
   margin-top: 8px;
 }
+
+/* -------------------------------------------------------------------------- */
+/* Multi-Agent & Parallel Strategy Probe Lane Cards                           */
+/* -------------------------------------------------------------------------- */
+
+.multi-agent-card {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg-1);
+  overflow: hidden;
+  transition: border-color var(--dur-base) var(--ease-out);
+}
+
+.multi-agent-card.is-running {
+  border-color: var(--accent-border);
+  box-shadow: 0 0 0 1px var(--accent-soft);
+}
+
+.multi-agent-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 12px;
+  background: var(--bg-2);
+  border-bottom: 1px solid var(--border);
+}
+
+.multi-agent-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.multi-agent-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  flex-shrink: 0;
+}
+
+.multi-agent-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-0);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.multi-agent-badge {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--accent);
+  background: var(--accent-soft);
+  border: 1px solid var(--accent-border);
+  border-radius: 999px;
+  padding: 1px 8px;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.multi-agent-head-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.multi-agent-duration {
+  font-size: 11.5px;
+  color: var(--text-2);
+  font-variant-numeric: tabular-nums;
+}
+
+.multi-agent-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-1);
+  font-size: 11.5px;
+  cursor: pointer;
+  transition: color var(--dur-fast) var(--ease-out), background var(--dur-fast) var(--ease-out), border-color var(--dur-fast) var(--ease-out);
+}
+
+.multi-agent-toggle:hover {
+  color: var(--text-0);
+  background: var(--bg-hover);
+  border-color: var(--border-strong);
+}
+
+.multi-agent-lanes {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 8px;
+  padding: 10px 12px;
+}
+
+.multi-agent-lanes.is-grid {
+  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+}
+
+.multi-agent-lane {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 9px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-0);
+  min-width: 0;
+  transition: border-color var(--dur-base) var(--ease-out);
+}
+
+.multi-agent-lane.is-running {
+  border-color: var(--accent-border);
+}
+
+.multi-agent-lane.is-completed .multi-agent-lane-status {
+  color: var(--green);
+}
+
+.multi-agent-lane.is-failed .multi-agent-lane-status {
+  color: var(--red);
+}
+
+.multi-agent-lane.is-running .multi-agent-lane-status {
+  color: var(--accent);
+}
+
+.multi-agent-lane-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.multi-agent-lane-status {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+}
+
+.multi-agent-lane-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-0);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.multi-agent-lane-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--text-2);
+  font-variant-numeric: tabular-nums;
+}
+
+.multi-agent-lane-tool {
+  color: var(--text-1);
+  background: var(--bg-2);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 1px 6px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 100%;
+}
+
+.multi-agent-lane-preview {
+  margin: 2px 0 0;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--text-1);
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.multi-agent-error {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 12px;
+  font-size: 12px;
+  color: var(--red);
+  border-top: 1px solid var(--border);
+}
+
+.multi-agent-report {
+  padding: 12px 14px;
+  border-top: 1px solid var(--border);
+  background: var(--bg-0);
+  font-size: 13px;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Readiness Status Strip                                                     */
+/* -------------------------------------------------------------------------- */
+
+.console-empty-ready {
+  max-width: 720px;
+  margin-left: auto;
+  margin-right: auto;
+}
+
+.readiness-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  margin-top: 14px;
+}
+
+.readiness-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 4px 11px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--bg-1);
+  color: var(--text-1);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.readiness-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  flex-shrink: 0;
+}
+
+.readiness-dot.is-ready {
+  background: var(--green);
+}
+
+.readiness-dot.is-busy {
+  background: var(--accent);
+}
+
+.readiness-dot.is-warn {
+  background: var(--amber);
+}
+
+.readiness-dot.is-idle {
+  background: var(--text-2);
+}

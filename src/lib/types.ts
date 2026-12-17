@@ -206,6 +206,16 @@ export type PendingCommandApproval = {
 
 export type PendingApproval = PendingFileApproval | PendingCommandApproval;
 
+export type SubagentLane = {
+  laneId: string;
+  label: string;
+  status: string;
+  currentTool?: string;
+  steps: number;
+  elapsedMs: number;
+  preview?: string;
+};
+
 export type AgentEvent =
   | { kind: "content"; text: string }
   | { kind: "thinking"; text: string }
@@ -225,7 +235,8 @@ export type AgentEvent =
       diff: string;
     }
   | { kind: "meterUpdate"; meter: MeterSnapshot }
-  | { kind: "sources"; sources: ChatSource[] };
+  | { kind: "sources"; sources: ChatSource[] }
+  | ({ kind: "subagentProgress"; parentCallId: string } & SubagentLane);
 
 export type AgentChatResponse = {
   content: string;

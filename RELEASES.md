@@ -6,6 +6,16 @@ All notable changes and features in **ORBIT** are documented in this file.
 
 ---
 
+## v0.3.1
+
+### Highlights
+- **Faster Agent Loop & Hybrid File Tools**: Restored dedicated `read_file`, `edit_file`, `write_file`, `list_dir`, `search_code`, `search_workspace`, and `find_path` tools in `HarnessProfile::Hybrid` so external frontier models get diff-first editing and undo instead of shell workarounds. Raised per-round tool limits (`16` calls/round), executed contiguous read-only tool calls concurrently, captured `initial_git_diff` lazily (syncing once per round), upgraded `search_code` to use `rg` (`.gitignore`-aware with `regex` and `case_insensitive` options, plus a 10,000-file fallback walker), raised `read_file` caps (`800` lines / `40,000` chars), and added batch `items` support to `todo_add`.
+- **Live Multi-Agent & Parallel Probe Visibility**: Upgraded `probe_approaches` to execute 2–3 read-only strategy probes concurrently in parallel and replaced discarded child channels in both `delegate` and `probe_approaches` with live `AgentEvent::SubagentProgress` forwarding. Added side-by-side **Parallel Strategy Probe** and **Specialist** lane cards (`MultiAgentLaneCard`) that stream live tool steps and persist lane snapshots across reloads, plus a unified readiness status strip on empty Chat and Code consoles.
+- **Adaptive Error Recovery & Persistent Turn Errors**: Added structured recovery hints on non-rejected tool errors and a strategy-switch nudge after 2 consecutive error rounds so the agent finds working alternatives instead of repeating broken calls. Persisted turn-level errors to SQLite (`role = "error"`) so error banners remain visible after closing and reopening ORBIT while being excluded from future LLM prompts.
+- **Agent Skills Hardening**: Added support for multiline YAML block scalars (`|`, `>`) and indented YAML lists in `SKILL.md` frontmatter, pasted GitHub browser URLs (`/tree/<branch>/...` and `/blob/<branch>/...`), underscore skill names, YAML-safe description quoting on creation, symlink/build-dir skipping during folder imports, and enabled-skill hints on unknown `read_skill` lookups.
+
+---
+
 ## v0.3.0
 
 ### Highlights

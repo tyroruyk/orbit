@@ -26,9 +26,9 @@ use crate::code_graph::{
 };
 
 /// Maximum lines returned by a single `read_file` call.
-pub const MAX_READ_LINES: usize = 400;
+pub const MAX_READ_LINES: usize = 800;
 /// Maximum characters returned by a single `read_file` call.
-pub const MAX_READ_CHARS: usize = 20_000;
+pub const MAX_READ_CHARS: usize = 40_000;
 /// Maximum bytes read from a single file.
 pub const MAX_TOOL_FILE_BYTES: u64 = 2 * 1024 * 1024;
 /// Maximum bytes read from an image by `read_image`.
@@ -51,8 +51,8 @@ pub const MAX_LIST_ENTRIES: usize = 500;
 pub const MAX_LIST_DEPTH: usize = 3;
 /// Maximum matches returned by `search_code`.
 pub const MAX_SEARCH_RESULTS: usize = 200;
-/// Maximum files scanned by `search_code`.
-pub const MAX_SEARCH_FILES: usize = 2_000;
+/// Maximum files scanned by `search_code` when falling back to the built-in walker.
+pub const MAX_SEARCH_FILES: usize = 10_000;
 /// Maximum characters of stdout/stderr returned by `run_command`.
 pub const MAX_COMMAND_OUTPUT_CHARS: usize = 20_000;
 /// Maximum bytes a single `write_file` or `edit_file` call may produce.
@@ -89,7 +89,7 @@ pub fn tool_definitions() -> Vec<Value> {
                     "properties": {
                         "path": { "type": "string", "description": "Path to the file, relative to the workspace root." },
                         "offset": { "type": "integer", "description": "Zero-based line to start reading from. Defaults to 0." },
-                        "limit": { "type": "integer", "description": "Number of lines to read. Defaults to 400." }
+                        "limit": { "type": "integer", "description": "Number of lines to read. Defaults to 800." }
                     },
                     "required": ["path"]
                 }
@@ -114,12 +114,14 @@ pub fn tool_definitions() -> Vec<Value> {
             "type": "function",
             "function": {
                 "name": "search_code",
-                "description": "Search the workspace for a literal text string. Returns matching file paths, line numbers, and the matching line. This is a plain substring search, not a regular expression.",
+                "description": "Search the workspace for text or a regex pattern. Uses ripgrep (respecting .gitignore) when available, returning matching file paths, line numbers, and lines.",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "pattern": { "type": "string", "description": "The exact text to search for." },
+                        "pattern": { "type": "string", "description": "The text or regular expression to search for." },
                         "path": { "type": "string", "description": "Restrict the search to this folder. Defaults to the whole workspace." },
+                        "regex": { "type": "boolean", "description": "Treat pattern as a regular expression. Defaults to false (literal text)." },
+                        "case_insensitive": { "type": "boolean", "description": "Ignore case when matching. Defaults to false." },
                         "max_results": { "type": "integer", "description": "Maximum number of matches to return. Defaults to 40." }
                     },
                     "required": ["pattern"]
@@ -319,15 +321,27 @@ fn todo_tool_definitions() -> Vec<Value> {
             "type": "function",
             "function": {
                 "name": "todo_add",
-                "description": "Add a new todo item to the current session's persistent task list.",
+                "description": "Add one or more todo items to the current session's persistent task list. Pass `items` to create multiple steps in a single call, or `title` for a single item.",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "title": { "type": "string", "description": "Short imperative title for the todo." },
+                        "title": { "type": "string", "description": "Short imperative title for a single todo." },
                         "description": { "type": "string", "description": "Optional details or acceptance criteria." },
-                        "priority": { "type": "integer", "description": "Optional priority (higher numbers appear first, default 0)." }
-                    },
-                    "required": ["title"]
+                        "priority": { "type": "integer", "description": "Optional priority (higher numbers appear first, default 0)." },
+                        "items": {
+                            "type": "array",
+                            "description": "Batch of todo items to create in a single call.",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "title": { "type": "string", "description": "Short imperative title for the todo." },
+                                    "description": { "type": "string", "description": "Optional details or acceptance criteria." },
+                                    "priority": { "type": "integer", "description": "Optional priority (higher numbers appear first, default 0)." }
+                                },
+                                "required": ["title"]
+                            }
+                        }
+                    }
                 }
             }
         }),
@@ -1363,6 +1377,82 @@ fn collect_entries(
     }
 }
 
+fn search_code_with_ripgrep(
+    workspace: &Workspace,
+    root: &Path,
+    pattern: &str,
+    use_regex: bool,
+    case_insensitive: bool,
+    max_results: usize,
+) -> Option<Result<Vec<Value>, String>> {
+    let mut cmd = std::process::Command::new("rg");
+    cmd.args([
+        "--line-number",
+        "--no-heading",
+        "--color",
+        "never",
+        "--with-filename",
+        "--max-filesize",
+        "2M",
+    ]);
+    if !use_regex {
+        cmd.arg("--fixed-strings");
+    }
+    if case_insensitive {
+        cmd.arg("--ignore-case");
+    }
+    cmd.arg("-e").arg(pattern).arg(root);
+
+    let output = match cmd.output() {
+        Ok(out) => out,
+        Err(_) => return None,
+    };
+
+    if output.status.code() == Some(2) {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Some(Err(if stderr.is_empty() {
+            "Invalid search pattern.".to_string()
+        } else {
+            stderr
+        }));
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut matches = Vec::new();
+    for line in stdout.lines() {
+        if matches.len() >= max_results {
+            break;
+        }
+        let bytes = line.as_bytes();
+        let search_start = if bytes.len() >= 2 && bytes[1] == b':' {
+            2
+        } else {
+            0
+        };
+        let Some(first_colon_rel) = line[search_start..].find(':') else {
+            continue;
+        };
+        let first_colon = search_start + first_colon_rel;
+        let rest = &line[first_colon + 1..];
+        let Some(second_colon) = rest.find(':') else {
+            continue;
+        };
+        let Ok(line_no) = rest[..second_colon].parse::<usize>() else {
+            continue;
+        };
+        let text = &rest[second_colon + 1..];
+        let matched_path = Path::new(&line[..first_colon]);
+        let relative = workspace.display_path(matched_path);
+        matches.push(json!({
+            "path": relative,
+            "line": line_no,
+            "text": text.trim().chars().take(240).collect::<String>(),
+        }));
+    }
+
+    Some(Ok(matches))
+}
+
 fn search_code(workspace: &Workspace, arguments: &Value) -> Result<ToolOutcome, String> {
     let pattern = arguments
         .get("pattern")
@@ -1377,6 +1467,16 @@ fn search_code(workspace: &Workspace, arguments: &Value) -> Result<ToolOutcome, 
         .map(|value| (value as usize).clamp(1, MAX_SEARCH_RESULTS))
         .unwrap_or(40);
 
+    let use_regex = arguments
+        .get("regex")
+        .and_then(|value| value.as_bool())
+        .unwrap_or(false);
+
+    let case_insensitive = arguments
+        .get("case_insensitive")
+        .and_then(|value| value.as_bool())
+        .unwrap_or(false);
+
     let root = match arguments
         .get("path")
         .and_then(|value| value.as_str())
@@ -1389,6 +1489,35 @@ fn search_code(workspace: &Workspace, arguments: &Value) -> Result<ToolOutcome, 
     if !root.is_dir() {
         return Err("That path is not a folder.".into());
     }
+
+    if let Some(rg_result) = search_code_with_ripgrep(
+        workspace,
+        &root,
+        pattern,
+        use_regex,
+        case_insensitive,
+        max_results,
+    ) {
+        let matches = rg_result?;
+        let model_content = json!({
+            "pattern": pattern,
+            "engine": "ripgrep",
+            "matchCount": matches.len(),
+            "matches": matches,
+        })
+        .to_string();
+
+        return Ok(ToolOutcome {
+            ui_result: format!("{} matches", matches.len()),
+            content_for_model: model_content,
+        });
+    }
+
+    let pattern_lower = if case_insensitive {
+        Some(pattern.to_lowercase())
+    } else {
+        None
+    };
 
     let mut matches: Vec<Value> = Vec::new();
     let mut files_scanned = 0usize;
@@ -1415,7 +1544,12 @@ fn search_code(workspace: &Workspace, arguments: &Value) -> Result<ToolOutcome, 
             if metadata.is_dir() {
                 let name = entry.file_name();
                 let name = name.to_string_lossy();
-                if name.starts_with('.') || name == "node_modules" || name == "target" {
+                if name.starts_with('.')
+                    || matches!(
+                        name.as_ref(),
+                        "node_modules" | "target" | "dist" | "build" | "venv" | "__pycache__"
+                    )
+                {
                     continue;
                 }
                 stack.push(path);
@@ -1434,7 +1568,11 @@ fn search_code(workspace: &Workspace, arguments: &Value) -> Result<ToolOutcome, 
             }
             let relative = workspace.display_path(&path);
             for (index, line) in source.lines().enumerate() {
-                if !line.contains(pattern) {
+                let matched = match &pattern_lower {
+                    Some(needle) => line.to_lowercase().contains(needle),
+                    None => line.contains(pattern),
+                };
+                if !matched {
                     continue;
                 }
                 matches.push(json!({
@@ -1451,6 +1589,7 @@ fn search_code(workspace: &Workspace, arguments: &Value) -> Result<ToolOutcome, 
 
     let model_content = json!({
         "pattern": pattern,
+        "engine": "builtin",
         "matchCount": matches.len(),
         "filesScanned": files_scanned,
         "matches": matches,
@@ -2462,6 +2601,20 @@ mod tests {
         )
         .expect("search");
         assert!(outcome.content_for_model.contains("hello world"));
+        assert!(outcome.ui_result.contains("1 matches"));
+    }
+
+    #[test]
+    fn search_code_supports_case_insensitive_search() {
+        let (_dir, workspace) = workspace_with_file("a.txt", "Hello World\nsecond line\n");
+        let outcome = execute_tool(
+            &workspace,
+            None,
+            "search_code",
+            &json!({ "pattern": "hello world", "case_insensitive": true }),
+        )
+        .expect("search");
+        assert!(outcome.content_for_model.contains("Hello World"));
         assert!(outcome.ui_result.contains("1 matches"));
     }
 

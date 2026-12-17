@@ -111,21 +111,107 @@ pub fn parse_skill_frontmatter(text: &str) -> (SkillFrontmatter, String) {
     let body = after_open[start_of_body..].trim().to_string();
 
     let mut fm = SkillFrontmatter::default();
-    for raw_line in header.lines() {
+    let lines: Vec<&str> = header.lines().collect();
+    let mut i = 0usize;
+    while i < lines.len() {
+        let raw_line = lines[i];
         let line = raw_line.trim();
         if line.is_empty() || line.starts_with('#') {
+            i += 1;
             continue;
         }
-        let Some((key, value)) = line.split_once(':') else {
+        if raw_line.starts_with(' ') || raw_line.starts_with('\t') {
+            i += 1;
+            continue;
+        }
+        let Some((raw_key, raw_value)) = line.split_once(':') else {
+            i += 1;
             continue;
         };
-        let key = key.trim().to_ascii_lowercase();
-        let value = unquote(value.trim());
+        let key = raw_key.trim().to_ascii_lowercase();
+        let trimmed_val = raw_value.trim();
+
+        let (value, list_items) = if matches!(trimmed_val, "|" | "|-" | "|+" | ">" | ">-" | ">+") {
+            let folded = trimmed_val.starts_with('>');
+            let mut block_lines = Vec::new();
+            let mut min_indent: Option<usize> = None;
+            i += 1;
+            while i < lines.len() {
+                let next_raw = lines[i];
+                if next_raw.trim().is_empty() {
+                    block_lines.push("");
+                    i += 1;
+                    continue;
+                }
+                let indent = next_raw.len() - next_raw.trim_start_matches([' ', '\t']).len();
+                if indent == 0 {
+                    break;
+                }
+                min_indent = Some(min_indent.map_or(indent, |m| m.min(indent)));
+                block_lines.push(next_raw);
+                i += 1;
+            }
+            let strip = min_indent.unwrap_or(0);
+            let normalized: Vec<&str> = block_lines
+                .into_iter()
+                .map(|l| {
+                    if l.len() >= strip {
+                        &l[strip..]
+                    } else {
+                        l.trim()
+                    }
+                })
+                .collect();
+            let joined = if folded {
+                normalized
+                    .join(" ")
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            } else {
+                normalized.join("\n").trim().to_string()
+            };
+            (joined, Vec::new())
+        } else if trimmed_val.is_empty() {
+            let mut items = Vec::new();
+            i += 1;
+            while i < lines.len() {
+                let next_raw = lines[i];
+                let next_trim = next_raw.trim();
+                if next_trim.is_empty() || next_trim.starts_with('#') {
+                    i += 1;
+                    continue;
+                }
+                let indent = next_raw.len() - next_raw.trim_start_matches([' ', '\t']).len();
+                if indent == 0 {
+                    break;
+                }
+                if let Some(item) = next_trim.strip_prefix("- ") {
+                    let clean = unquote(item.trim());
+                    if !clean.is_empty() {
+                        items.push(clean);
+                    }
+                }
+                i += 1;
+            }
+            (String::new(), items)
+        } else {
+            i += 1;
+            (unquote(trimmed_val), Vec::new())
+        };
+
         match key.as_str() {
             "name" if !value.is_empty() => fm.name = Some(value),
             "description" if !value.is_empty() => fm.description = Some(value),
             "allowed-tools" | "allowed_tools" | "tools" => {
-                fm.allowed_tools = parse_tool_list(&value);
+                if !list_items.is_empty() {
+                    fm.allowed_tools = list_items
+                        .into_iter()
+                        .map(|s| canonical_tool_name(&s).to_string())
+                        .collect();
+                } else {
+                    fm.allowed_tools = parse_tool_list(&value);
+                }
             }
             "disable-model-invocation" | "disable_model_invocation" => {
                 fm.disable_model_invocation =
@@ -167,20 +253,24 @@ fn parse_tool_list(raw: &str) -> Vec<String> {
         .collect()
 }
 
-/// Validate a skill name against the `agentskills.io` rules (`a-z`, `0-9`, `-`, 1–64 chars).
+/// Validate a skill name (`a-z`, `0-9`, `-`, `_`, 1–64 chars).
 pub fn validate_skill_name(raw: &str) -> Result<String, String> {
     let name = raw.trim().to_ascii_lowercase();
     if name.is_empty() || name.len() > 64 {
         return Err("Skill name must be 1–64 characters.".into());
     }
-    if name.starts_with('-') || name.ends_with('-') {
-        return Err("Skill name cannot start or end with a hyphen.".into());
+    if name.starts_with('-') || name.ends_with('-') || name.starts_with('_') || name.ends_with('_')
+    {
+        return Err("Skill name cannot start or end with a hyphen or underscore.".into());
     }
     if !name
         .chars()
-        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
     {
-        return Err("Skill name may only contain lowercase letters, numbers, and hyphens.".into());
+        return Err(
+            "Skill name may only contain lowercase letters, numbers, hyphens, and underscores."
+                .into(),
+        );
     }
     Ok(name)
 }
@@ -379,7 +469,23 @@ pub fn read_skill_file(
     let skill = skills
         .iter()
         .find(|s| s.enabled && s.name == needle)
-        .ok_or_else(|| format!("Unknown or disabled skill '{skill_name}'."))?;
+        .ok_or_else(|| {
+            let available: Vec<&str> = skills
+                .iter()
+                .filter(|s| s.enabled)
+                .map(|s| s.name.as_str())
+                .collect();
+            if available.is_empty() {
+                format!(
+                    "Unknown or disabled skill '{skill_name}'. No skills are currently enabled."
+                )
+            } else {
+                format!(
+                    "Unknown or disabled skill '{skill_name}'. Enabled skills: {}.",
+                    available.join(", ")
+                )
+            }
+        })?;
 
     let base_dir = fs::canonicalize(&skill.dir_path)
         .map_err(|e| format!("Skill directory unavailable: {e}"))?;
@@ -514,7 +620,17 @@ fn find_skill_dirs(root: &Path, depth: usize, out: &mut Vec<PathBuf>) {
     };
     for entry in entries.flatten() {
         let p = entry.path();
-        if p.is_dir() && entry.file_name() != ".git" {
+        if fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_symlink()) {
+            continue;
+        }
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if p.is_dir()
+            && !matches!(
+                name.as_ref(),
+                ".git" | "node_modules" | "target" | "dist" | "build"
+            )
+        {
             find_skill_dirs(&p, depth - 1, out);
         }
     }
@@ -575,12 +691,43 @@ pub fn install_from_folder(
     Ok(installed)
 }
 
-/// Normalize a GitHub shorthand (`owner/repo`, `owner/repo/subpath`) or full Git URL
-/// into `(clone_url, optional_subpath)`.
+/// Normalize a GitHub shorthand (`owner/repo`, `owner/repo/subpath`), GitHub browser URL
+/// (`https://github.com/owner/repo/tree/branch/subpath`), or full Git URL into
+/// `(clone_url, optional_subpath)`.
 pub fn parse_git_source(raw: &str) -> Result<(String, Option<String>), String> {
     let trimmed = raw.trim().trim_end_matches('/');
     if trimmed.is_empty() {
         return Err("Please enter a GitHub repository or Git URL.".into());
+    }
+    if let Some(rest) = trimmed
+        .strip_prefix("https://github.com/")
+        .or_else(|| trimmed.strip_prefix("http://github.com/"))
+    {
+        let parts: Vec<&str> = rest.split('/').filter(|s| !s.is_empty()).collect();
+        if parts.len() >= 2 {
+            let owner = parts[0];
+            let repo = parts[1].strip_suffix(".git").unwrap_or(parts[1]);
+            let clone_url = format!("https://github.com/{owner}/{repo}.git");
+            let subpath = if parts.len() >= 5 && matches!(parts[2], "tree" | "blob") {
+                let mut sub_parts = parts[4..].to_vec();
+                if sub_parts
+                    .last()
+                    .is_some_and(|p| p.eq_ignore_ascii_case("SKILL.md"))
+                {
+                    sub_parts.pop();
+                }
+                if sub_parts.is_empty() {
+                    None
+                } else {
+                    Some(sub_parts.join("/"))
+                }
+            } else if parts.len() > 2 && !matches!(parts[2], "tree" | "blob") {
+                Some(parts[2..].join("/"))
+            } else {
+                None
+            };
+            return Ok((clone_url, subpath));
+        }
     }
     if trimmed.starts_with("https://")
         || trimmed.starts_with("http://")
@@ -592,7 +739,8 @@ pub fn parse_git_source(raw: &str) -> Result<(String, Option<String>), String> {
     if parts.len() < 2 {
         return Err("Use `owner/repo`, `owner/repo/path/to/skill`, or a full Git URL.".into());
     }
-    let clone_url = format!("https://github.com/{}/{}.git", parts[0], parts[1]);
+    let repo = parts[1].strip_suffix(".git").unwrap_or(parts[1]);
+    let clone_url = format!("https://github.com/{}/{repo}.git", parts[0]);
     let subpath = if parts.len() > 2 {
         Some(parts[2..].join("/"))
     } else {
@@ -655,8 +803,10 @@ pub fn create_skill(
     }
     fs::create_dir_all(&dir).map_err(|e| format!("Could not create skill folder: {e}"))?;
     let skill_md = dir.join("SKILL.md");
+    let quoted_desc =
+        serde_json::to_string(desc).unwrap_or_else(|_| format!("\"{}\"", desc.replace('"', "'")));
     let content = format!(
-        "---\nname: {name}\ndescription: {desc}\n---\n\n{}\n",
+        "---\nname: {name}\ndescription: {quoted_desc}\n---\n\n{}\n",
         body.trim()
     );
     fs::write(&skill_md, content).map_err(|e| format!("Could not write SKILL.md: {e}"))?;
@@ -770,5 +920,33 @@ mod tests {
         let (url, sub) = parse_git_source("anthropics/skills/skills/pdf").unwrap();
         assert_eq!(url, "https://github.com/anthropics/skills.git");
         assert_eq!(sub.as_deref(), Some("skills/pdf"));
+
+        let (url, sub) =
+            parse_git_source("https://github.com/anthropics/skills/tree/main/skills/pdf").unwrap();
+        assert_eq!(url, "https://github.com/anthropics/skills.git");
+        assert_eq!(sub.as_deref(), Some("skills/pdf"));
+
+        let (url, sub) =
+            parse_git_source("https://github.com/anthropics/skills/blob/main/skills/pdf/SKILL.md")
+                .unwrap();
+        assert_eq!(url, "https://github.com/anthropics/skills.git");
+        assert_eq!(sub.as_deref(), Some("skills/pdf"));
+    }
+
+    #[test]
+    fn parses_multiline_frontmatter_and_yaml_lists() {
+        let raw = "---\nname: generative_ui\ndescription: >\n  Render interactive HTML\n  widgets inline.\nallowed-tools:\n  - Read\n  - Bash\n---\n\nBody text.";
+        let (fm, body) = parse_skill_frontmatter(raw);
+        assert_eq!(fm.name.as_deref(), Some("generative_ui"));
+        assert_eq!(
+            fm.description.as_deref(),
+            Some("Render interactive HTML widgets inline.")
+        );
+        assert_eq!(fm.allowed_tools, vec!["read_file", "run_command"]);
+        assert_eq!(body, "Body text.");
+        assert_eq!(
+            validate_skill_name("generative_ui").unwrap(),
+            "generative_ui"
+        );
     }
 }

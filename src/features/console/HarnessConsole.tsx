@@ -151,6 +151,7 @@ function parseSqliteTimestamp(value?: string | null): number | null {
 }
 
 function storedToChat(msg: StoredAgentMessage): ChatMessage {
+  const isError = msg.role === "error";
   return {
     id: `db_${msg.id}`,
     dbId: msg.id,
@@ -161,11 +162,12 @@ function storedToChat(msg: StoredAgentMessage): ChatMessage {
         ? "system"
         : "assistant",
     content: msg.content,
+    isError: isError || undefined,
     toolCalls: msg.toolCalls ?? undefined,
     images: msg.images && msg.images.length > 0 ? msg.images : undefined,
     model: msg.model ?? undefined,
     durationMs:
-      msg.durationMs != null && msg.durationMs >= 0
+      !isError && msg.durationMs != null && msg.durationMs >= 0
         ? msg.durationMs
         : undefined,
   };
@@ -183,7 +185,7 @@ function storedListToChat(
       lastUserEpoch = rowEpoch;
       return chat;
     }
-    if (chat.role === "assistant" && chat.durationMs == null) {
+    if (chat.role === "assistant" && !chat.isError && chat.durationMs == null) {
       const cached = cachedDurations?.get(row.id);
       if (cached != null) {
         chat.durationMs = cached;
@@ -422,6 +424,7 @@ export default function HarnessConsole({
     appendContent,
     appendThinking,
     upsertTool,
+    upsertSubagentLane,
     setSources,
     contentRef: streamContentRef,
     thinkingRef: streamThinkingRef,
@@ -606,7 +609,19 @@ export default function HarnessConsole({
           }).catch(() => {});
         }
 
-        setMessages(cachedError ? [...merged, cachedError] : merged);
+        const lastMerged = merged[merged.length - 1];
+        const alreadyPersistedError =
+          cachedError &&
+          lastMerged?.isError &&
+          lastMerged.content === cachedError.content;
+        if (alreadyPersistedError) {
+          sessionErrorsRef.current.delete(session.id);
+        }
+        setMessages(
+          cachedError && !alreadyPersistedError
+            ? [...merged, cachedError]
+            : merged
+        );
         if (tail) restoreTail(tail);
         setIsLoadingTranscript(false);
         // A loaded transcript opens at its end, not its start: the reply the
@@ -1240,6 +1255,17 @@ export default function HarnessConsole({
           case "sources":
             setSources(event.sources);
             break;
+          case "subagentProgress":
+            upsertSubagentLane(event.parentCallId, {
+              laneId: event.laneId,
+              label: event.label,
+              status: event.status,
+              currentTool: event.currentTool,
+              steps: event.steps,
+              elapsedMs: event.elapsedMs,
+              preview: event.preview,
+            });
+            break;
         }
       };
 
@@ -1247,7 +1273,10 @@ export default function HarnessConsole({
 
       try {
         const apiMessages = nextHistory
-          .filter((m) => m.role === "user" || m.role === "assistant")
+          .filter(
+            (m) =>
+              (m.role === "user" || m.role === "assistant") && !m.isError
+          )
           .map((m) => ({
             role: m.role,
             content: m.content,
@@ -1454,14 +1483,30 @@ export default function HarnessConsole({
             toolCalls: partialTools.length > 0 ? partialTools : null,
           }).catch(() => {});
         }
+        const errorText = error instanceof Error ? error.message : String(error);
         const errorMsg: ChatMessage = {
           id: `err_${Date.now()}`,
           role: "assistant",
-          content: error instanceof Error ? error.message : String(error),
+          content: errorText,
           isError: true,
         };
         sessionErrorsRef.current.set(currentSessionId, errorMsg);
         nextAdditions.push(errorMsg);
+        void invoke<number>("append_agent_message", {
+          sessionId: currentSessionId,
+          role: "error",
+          content: errorText,
+          toolCalls: null,
+        })
+          .then((dbId) => {
+            sessionErrorsRef.current.delete(currentSessionId);
+            if (activeSessionIdRef.current === currentSessionId) {
+              setMessages((prev) =>
+                prev.map((m) => (m.id === errorMsg.id ? { ...m, dbId } : m))
+              );
+            }
+          })
+          .catch(() => {});
 
         if (activeSessionIdRef.current === currentSessionId) {
           setMessages((prev) => [...prev, ...nextAdditions]);
@@ -1628,7 +1673,7 @@ export default function HarnessConsole({
             <h1>Loading conversation</h1>
           </div>
         ) : messages.length === 0 && !visibleStreamingMsg ? (
-          <div className="console-empty">
+          <div className="console-empty console-empty-ready">
             <div className="console-empty-icon">
               <img src="/orbit-icon.svg" alt="" className="brand-icon-img" />
             </div>
@@ -1640,8 +1685,62 @@ export default function HarnessConsole({
             <p>
               {mode === "chat"
                 ? "Ask anything privately offline with Ollama or your connected API models."
-                : "Adaptive Harness ready with deterministic Tree-Sitter Code Graph, self-managed context, and evolving playbook."}
+                : "Local-first coding harness with deterministic Tree-Sitter Code Graph, parallel strategy probes, and diff-first undo."}
             </p>
+            <div className="readiness-strip">
+              {mode === "code" ? (
+                <span className="readiness-pill">
+                  <span
+                    className={`readiness-dot ${
+                      isBuildingGraph
+                        ? "is-busy"
+                        : graphStats?.kind === "graph" && graphStats.files > 0
+                        ? "is-ready"
+                        : "is-idle"
+                    }`}
+                  />
+                  {isBuildingGraph
+                    ? "Indexing code graph..."
+                    : graphStats?.kind === "graph" && graphStats.files > 0
+                    ? `${graphStats.files} files · ${graphStats.symbols} symbols indexed`
+                    : "Workspace ready"}
+                </span>
+              ) : (
+                <span className="readiness-pill">
+                  <span
+                    className={`readiness-dot ${
+                      isBuildingGraph
+                        ? "is-busy"
+                        : workspace &&
+                          graphStats?.kind === "search" &&
+                          graphStats.indexed > 0
+                        ? "is-ready"
+                        : "is-idle"
+                    }`}
+                  />
+                  {!workspace
+                    ? "General Chat · No folder"
+                    : isBuildingGraph
+                    ? "Indexing folder..."
+                    : graphStats?.kind === "search" && graphStats.totalFiles > 0
+                    ? `${graphStats.indexed}/${graphStats.totalFiles} files indexed · ${workspace.name}`
+                    : `${workspace.name} · Ready`}
+                </span>
+              )}
+              <span className="readiness-pill">
+                <span
+                  className={`readiness-dot ${
+                    selectedModelKey ? "is-ready" : "is-warn"
+                  }`}
+                />
+                {selectedModelKey
+                  ? selectedModelKey.startsWith("ollama:")
+                    ? `${selectedModelKey.slice(7)} · Local`
+                    : selectedModelKey.split(":").slice(1).join(":") ||
+                      selectedModelKey
+                  : "Select a model below"}
+              </span>
+            </div>
           </div>
         ) : (
           <div className="console-messages">

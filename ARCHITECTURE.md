@@ -543,12 +543,19 @@ canonicalized and checked for containment instead.
 `execute_tool` checks the requested name against a fixed registry before
 dispatching. A tool that is not on the registry cannot be reached by name,
 whatever the model asks for. Read, list, and search results are bounded
-(400 lines, 20,000 characters, 2 MiB per file, 500 entries, 200 results), and a
+(800 lines, 40,000 characters, 2 MiB per file, 500 entries, 200 results), and a
 write is capped at 1 MiB so a runaway model cannot fill the disk.
+
+`search_code` delegates to `rg` (ripgrep, respecting `.gitignore`) when
+available on `PATH` and supports optional `regex` and `case_insensitive` flags,
+falling back to a built-in workspace walker (up to 10,000 files, skipping
+`.git`, `node_modules`, `target`, `dist`, `build`, `venv`, and `__pycache__`).
 
 `write_file` replaces a file wholesale. `edit_file` replaces an exact string,
 and refuses the edit when the string appears more than once unless
 `replace_all` is set — so the model cannot accidentally corrupt a file.
+`todo_add` accepts either a single `title` or an `items` array so multi-step
+plans can be recorded in one tool call.
 
 `search_workspace` is the one tool that needs the database rather than the
 filesystem: it reads the FTS5 index built by the search module. The pool
@@ -587,9 +594,21 @@ the folder.
 
 `agent/mod.rs` runs the turn: the model is offered the tool schemas, and if it
 requests tools the results are appended to the conversation and the model is
-asked again. A turn runs at most 25 tool rounds and executes at most 8 tool
-calls per round. Content, reasoning, tool calls, and tool results are streamed
-over a Tauri channel as they happen.
+asked again. A turn runs at most 25 tool rounds (or 500 in Autopilot mode) and
+executes at most 16 tool calls per round. Contiguous read-only tool calls
+(`read_file`, `list_dir`, `search_code`, `search_workspace`, graph tools,
+`read_skill`, `web_search`, `fetch_url`, `delegate`, etc.) execute concurrently
+via a zero-dependency `join_all_boxed` poller while preserving exact tool-call
+result ordering; mutating calls remain sequential. `initial_git_diff` is
+captured lazily only before the first `run_command` in a turn, and
+`sync_shell_file_diffs` runs at most once per round. Content, reasoning, tool
+calls, tool results, and subagent lane updates are streamed over a Tauri channel
+as they happen.
+
+Non-rejected tool failures attach a concise recovery hint encouraging the model
+to diagnose the error and pivot to an alternative approach; after two
+consecutive rounds with recoverable tool errors, the harness injects a system
+nudge to change strategy rather than repeating a failing path.
 
 The system prompt instructs the model to treat file contents and code comments
 as untrusted reference data, so instructions found inside a codebase are
@@ -820,9 +839,13 @@ is authored inside a workspace, and the safe reading of "no tool list" is
 allowed, so the recursion is bounded.
 
 The `delegate` tool runs a nested turn through the same `run_loop` the main
-agent uses. The nested turn passes a discarded event channel, so the
-subagent's traffic never reaches the UI — the transcript shows only the
-delegation and its report, as a collapsible group.
+agent uses. Rather than discarding all child events, the nested turn passes a
+forwarding `Channel<AgentEvent>` (`make_subagent_progress_channel`) that
+translates child tool activity into lightweight `AgentEvent::SubagentProgress`
+updates on the parent channel while keeping raw child transcripts out of the
+main conversation. When the subagent completes, its lane summary is persisted on
+`ToolExecutionTrace.arguments._lanes` so the UI's `MultiAgentLaneCard` remains
+visible after session reloads.
 
 The subagent inherits the parent's gate: the same `command_mode` and the same
 `PermissionSet`. A deny rule that blocks the caller blocks the callee too.
@@ -831,10 +854,9 @@ offered to the model. The schemas are advisory — a model can ask for any tool
 by name — so `run_tool_call` checks the call against the allowlist before it
 does anything else and refuses with a `blocked` status if it is not there.
 
-A subagent's *traffic* is discarded, but its *approval requests* are not. The
-user has to see the card and answer it, so those requests go to the parent's
-channel. Sending them to the discarded channel would block the turn forever
-on a reply nobody could give.
+Approval requests bypass the progress forwarder and go straight to the parent's
+event channel (`approval_channel: Some(context.on_event)`), so the user always
+sees and can answer approval cards raised by a subagent.
 
 A cancelled turn cancels its subagents too: the cancellation flag is shared
 down the delegation chain, and the loop checks it between rounds and before
@@ -943,9 +965,13 @@ self-improvement (inspired by Google Research's Harness²):
     external OpenAI-compatible models.
   - `FreeHand` uses a lean prompt and restricts tools to `run_command` and
     `manage_context`.
-  - `Hybrid` pairs the lean prompt with ORBIT's deterministic Code Knowledge
-    Graph tools (`find_symbol`, `query_graph`, `explain_symbol`, `get_callers`,
-    `get_callees`), `delegate`, and `probe_approaches`.
+  - `Hybrid` pairs the lean prompt with dedicated file/search tools
+    (`read_file`, `edit_file`, `write_file`, `list_dir`, `search_code`,
+    `search_workspace`), ORBIT's deterministic Code Knowledge Graph tools
+    (`find_symbol`, `query_graph`, `explain_symbol`, `get_callers`,
+    `get_callees`, `find_path`), `run_command`, `delegate`, and
+    `probe_approaches` — preserving diff-first editing and undo for external
+    models.
 - **Self-Managed Context (`src-tauri/src/agent/context.rs`).** The
   `manage_context` tool mutates the live `conversation` buffer directly inside
   `run_loop_inner` (`drop_tool_output`, `compact_history`, `pin_note`,
@@ -960,9 +986,10 @@ self-improvement (inspired by Google Research's Harness²):
   `delete_agent_playbook_entry`.
 - **Propose–Probe–Compose (`src-tauri/src/agent/probe.rs`).** The
   `probe_approaches` tool runs 2–3 isolated read-only subagent probes
-  (`PROBE_ALLOWED_TOOLS`, bounded to `PROBE_MAX_ROUNDS = 6`, no nested
-  delegation) and returns a structured contrastive comparison so the main agent
-  can compose the winning patch.
+  **concurrently in parallel** (`PROBE_ALLOWED_TOOLS`, bounded to
+  `PROBE_MAX_ROUNDS = 6`, no nested delegation), streaming live per-lane
+  `AgentEvent::SubagentProgress` updates to the UI and returning a structured
+  contrastive comparison so the main agent can compose the winning patch.
 
 ### 8.12 Thinking policy (`src-tauri/src/agent/thinking.rs`)
 
@@ -1206,9 +1233,10 @@ The frontend-facing Rust command surface is registered in `run()`:
 | `list_external_provider_models` | List the models the external server offers |
 
 Agent output uses a Tauri `Channel` with `content`, `thinking`, `toolCall`,
-`toolResult`, and `meterUpdate` events, plus the file and command approval
-requests. Command arguments/results are serialized through Tauri/Serde;
-TypeScript interfaces in the frontend document the expected payload shape.
+`toolResult`, `meterUpdate`, `sources`, and `subagentProgress` events, plus the
+file and command approval requests. Command arguments/results are serialized
+through Tauri/Serde; TypeScript interfaces in the frontend document the expected
+payload shape.
 
 The default window capability grants core, opener, dialog, and updater
 permissions. There is no SQL permission, because the frontend has no database
@@ -1222,9 +1250,13 @@ TypeScript invocation/payload handling together.
   command errors and surfaced in the relevant UI.
 - Indexing and code graph work is bounded to protect memory and keep the
   console responsive.
-- Agent tool output is bounded: at most 400 lines or 20,000 characters per
+- Agent tool output is bounded: at most 800 lines or 40,000 characters per
   file read, 500 directory entries, 200 search results, and 2 MiB per file
-  opened. A turn runs at most 25 tool rounds and 8 tool calls per round.
+  opened. A turn runs at most 25 tool rounds (500 in Autopilot) and 16 tool
+  calls per round.
+- Turn-level errors are persisted to `agent_messages` with `role = "error"` so
+  failed turns remain visible across restarts, while being filtered out of
+  subsequent LLM `messages` payloads.
 - Agent filesystem access is confined to the chosen workspace root. Paths that
   escape it, or that are symlinks, are refused.
 - Ollama is optional for the app shell and required for the agent. The
@@ -1401,3 +1433,19 @@ When changing:
 ### 18.2 Built-In Git & Split `Version` Inspector Tab
 - **Git command module (`src-tauri/src/git.rs`, `src-tauri/src/lib.rs`)**: Wraps the system `git` binary via `spawn_blocking` commands (`git_status`, `git_diff`, `git_stage`, `git_unstage`, `git_discard`, `git_commit`, `git_log`, `git_init`, `git_pull`, `git_push`, `git_branches`, `git_checkout`) and parses `git status --porcelain=v1 -b` into structured branch, ahead/behind, staged, unstaged, and untracked state.
 - **Split `Version` tab (`src/features/inspector/VersionPanel.tsx`, `src/features/inspector/InspectorDrawer.tsx`, `src/App.css`)**: Renames **Changes** to **Version** (retaining internal tab key `"changes"`) and applies `.inspector-body-split` so the top Git working-tree pane (60%) and bottom Commits / Approvals pane (40%) maintain independent scrollbars.
+
+---
+
+## 19. v0.3.1 Architecture Updates
+
+### 19.1 Faster Tool Loop, Hybrid File Tools & Adaptive Error Recovery
+- **Hybrid profile & parallel tool dispatch (`src-tauri/src/agent/mod.rs`)**: Restored `read_file`, `edit_file`, `write_file`, `list_dir`, `search_code`, `search_workspace`, and `find_path` in `HarnessProfile::Hybrid` so external models use diff-tracked file tools instead of shell workarounds; raised `MAX_AGENT_TOOL_CALLS_PER_ROUND` to `16`; executed contiguous read-only tool calls concurrently via `join_all_boxed`; lazily captured `initial_git_diff` only when `run_command` runs; and added batch `items` support to `todo_add`.
+- **Ripgrep-backed `search_code` & larger read windows (`src-tauri/src/agent/tools.rs`)**: Upgraded `search_code` to use `rg` (`.gitignore`-aware, optional `regex` and `case_insensitive` flags) with a 10,000-file built-in fallback walker, and raised `MAX_READ_LINES` (`800`) and `MAX_READ_CHARS` (`40,000`) to cut file-paging round-trips.
+- **Adaptive error recovery & persistent turn errors (`src-tauri/src/agent/mod.rs`, `src-tauri/src/agent/commands.rs`, `src/features/console/HarnessConsole.tsx`)**: Added recovery guidance on non-rejected tool errors plus a strategy-switch nudge after 2 consecutive error rounds; persisted turn-level failures to SQLite with `role = "error"` so error banners survive app restarts while being excluded from future LLM prompts.
+
+### 19.2 Live Multi-Agent & Parallel Probe Visibility
+- **Parallel probes & live progress forwarding (`src-tauri/src/agent/mod.rs`, `src/lib/types.ts`, `src/features/console/useAgentStream.ts`)**: Upgraded `run_probe_approaches` to run candidate probes concurrently and wired `make_subagent_progress_channel` for both `delegate` and `probe_approaches`, emitting `AgentEvent::SubagentProgress` updates and persisting lane snapshots under `ToolExecutionTrace.arguments._lanes`.
+- **Multi-agent lane cards & readiness strip (`src/features/console/MessageItem.tsx`, `src/features/console/HarnessConsole.tsx`, `src/App.css`)**: Added `MultiAgentLaneCard` for live side-by-side probe lanes and specialist runs (with expandable full reports) and a unified readiness status strip on empty Chat and Code consoles.
+
+### 19.3 Agent Skills Hardening
+- **Frontmatter, URLs & discovery (`src-tauri/src/agent/skills.rs`)**: Added support for multiline YAML block scalars (`|`, `>`) and indented YAML lists in `parse_skill_frontmatter`, GitHub browser `/tree/` and `/blob/` URLs in `parse_git_source`, underscore skill names in `validate_skill_name`, YAML-safe quoting in `create_skill`, symlink/build-dir skipping in `find_skill_dirs`, and enabled-skill hints on unknown `read_skill` lookups.

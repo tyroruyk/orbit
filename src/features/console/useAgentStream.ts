@@ -1,6 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
-import type { ChatMessage, ChatSource, ToolExecutionTrace } from "../../lib/types";
+import type {
+  ChatMessage,
+  ChatSource,
+  SubagentLane,
+  ToolExecutionTrace,
+} from "../../lib/types";
 
 /**
  * The streaming reply that renders below the transcript.
@@ -31,6 +36,8 @@ type UseAgentStreamResult = {
   appendThinking: (text: string) => void;
   /** Add or update a tool trace on the reply. */
   upsertTool: (call: ToolExecutionTrace) => void;
+  /** Merge a live subagent/probe lane update into its parent tool trace. */
+  upsertSubagentLane: (parentCallId: string, lane: SubagentLane) => void;
   /** Attach retrieved folder sources to the reply. */
   setSources: (sources: ChatSource[]) => void;
   /**
@@ -166,8 +173,41 @@ export function useAgentStream(options: UseAgentStreamOptions = {}): UseAgentStr
   const upsertTool = useCallback(
     (call: ToolExecutionTrace) => {
       const index = toolsRef.current.findIndex((tool) => tool.id === call.id);
-      if (index >= 0) toolsRef.current[index] = call;
-      else toolsRef.current.push(call);
+      if (index >= 0) {
+        const existingLanes = toolsRef.current[index].arguments?._lanes;
+        const nextLanes = call.arguments?._lanes;
+        toolsRef.current[index] =
+          existingLanes && !nextLanes
+            ? { ...call, arguments: { ...call.arguments, _lanes: existingLanes } }
+            : call;
+      } else {
+        toolsRef.current.push(call);
+      }
+      toolsVersionRef.current += 1;
+      schedulePublish();
+    },
+    [schedulePublish]
+  );
+
+  const upsertSubagentLane = useCallback(
+    (parentCallId: string, lane: SubagentLane) => {
+      const index = toolsRef.current.findIndex((tool) => tool.id === parentCallId);
+      if (index < 0) return;
+      const parent = toolsRef.current[index];
+      const existingRaw = parent.arguments?._lanes;
+      const existing: SubagentLane[] = Array.isArray(existingRaw)
+        ? (existingRaw as SubagentLane[]).slice()
+        : [];
+      const laneIdx = existing.findIndex((item) => item.laneId === lane.laneId);
+      if (laneIdx >= 0) existing[laneIdx] = { ...existing[laneIdx], ...lane };
+      else existing.push(lane);
+      toolsRef.current[index] = {
+        ...parent,
+        arguments: {
+          ...parent.arguments,
+          _lanes: existing,
+        },
+      };
       toolsVersionRef.current += 1;
       schedulePublish();
     },
@@ -212,6 +252,7 @@ export function useAgentStream(options: UseAgentStreamOptions = {}): UseAgentStr
     appendContent,
     appendThinking,
     upsertTool,
+    upsertSubagentLane,
     setSources,
     contentRef,
     thinkingRef,

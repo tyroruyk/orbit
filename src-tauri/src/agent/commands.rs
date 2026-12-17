@@ -733,7 +733,7 @@ pub async fn append_agent_message(
     images: Option<Vec<String>>,
 ) -> Result<i64, String> {
     let pool = pool_for(&db);
-    if !matches!(role.as_str(), "user" | "assistant" | "system") {
+    if !matches!(role.as_str(), "user" | "assistant" | "system" | "error") {
         return Err("Unsupported message role.".into());
     }
     sessions::insert_message(
