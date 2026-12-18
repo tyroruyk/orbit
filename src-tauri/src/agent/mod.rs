@@ -366,6 +366,10 @@ pub struct AgentState {
     pub active_chat_sessions: Arc<Mutex<std::collections::HashMap<u64, String>>>,
     /// Active MCP server connections and tool routing table.
     pub mcp: Arc<mcp::McpManager>,
+    /// Tool-call/result messages from an interrupted turn (error, round limit,
+    /// or cancel), keyed by session id. Replayed on the next turn so
+    /// "Retry / Continue" resumes with already-read files intact.
+    pub turn_checkpoints: Arc<Mutex<std::collections::HashMap<String, Vec<Value>>>>,
 }
 
 impl Default for AgentState {
@@ -379,6 +383,7 @@ impl Default for AgentState {
             session_allowed_tools: Arc::new(Mutex::new(std::collections::HashMap::new())),
             active_chat_sessions: Arc::new(Mutex::new(std::collections::HashMap::new())),
             mcp: Arc::new(mcp::McpManager::new()),
+            turn_checkpoints: Arc::new(Mutex::new(std::collections::HashMap::new())),
         }
     }
 }
@@ -426,6 +431,45 @@ impl AgentState {
             .ok()
             .map(|guard| guard.values().any(|id| id == session))
             .unwrap_or(false)
+    }
+
+    /// Save completed tool-call/result messages from an interrupted turn so a
+    /// subsequent "Retry / Continue" can resume without re-reading files.
+    pub fn save_turn_checkpoint(&self, session_id: &str, messages: Vec<Value>) {
+        let session = session_id.trim();
+        if session.is_empty() {
+            return;
+        }
+        if let Ok(mut guard) = self.turn_checkpoints.lock() {
+            if messages.is_empty() {
+                guard.remove(session);
+            } else {
+                guard.insert(session.to_string(), messages);
+            }
+        }
+    }
+
+    /// Take and remove any stashed interrupted-turn tool messages for `session_id`.
+    pub fn take_turn_checkpoint(&self, session_id: &str) -> Option<Vec<Value>> {
+        let session = session_id.trim();
+        if session.is_empty() {
+            return None;
+        }
+        self.turn_checkpoints
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.remove(session))
+    }
+
+    /// Discard any stashed interrupted-turn tool messages for `session_id`.
+    pub fn clear_turn_checkpoint(&self, session_id: &str) {
+        let session = session_id.trim();
+        if session.is_empty() {
+            return;
+        }
+        if let Ok(mut guard) = self.turn_checkpoints.lock() {
+            guard.remove(session);
+        }
     }
     /// The provider for a turn, resolved by provider id (e.g. `"ollama"`,
     /// `"external"`, `"openrouter"`, `"my-vllm"`).
@@ -786,17 +830,25 @@ pub async fn run_agent_turn(
     for message in messages {
         conversation.push(message.to_json());
     }
-    if chat_mode.is_none()
-        && let Some(last_user) = messages.iter().rev().find(|m| m.role == "user")
-        && let Some((skill, body)) = skills::match_slash_skill(&loaded_skills, &last_user.content)
-    {
-        conversation.push(json!({
-            "role": "system",
-            "content": format!(
-                "The user explicitly invoked skill `/{}` ({}). Follow these instructions:\n\n{}",
-                skill.name, skill.path, body
-            ),
-        }));
+    let replayed_checkpoint = if enable_tools {
+        let checkpoint = state.take_turn_checkpoint(session_id).unwrap_or_default();
+        if !checkpoint.is_empty() {
+            splice_turn_checkpoint(&mut conversation, checkpoint.clone());
+        }
+        checkpoint
+    } else {
+        Vec::new()
+    };
+    if let Some(last_user) = messages.iter().rev().find(|m| m.role == "user") {
+        for (skill, body) in skills::match_slash_skills(&loaded_skills, &last_user.content) {
+            conversation.push(json!({
+                "role": "system",
+                "content": format!(
+                    "The user explicitly invoked skill `/{}` ({}). Follow these instructions:\n\n{}",
+                    skill.name, skill.path, body
+                ),
+            }));
+        }
     }
 
     // The plan from earlier in the session, so a turn that starts after a
@@ -866,11 +918,7 @@ pub async fn run_agent_turn(
         }
     }
 
-    let mut loop_state = LoopState {
-        content: String::new(),
-        thinking: String::new(),
-        tool_calls: Vec::new(),
-    };
+    let mut loop_state = LoopState::default();
 
     let context = LoopContext {
         state,
@@ -900,14 +948,28 @@ pub async fn run_agent_turn(
         MAX_AGENT_TOOL_ROUNDS
     };
 
-    run_loop(
+    let loop_result = run_loop(
         &context,
         conversation,
         tool_definitions,
         round_budget,
         &mut loop_state,
     )
-    .await?;
+    .await;
+
+    let interrupted = loop_result.is_err() || loop_state.hit_round_limit || is_cancelled(cancelled);
+    if interrupted && enable_tools {
+        let mut combined = replayed_checkpoint;
+        combined.extend(loop_state.checkpoint_messages);
+        trim_checkpoint_messages(&mut combined, MAX_CHECKPOINT_MESSAGES);
+        if !combined.is_empty() {
+            state.save_turn_checkpoint(session_id, combined);
+        }
+    } else {
+        state.clear_turn_checkpoint(session_id);
+    }
+
+    loop_result?;
 
     let graph_summary = graph.map(|graph| GraphSummary {
         file_count: graph.file_count,
@@ -928,11 +990,205 @@ pub async fn run_agent_turn(
     })
 }
 
+/// Maximum number of stashed tool-exchange messages kept across repeated
+/// Retry / Continue interruptions for a single session.
+const MAX_CHECKPOINT_MESSAGES: usize = 60;
+
 /// The mutable state a tool loop accumulates.
+#[derive(Default)]
 struct LoopState {
     content: String,
     thinking: String,
     tool_calls: Vec<ToolExecutionTrace>,
+    hit_round_limit: bool,
+    checkpoint_messages: Vec<Value>,
+}
+
+/// Returns true for synthetic user messages that attach a tool-read image.
+fn is_tool_image_user_message(message: &Value) -> bool {
+    message.get("role").and_then(Value::as_str) == Some("user")
+        && message.get("content").and_then(Value::as_str)
+            == Some("Here is the image the tool just read.")
+}
+
+/// Prefix a tool call id with `prev/{request_id}/` if not already prefixed,
+/// preventing id collisions with new rounds on Retry / Continue.
+fn namespace_checkpoint_call_id(id: &str, request_id: u64) -> String {
+    if id.starts_with("prev/") {
+        id.to_string()
+    } else {
+        format!("prev/{request_id}/{id}")
+    }
+}
+
+/// Extract complete `(assistant(tool_calls) + matching tool results)` rounds
+/// appended during the current turn so an interrupted turn can be resumed
+/// without re-reading files. Incomplete trailing rounds (e.g. cancelled mid-round)
+/// are dropped so every provider receives valid tool_call/tool pairs.
+fn extract_turn_tool_messages(conversation: &[Value], request_id: u64) -> Vec<Value> {
+    let last_user_idx = conversation.iter().rposition(|m| {
+        m.get("role").and_then(Value::as_str) == Some("user") && !is_tool_image_user_message(m)
+    });
+    let tail = match last_user_idx {
+        Some(idx) => &conversation[idx + 1..],
+        None => return Vec::new(),
+    };
+
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < tail.len() {
+        let msg = &tail[i];
+        let is_assistant_tool_turn = msg.get("role").and_then(Value::as_str) == Some("assistant")
+            && msg
+                .get("tool_calls")
+                .and_then(Value::as_array)
+                .is_some_and(|arr| !arr.is_empty());
+        if !is_assistant_tool_turn {
+            i += 1;
+            continue;
+        }
+
+        let expected_ids: Vec<String> = msg
+            .get("tool_calls")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|tc| {
+                tc.get("id")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string)
+            })
+            .collect();
+        if expected_ids.is_empty() {
+            i += 1;
+            continue;
+        }
+
+        let mut j = i + 1;
+        let mut seen_ids = std::collections::HashSet::new();
+        let mut group_tail = Vec::new();
+        while j < tail.len() {
+            let next = &tail[j];
+            if next.get("role").and_then(Value::as_str) == Some("tool") {
+                if let Some(tid) = next.get("tool_call_id").and_then(Value::as_str) {
+                    seen_ids.insert(tid.to_string());
+                }
+                group_tail.push(next.clone());
+                j += 1;
+            } else if is_tool_image_user_message(next) {
+                group_tail.push(next.clone());
+                j += 1;
+            } else {
+                break;
+            }
+        }
+
+        let complete = expected_ids.iter().all(|id| seen_ids.contains(id));
+        if !complete {
+            break;
+        }
+
+        let mut rewritten_assistant = msg.clone();
+        if let Some(calls) = rewritten_assistant
+            .get_mut("tool_calls")
+            .and_then(Value::as_array_mut)
+        {
+            for call in calls {
+                if let Some(id) = call
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string)
+                {
+                    call["id"] = Value::String(namespace_checkpoint_call_id(&id, request_id));
+                }
+            }
+        }
+        out.push(rewritten_assistant);
+
+        for mut tool_msg in group_tail {
+            if tool_msg.get("role").and_then(Value::as_str) == Some("tool")
+                && let Some(tid) = tool_msg
+                    .get("tool_call_id")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string)
+            {
+                tool_msg["tool_call_id"] =
+                    Value::String(namespace_checkpoint_call_id(&tid, request_id));
+            }
+            out.push(tool_msg);
+        }
+
+        i = j;
+    }
+
+    out
+}
+
+/// Splice a stashed checkpoint of `(assistant(tool_calls) + tool)` messages
+/// into `conversation` right before the new user turn, ensuring a non-empty
+/// assistant message sits between the replayed tool outputs and the new user
+/// prompt so all providers accept the transcript.
+fn splice_turn_checkpoint(conversation: &mut Vec<Value>, checkpoint: Vec<Value>) {
+    if checkpoint.is_empty() {
+        return;
+    }
+    let Some(last_user_idx) = conversation
+        .iter()
+        .rposition(|m| m.get("role").and_then(Value::as_str) == Some("user"))
+    else {
+        return;
+    };
+
+    if last_user_idx > 0
+        && conversation[last_user_idx - 1]
+            .get("role")
+            .and_then(Value::as_str)
+            == Some("assistant")
+    {
+        let content_empty = conversation[last_user_idx - 1]
+            .get("content")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().is_empty())
+            .unwrap_or(true);
+        if content_empty {
+            conversation[last_user_idx - 1]["content"] =
+                Value::String("(Interrupted before completing response.)".to_string());
+        }
+        let insert_at = last_user_idx - 1;
+        conversation.splice(insert_at..insert_at, checkpoint);
+    } else {
+        let mut to_insert = checkpoint;
+        to_insert.push(json!({
+            "role": "assistant",
+            "content": "(Interrupted before completing response.)",
+        }));
+        conversation.splice(last_user_idx..last_user_idx, to_insert);
+    }
+}
+
+/// Cap stashed checkpoint messages on whole-round boundaries so we never leave
+/// orphaned `tool` messages at the start of the checkpoint.
+fn trim_checkpoint_messages(messages: &mut Vec<Value>, max_messages: usize) {
+    if messages.len() <= max_messages {
+        return;
+    }
+    let drop_at_least = messages.len() - max_messages;
+    if let Some(boundary) = messages
+        .iter()
+        .enumerate()
+        .skip(drop_at_least)
+        .find(|(_, m)| {
+            m.get("role").and_then(Value::as_str) == Some("assistant")
+                && m.get("tool_calls")
+                    .and_then(Value::as_array)
+                    .is_some_and(|arr| !arr.is_empty())
+        })
+        .map(|(idx, _)| idx)
+    {
+        messages.drain(..boundary);
+    } else {
+        messages.clear();
+    }
 }
 
 /// Whether the user asked for the turn to stop.
@@ -1454,7 +1710,13 @@ async fn run_loop_inner<'a>(
                         break;
                     }
                 }
-                Err(err) => return Err(err),
+                Err(err) => {
+                    if context.agent_scope == "main" {
+                        loop_state.checkpoint_messages =
+                            extract_turn_tool_messages(&conversation, context.request_id);
+                    }
+                    return Err(err);
+                }
             }
         }
 
@@ -1805,6 +2067,12 @@ async fn run_loop_inner<'a>(
         );
         loop_state.content.push_str(&notice);
         let _ = context.on_event.send(AgentEvent::Content { text: notice });
+    }
+
+    loop_state.hit_round_limit = hit_round_limit;
+    if (hit_round_limit || is_cancelled(context.cancelled)) && context.agent_scope == "main" {
+        loop_state.checkpoint_messages =
+            extract_turn_tool_messages(&conversation, context.request_id);
     }
 
     Ok(())
@@ -2601,11 +2869,7 @@ async fn run_delegate(
         label.clone(),
         started,
     );
-    let mut sub_state = LoopState {
-        content: String::new(),
-        thinking: String::new(),
-        tool_calls: Vec::new(),
-    };
+    let mut sub_state = LoopState::default();
 
     let sub_context = LoopContext {
         state: context.state,
@@ -2786,11 +3050,7 @@ async fn run_probe_approaches(
                     label.clone(),
                     started,
                 );
-                let mut sub_state = LoopState {
-                    content: String::new(),
-                    thinking: String::new(),
-                    tool_calls: Vec::new(),
-                };
+                let mut sub_state = LoopState::default();
 
                 let sub_context = LoopContext {
                     state: context.state,
@@ -3549,5 +3809,90 @@ mod tests {
         let prompt = build_system_prompt("/tmp/project", None, None, &[]);
         assert!(prompt.contains("Error recovery:"));
         assert!(prompt.contains("alternative"));
+    }
+
+    #[test]
+    fn extract_turn_tool_messages_keeps_complete_rounds_and_drops_incomplete_tail() {
+        let conversation = vec![
+            json!({ "role": "system", "content": "sys" }),
+            json!({ "role": "user", "content": "fix bug" }),
+            json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    { "id": "main/r0i0/c1", "type": "function", "function": { "name": "read_file", "arguments": { "path": "a.rs" } } }
+                ]
+            }),
+            json!({
+                "role": "tool",
+                "tool_call_id": "main/r0i0/c1",
+                "name": "read_file",
+                "content": "fn main() {}"
+            }),
+            // Incomplete trailing round (missing tool response for c2)
+            json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    { "id": "main/r1i0/c2", "type": "function", "function": { "name": "read_file", "arguments": { "path": "b.rs" } } }
+                ]
+            }),
+        ];
+
+        let extracted = extract_turn_tool_messages(&conversation, 42);
+        assert_eq!(extracted.len(), 2);
+        assert_eq!(extracted[0]["tool_calls"][0]["id"], "prev/42/main/r0i0/c1");
+        assert_eq!(extracted[1]["tool_call_id"], "prev/42/main/r0i0/c1");
+    }
+
+    #[test]
+    fn splice_turn_checkpoint_inserts_before_partial_assistant_and_fills_empty_content() {
+        let mut conversation = vec![
+            json!({ "role": "system", "content": "sys" }),
+            json!({ "role": "user", "content": "fix bug" }),
+            json!({ "role": "assistant", "content": "" }),
+            json!({ "role": "user", "content": "continue" }),
+        ];
+        let checkpoint = vec![
+            json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{ "id": "prev/1/c1", "type": "function", "function": { "name": "read_file", "arguments": {} } }]
+            }),
+            json!({
+                "role": "tool",
+                "tool_call_id": "prev/1/c1",
+                "name": "read_file",
+                "content": "file body"
+            }),
+        ];
+
+        splice_turn_checkpoint(&mut conversation, checkpoint);
+        assert_eq!(conversation.len(), 6);
+        assert_eq!(conversation[2]["role"], "assistant");
+        assert!(conversation[2]["tool_calls"].is_array());
+        assert_eq!(conversation[3]["role"], "tool");
+        assert_eq!(conversation[4]["role"], "assistant");
+        assert_eq!(
+            conversation[4]["content"],
+            "(Interrupted before completing response.)"
+        );
+        assert_eq!(conversation[5]["role"], "user");
+        assert_eq!(conversation[5]["content"], "continue");
+    }
+
+    #[test]
+    fn trim_checkpoint_messages_preserves_round_boundaries() {
+        let mut messages = vec![
+            json!({ "role": "assistant", "content": "", "tool_calls": [{ "id": "c1" }] }),
+            json!({ "role": "tool", "tool_call_id": "c1", "content": "r1" }),
+            json!({ "role": "assistant", "content": "", "tool_calls": [{ "id": "c2" }] }),
+            json!({ "role": "tool", "tool_call_id": "c2", "content": "r2" }),
+        ];
+        trim_checkpoint_messages(&mut messages, 2);
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0]["role"], "assistant");
+        assert_eq!(messages[0]["tool_calls"][0]["id"], "c2");
+        assert_eq!(messages[1]["tool_call_id"], "c2");
     }
 }

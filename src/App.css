@@ -2959,6 +2959,12 @@ kbd {
   color: var(--text-1);
 }
 
+.composer-skills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
 .composer-skill-chip {
   display: inline-flex;
   align-items: center;

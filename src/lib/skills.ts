@@ -21,7 +21,7 @@ export function skillSlashCommands(skills: SkillInfo[]): SlashCommandDef[] {
 }
 
 /**
- * Whether a message is an explicit `/<skill-name>` invocation.
+ * Whether a message starts with one or more explicit `/<skill-name>` invocations.
  *
  * A skill whose name collides with a built-in (`help`, `clear`, `diff`, …) is
  * not treated as an invocation: `validate_skill_name` does not exclude those
@@ -31,12 +31,43 @@ export function isSkillInvocation(
   text: string,
   skills: SkillInfo[]
 ): boolean {
-  return parseSkillInvocation(text, skills) !== null;
+  return parseSkillInvocations(text, skills).skillNames.length > 0;
+}
+
+/**
+ * Parse one or more leading `/<skill-name>` tokens if they match enabled,
+ * non-builtin skills. Returns the deduplicated skill names (in order) and the
+ * remaining task text.
+ */
+export function parseSkillInvocations(
+  text: string,
+  skills: SkillInfo[]
+): { skillNames: string[]; task: string } {
+  const enabledNames = new Set(
+    skills
+      .filter((skill) => skill.enabled && !isBuiltinCommandName(skill.name))
+      .map((skill) => skill.name)
+  );
+  const skillNames: string[] = [];
+  const seen = new Set<string>();
+  let remaining = text.trimStart();
+
+  while (remaining.startsWith("/")) {
+    const name = slashCommandName(remaining);
+    if (!name || !enabledNames.has(name)) break;
+    if (!seen.has(name)) {
+      seen.add(name);
+      skillNames.push(name);
+    }
+    remaining = remaining.slice(name.length + 1).trimStart();
+  }
+
+  return { skillNames, task: remaining };
 }
 
 /**
  * Parse a leading `/<skill-name> [task]` invocation if it matches an enabled,
- * non-builtin skill. Returns the skill name and remaining task text, or null.
+ * non-builtin skill. Returns the first skill name and remaining text, or null.
  */
 export function parseSkillInvocation(
   text: string,

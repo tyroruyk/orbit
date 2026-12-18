@@ -1449,3 +1449,20 @@ When changing:
 
 ### 19.3 Agent Skills Hardening
 - **Frontmatter, URLs & discovery (`src-tauri/src/agent/skills.rs`)**: Added support for multiline YAML block scalars (`|`, `>`) and indented YAML lists in `parse_skill_frontmatter`, GitHub browser `/tree/` and `/blob/` URLs in `parse_git_source`, underscore skill names in `validate_skill_name`, YAML-safe quoting in `create_skill`, symlink/build-dir skipping in `find_skill_dirs`, and enabled-skill hints on unknown `read_skill` lookups.
+
+---
+
+## 20. v0.3.2 Architecture Updates
+
+### 20.1 MCP STDIO PATH Resolution & Tool Schema Sanitization
+- **GUI-safe executable & `PATH` resolution (`src-tauri/src/agent/mcp.rs`)**: Added a cached `resolve_enriched_path()` (`tokio::sync::OnceCell`) that merges the user's login-shell `PATH` (3s timeout), current process `PATH`, and common user/Homebrew/runtime directories (`~/.local/bin`, `~/.cargo/bin`, `/opt/homebrew/bin`, `~/.volta/bin`, `~/.bun/bin`, `~/.nvm/versions/node/*/bin`, etc.). `StdioConnection::spawn` merges any server-specific `env.PATH` ahead of the enriched `PATH`, expands `~/` in `command` and `cwd`, and resolves executables via `resolve_command_path` so tools such as `uv` and `npx` work reliably from bundled desktop apps.
+- **OpenAI-compatible MCP schema & name normalization (`src-tauri/src/agent/mcp.rs`)**: Added `sanitize_tool_schema` to inline local `$ref`/`$defs`, flatten Pydantic-style `anyOf`/`oneOf`/`allOf` and nullable type arrays, strip unsupported keywords (`$schema`, `title`, `default`, `additionalProperties`, etc.), guarantee `properties` on `object` nodes and `items` on `array` nodes, and filter `required` to declared keys. Capped `format_mcp_tool_name` at 64 characters (deterministic FNV-1a hash suffix when truncated).
+
+### 20.2 Multi-Skill Invocation & Anywhere `/` Autocomplete
+- **Multi-skill backend matching (`src-tauri/src/agent/skills.rs`, `src-tauri/src/agent/mod.rs`)**: Replaced single-prefix `match_slash_skill` with `match_slash_skills`, scanning all whitespace-delimited `/<skill>` tokens anywhere in the user message (ignoring path-like tokens such as `/foo/bar`), deduplicating in order, and injecting each matched skill's `SKILL.md` body in both Code and Chat modes.
+- **Composer multi-skill chips & caret-aware `/` trigger (`src/lib/slashCommands.ts`, `src/lib/skills.ts`, `src/features/console/Composer.tsx`, `src/features/console/HarnessConsole.tsx`, `src/App.css`)**: Added `findSlashTrigger`, `removeSlashTrigger`, `CHAT_SLASH_COMMANDS`, and `parseSkillInvocations`. Replaced single `selectedSkillName` state with `selectedSkillNames: string[]` rendered in a wrapping `.composer-skills` container, enabled `/` autocomplete anywhere in the textarea (at start or after whitespace) in both Code and Chat modes, and preserved multi-skill chips across copy, paste, and undo.
+
+### 20.3 OpenAI Boundary Normalization, Checkpoints & Release Pipeline
+- **Single leading `system` message (`src-tauri/src/providers/mod.rs`)**: Updated `to_openai_messages` to fold all mid-conversation and trailing `role: "system"` messages into a single leading `system` message at index `0`, preventing `400 Bad Request` rejections on strict OpenAI-compatible servers.
+- **Turn checkpoint cleanup & readiness badge (`src-tauri/src/agent/commands.rs`, `src/lib/modelLabel.ts`, `src/features/console/HarnessConsole.tsx`)**: Cleared `turn_checkpoint` on session delete, archive, and `delete_agent_messages_from`; added `formatReadinessModelLabel` to tag Ollama models with `· Local` on the empty-console readiness badge.
+- **Direct updater download links (`.github/workflows/release.yml`)**: Added the `finalize-updater-json` job after `bundle` to rewrite GitHub API asset URLs in `latest.json` to direct `browser_download_url` links.

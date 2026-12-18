@@ -48,3 +48,23 @@ export function formatModelTitle(model: string | null | undefined): string {
   const name = trimmed.slice(separator + 2).trim();
   return provider && name ? `${name} · ${provider}` : name || provider;
 }
+
+/**
+ * Format a selected model key for the empty-console readiness badge.
+ *
+ * Local Ollama models are tagged with `· Local`; external providers show just
+ * the model name. Returns an empty string when no model is selected.
+ */
+export function formatReadinessModelLabel(
+  model: string | null | undefined
+): string {
+  const trimmed = (model ?? "").trim();
+  const label = formatModelLabel(trimmed);
+  if (!label) {
+    return "";
+  }
+
+  const separator = trimmed.indexOf("::");
+  const provider = separator >= 0 ? trimmed.slice(0, separator).trim() : "";
+  return provider === "ollama" ? `${label} · Local` : label;
+}

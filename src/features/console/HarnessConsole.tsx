@@ -11,11 +11,16 @@ import {
 import { bottomScrollTop, isNearBottom } from "../../lib/agentScroll";
 import { isFolderOverviewRequest } from "../../lib/chatIntent";
 import type { AgentModel } from "../../lib/externalProvider";
-import { SLASH_COMMANDS, parseSlashCommand } from "../../lib/slashCommands";
+import { formatReadinessModelLabel } from "../../lib/modelLabel";
+import {
+  CHAT_SLASH_COMMANDS,
+  SLASH_COMMANDS,
+  parseSlashCommand,
+} from "../../lib/slashCommands";
 import type { ArtifactItem } from "../../lib/artifacts";
 import {
   isSkillInvocation,
-  parseSkillInvocation,
+  parseSkillInvocations,
   SKILLS_CHANGED_EVENT,
 } from "../../lib/skills";
 import type { ThinkingPolicy } from "../../lib/thinking";
@@ -285,9 +290,7 @@ export default function HarnessConsole({
   const [meter, setMeter] = useState<MeterSnapshot | null>(null);
   const [todoNonce, setTodoNonce] = useState(0);
   const [skills, setSkills] = useState<SkillInfo[]>([]);
-  const [selectedSkillName, setSelectedSkillName] = useState<string | null>(
-    null
-  );
+  const [selectedSkillNames, setSelectedSkillNames] = useState<string[]>([]);
   const [indexingMetadataWorkspace, setIndexingMetadataWorkspace] = useState<
     string | null
   >(null);
@@ -406,6 +409,7 @@ export default function HarnessConsole({
    * reply has to be filed under the session that started it.
    */
   const streamingSessionIdRef = useRef<string | null>(null);
+  const streamingModelRef = useRef<string | null>(null);
   /**
    * The session currently on screen.
    *
@@ -468,7 +472,7 @@ export default function HarnessConsole({
           streamSourcesRef.current.length > 0
             ? [...streamSourcesRef.current]
             : undefined,
-        model: selectedModelKey,
+        model: streamingModelRef.current ?? selectedModelKey,
         startedAt: streamStartedAtRef.current,
       });
     };
@@ -503,6 +507,10 @@ export default function HarnessConsole({
     if (!streamingMsg) return null;
     if (!streamingReplyBelongsTo(streamingSessionIdRef.current, session?.id)) {
       return null;
+    }
+    const activeModel = streamingModelRef.current;
+    if (activeModel && !streamingMsg.model) {
+      return { ...streamingMsg, model: activeModel };
     }
     return streamingMsg;
   }, [streamingMsg, session?.id]);
@@ -863,14 +871,13 @@ export default function HarnessConsole({
           ? ""
           : cleanPrompt;
 
-      // Restore skill badge if the undone message invoked an enabled skill.
-      const parsedSkill =
-        mode === "code" ? parseSkillInvocation(restoredInput, skills) : null;
-      if (parsedSkill) {
-        setSelectedSkillName(parsedSkill.skillName);
-        setInput(parsedSkill.task);
+      // Restore skill badges if the undone message invoked enabled skills.
+      const parsedSkills = parseSkillInvocations(restoredInput, skills);
+      if (parsedSkills.skillNames.length > 0) {
+        setSelectedSkillNames(parsedSkills.skillNames);
+        setInput(parsedSkills.task);
       } else {
-        setSelectedSkillName(null);
+        setSelectedSkillNames([]);
         setInput(restoredInput);
       }
 
@@ -1043,13 +1050,19 @@ export default function HarnessConsole({
       if ((!trimmed && attachments.length === 0) || isStreaming) return;
       if (mode === "code" && !workspace) return;
 
-      // 1. Handle slash commands locally in Code mode (or /clear in Chat mode).
-      let parsed =
-        mode === "code"
-          ? parseSlashCommand(trimmed)
-          : trimmed === "/clear" || trimmed === "/new"
-          ? ({ kind: "clear" } as const)
-          : null;
+      // 1. Handle slash commands locally in Code mode (and /think, /clear, /help in Chat mode).
+      let parsed = parseSlashCommand(trimmed);
+      if (mode === "chat" && parsed) {
+        const isChatCmd =
+          parsed.kind === "think" ||
+          parsed.kind === "clear" ||
+          parsed.kind === "help" ||
+          (parsed.kind === "error" &&
+            /^\/think(?:\s|$)/i.test(trimmed));
+        if (!isChatCmd) {
+          parsed = null;
+        }
+      }
       // `/<skill-name>` is not a built-in, so `parseSlashCommand` reports it as
       // unknown — but the backend matches it against the installed skills and
       // injects the SKILL.md body. Dropping the parse result here is what lets
@@ -1059,6 +1072,7 @@ export default function HarnessConsole({
       }
       if (parsed) {
         setInput("");
+        setSelectedSkillNames([]);
         switch (parsed.kind) {
           case "profile":
             onSelectProfile(parsed.profile);
@@ -1088,9 +1102,13 @@ export default function HarnessConsole({
             onNewSession();
             return;
           case "help": {
+            const availableCommands =
+              mode === "code" ? SLASH_COMMANDS : CHAT_SLASH_COMMANDS;
             const helpMd = [
-              "**Harness Slash Commands**",
-              ...SLASH_COMMANDS.map(
+              mode === "code"
+                ? "**Harness Slash Commands**"
+                : "**Chat Slash Commands**",
+              ...availableCommands.map(
                 (c) => `- \`${c.usage}\` — ${c.description}`
               ),
             ].join("\n");
@@ -1202,6 +1220,7 @@ export default function HarnessConsole({
       // The reply is only persisted once the turn ends, so keep it aside for
       // the transcript reload to merge back in.
       streamingSessionIdRef.current = currentSessionId;
+      streamingModelRef.current = selectedModelKey || null;
       beginTurn();
       inFlightMessagesRef.current = [
         { sessionId: currentSessionId, message: userMsg },
@@ -1372,7 +1391,7 @@ export default function HarnessConsole({
               role: "assistant",
               content: "*(Stopped)*",
               thinking: finalThinking || undefined,
-              model: selectedModelKey,
+              model: streamingModelRef.current ?? selectedModelKey,
               durationMs: turnDurationMs,
             });
           } else if (
@@ -1423,7 +1442,7 @@ export default function HarnessConsole({
             thinking: finalThinking || undefined,
             toolCalls: finalTools.length > 0 ? finalTools : undefined,
             sources: finalSources,
-            model: selectedModelKey,
+            model: streamingModelRef.current ?? selectedModelKey,
             durationMs: turnDurationMs,
           };
           if (stillViewing) {
@@ -1473,7 +1492,7 @@ export default function HarnessConsole({
             thinking: partialThinking || undefined,
             toolCalls: partialTools.length > 0 ? partialTools : undefined,
             sources: partialSources,
-            model: selectedModelKey,
+            model: streamingModelRef.current ?? selectedModelKey,
             durationMs: turnDurationMs,
           });
           void invoke("append_agent_message", {
@@ -1521,6 +1540,7 @@ export default function HarnessConsole({
         );
         if (streamingSessionIdRef.current === currentSessionId) {
           streamingSessionIdRef.current = null;
+          streamingModelRef.current = null;
         }
         setIsStopping(false);
         setIsStreaming(false);
@@ -1733,12 +1753,8 @@ export default function HarnessConsole({
                     selectedModelKey ? "is-ready" : "is-warn"
                   }`}
                 />
-                {selectedModelKey
-                  ? selectedModelKey.startsWith("ollama:")
-                    ? `${selectedModelKey.slice(7)} · Local`
-                    : selectedModelKey.split(":").slice(1).join(":") ||
-                      selectedModelKey
-                  : "Select a model below"}
+                {formatReadinessModelLabel(selectedModelKey) ||
+                  "Select a model below"}
               </span>
             </div>
           </div>
@@ -1812,8 +1828,8 @@ export default function HarnessConsole({
           }
           workspaceFiles={workspaceFiles}
           skills={skills}
-          selectedSkillName={selectedSkillName}
-          onSelectSkillName={setSelectedSkillName}
+          selectedSkillNames={selectedSkillNames}
+          onSelectSkillNames={setSelectedSkillNames}
           models={models}
           selectedModelKey={selectedModelKey}
           supportsVision={supportsVision}

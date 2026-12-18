@@ -6,7 +6,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { formatModelLabel, formatModelTitle } from "./modelLabel.ts";
+import {
+  formatModelLabel,
+  formatModelTitle,
+  formatReadinessModelLabel,
+} from "./modelLabel.ts";
 
 test("a bare model name is shown as-is", () => {
   assert.equal(formatModelLabel("qwen3:8b"), "qwen3:8b");
@@ -45,4 +49,20 @@ test("a bare title is just the model", () => {
 test("an absent title is empty", () => {
   assert.equal(formatModelTitle(undefined), "");
   assert.equal(formatModelTitle(null), "");
+});
+
+test("readiness badge strips provider:: delimiter without leaving a leading colon", () => {
+  assert.equal(
+    formatReadinessModelLabel("ollama::qwen3:8b"),
+    "qwen3:8b · Local"
+  );
+  assert.equal(formatReadinessModelLabel("openai::gpt-5"), "gpt-5");
+  assert.equal(
+    formatReadinessModelLabel("anthropic::claude-sonnet-4-6"),
+    "claude-sonnet-4-6"
+  );
+  assert.equal(formatReadinessModelLabel("qwen3:8b"), "qwen3:8b");
+  assert.equal(formatReadinessModelLabel("ollama::"), "");
+  assert.equal(formatReadinessModelLabel(""), "");
+  assert.equal(formatReadinessModelLabel(null), "");
 });

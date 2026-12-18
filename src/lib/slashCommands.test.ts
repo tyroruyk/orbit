@@ -1,7 +1,16 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { filterSlashCommands, parseSlashCommand } from "./slashCommands.ts";
-import { isSkillInvocation, skillSlashCommands } from "./skills.ts";
+import {
+  filterSlashCommands,
+  findSlashTrigger,
+  parseSlashCommand,
+  removeSlashTrigger,
+} from "./slashCommands.ts";
+import {
+  isSkillInvocation,
+  parseSkillInvocations,
+  skillSlashCommands,
+} from "./skills.ts";
 import type { SkillInfo } from "./types.ts";
 
 function skill(overrides: Partial<SkillInfo>): SkillInfo {
@@ -112,4 +121,73 @@ test("recognises an explicit skill invocation", () => {
   assert.equal(isSkillInvocation("/help", skills), false);
   assert.equal(isSkillInvocation("/notathing", skills), false);
   assert.equal(isSkillInvocation("release-notes", skills), false);
+});
+
+test("finds slash triggers anywhere in input and ignores paths", () => {
+  assert.deepEqual(findSlashTrigger("/pr"), {
+    start: 0,
+    end: 3,
+    query: "pr",
+    atStart: true,
+  });
+  assert.deepEqual(findSlashTrigger("build a scene with /blen"), {
+    start: 19,
+    end: 24,
+    query: "blen",
+    atStart: false,
+  });
+  assert.deepEqual(findSlashTrigger("use /blen for this", 9), {
+    start: 4,
+    end: 9,
+    query: "blen",
+    atStart: false,
+  });
+  // File paths and URLs must not trigger slash autocomplete.
+  assert.equal(findSlashTrigger("check src/lib/skills"), null);
+  assert.equal(findSlashTrigger("visit https://example.com/foo"), null);
+});
+
+test("removes slash trigger cleanly without double spaces", () => {
+  const triggerMid = findSlashTrigger("use /blen for this", 9)!;
+  assert.deepEqual(removeSlashTrigger("use /blen for this", triggerMid), {
+    text: "use for this",
+    cursor: 4,
+  });
+
+  const triggerStart = findSlashTrigger("/blen build cube", 5)!;
+  assert.deepEqual(removeSlashTrigger("/blen build cube", triggerStart), {
+    text: "build cube",
+    cursor: 0,
+  });
+
+  const triggerEnd = findSlashTrigger("build cube /blen")!;
+  assert.deepEqual(removeSlashTrigger("build cube /blen", triggerEnd), {
+    text: "build cube ",
+    cursor: 11,
+  });
+});
+
+test("parses multiple leading skill invocations", () => {
+  const skills = [
+    skill({ name: "blender" }),
+    skill({ name: "ui-design" }),
+    skill({ name: "disabled-one", enabled: false }),
+    skill({ name: "help" }),
+  ];
+
+  assert.deepEqual(
+    parseSkillInvocations("/blender /ui-design /blender make a lamp", skills),
+    {
+      skillNames: ["blender", "ui-design"],
+      task: "make a lamp",
+    }
+  );
+  assert.deepEqual(parseSkillInvocations("/help test", skills), {
+    skillNames: [],
+    task: "/help test",
+  });
+  assert.deepEqual(parseSkillInvocations("/disabled-one test", skills), {
+    skillNames: [],
+    task: "/disabled-one test",
+  });
 });

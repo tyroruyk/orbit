@@ -10,6 +10,7 @@
 //! 3. `<ws>/.orbit/mcp.json`    (ORBIT workspace)
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -21,7 +22,7 @@ use serde_json::{Value, json};
 use sqlx::SqlitePool;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, OnceCell};
 
 use super::tools::ToolOutcome;
 
@@ -174,12 +175,30 @@ fn sanitize_tool_segment(raw: &str) -> String {
     }
 }
 
+const MAX_EXPOSED_TOOL_NAME_LEN: usize = 64;
+
+fn fnv1a_32(input: &str) -> u32 {
+    let mut hash: u32 = 0x811c_9dc5;
+    for b in input.as_bytes() {
+        hash ^= u32::from(*b);
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    hash
+}
+
 pub fn format_mcp_tool_name(server_name: &str, tool_name: &str) -> String {
-    format!(
+    let raw = format!(
         "mcp__{}__{}",
         sanitize_tool_segment(server_name),
         sanitize_tool_segment(tool_name)
-    )
+    );
+    if raw.len() <= MAX_EXPOSED_TOOL_NAME_LEN {
+        return raw;
+    }
+    // OpenAI-compatible APIs reject function names longer than 64 characters.
+    // Truncate to 55 chars + "_" + 8-char deterministic hash = 64 chars total.
+    let prefix: String = raw.chars().take(55).collect();
+    format!("{prefix}_{:08x}", fnv1a_32(&raw))
 }
 
 pub fn is_mcp_tool_name(name: &str) -> bool {
@@ -378,6 +397,249 @@ pub async fn set_server_enabled(
 }
 
 /* -------------------------------------------------------------------------- */
+/* Executable & PATH Resolution for GUI-spawned Stdio MCP Servers             */
+/* -------------------------------------------------------------------------- */
+
+static ENRICHED_PATH: OnceCell<OsString> = OnceCell::const_new();
+
+fn expand_tilde(raw: &str) -> PathBuf {
+    if raw == "~"
+        && let Some(home) = home_dir()
+    {
+        return home;
+    }
+    if let Some(rest) = raw.strip_prefix("~/")
+        && let Some(home) = home_dir()
+    {
+        return home.join(rest);
+    }
+    #[cfg(windows)]
+    if let Some(rest) = raw.strip_prefix("~\\")
+        && let Some(home) = home_dir()
+    {
+        return home.join(rest);
+    }
+    PathBuf::from(raw)
+}
+
+#[cfg(unix)]
+async fn read_login_shell_path() -> Option<OsString> {
+    let shell = std::env::var("SHELL")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            if cfg!(target_os = "macos") {
+                "/bin/zsh".to_string()
+            } else {
+                "/bin/sh".to_string()
+            }
+        });
+
+    let mut cmd = Command::new(&shell);
+    cmd.args(["-lc", r#"printf "%s" "$PATH""#])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+
+    let output = tokio::time::timeout(Duration::from_secs(3), cmd.output())
+        .await
+        .ok()?
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let raw = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if raw.is_empty() {
+        None
+    } else {
+        Some(OsString::from(raw))
+    }
+}
+
+fn push_unique_paths(dest: &mut Vec<PathBuf>, seen: &mut HashSet<PathBuf>, raw: &OsStr) {
+    for dir in std::env::split_paths(raw) {
+        if !dir.as_os_str().is_empty() && seen.insert(dir.clone()) {
+            dest.push(dir);
+        }
+    }
+}
+
+fn push_existing_dir(dest: &mut Vec<PathBuf>, seen: &mut HashSet<PathBuf>, dir: PathBuf) {
+    if dir.is_dir() && seen.insert(dir.clone()) {
+        dest.push(dir);
+    }
+}
+
+async fn build_enriched_path() -> OsString {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+
+    #[cfg(unix)]
+    if let Some(shell_path) = read_login_shell_path().await {
+        push_unique_paths(&mut dirs, &mut seen, &shell_path);
+    }
+
+    if let Some(current_path) = std::env::var_os("PATH") {
+        push_unique_paths(&mut dirs, &mut seen, &current_path);
+    }
+
+    #[cfg(unix)]
+    {
+        if let Some(home) = home_dir() {
+            for rel in [
+                ".local/bin",
+                ".cargo/bin",
+                ".volta/bin",
+                ".bun/bin",
+                ".deno/bin",
+                ".fnm/current/bin",
+                ".asdf/shims",
+                ".mise/shims",
+                ".local/share/mise/shims",
+                ".pyenv/shims",
+                "go/bin",
+            ] {
+                push_existing_dir(&mut dirs, &mut seen, home.join(rel));
+            }
+            let nvm_nodes = home.join(".nvm/versions/node");
+            if let Ok(entries) = fs::read_dir(&nvm_nodes) {
+                let mut versions: Vec<PathBuf> = entries
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| p.is_dir())
+                    .collect();
+                versions.sort();
+                if let Some(latest) = versions.pop() {
+                    push_existing_dir(&mut dirs, &mut seen, latest.join("bin"));
+                }
+            }
+        }
+        for sys in [
+            "/opt/homebrew/bin",
+            "/opt/homebrew/sbin",
+            "/usr/local/bin",
+            "/usr/local/sbin",
+            "/usr/bin",
+            "/bin",
+            "/usr/sbin",
+            "/sbin",
+        ] {
+            push_existing_dir(&mut dirs, &mut seen, PathBuf::from(sys));
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        if let Some(home) = home_dir() {
+            for rel in [
+                r".local\bin",
+                r".cargo\bin",
+                r"AppData\Local\Programs\uv",
+                r"AppData\Roaming\npm",
+            ] {
+                push_existing_dir(&mut dirs, &mut seen, home.join(rel));
+            }
+        }
+    }
+
+    std::env::join_paths(&dirs).unwrap_or_else(|_| std::env::var_os("PATH").unwrap_or_default())
+}
+
+async fn resolve_enriched_path() -> &'static OsString {
+    ENRICHED_PATH.get_or_init(build_enriched_path).await
+}
+
+fn merge_env_path(entry_env: &BTreeMap<String, String>, base_path: &OsStr) -> OsString {
+    let custom = entry_env.iter().find_map(|(k, v)| {
+        let is_path = if cfg!(windows) {
+            k.eq_ignore_ascii_case("PATH")
+        } else {
+            k == "PATH"
+        };
+        if is_path && !v.trim().is_empty() {
+            Some(OsStr::new(v.as_str()))
+        } else {
+            None
+        }
+    });
+    let Some(custom_path) = custom else {
+        return base_path.to_os_string();
+    };
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    push_unique_paths(&mut dirs, &mut seen, custom_path);
+    push_unique_paths(&mut dirs, &mut seen, base_path);
+    std::env::join_paths(&dirs).unwrap_or_else(|_| custom_path.to_os_string())
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn resolve_command_path(command: &str, search_path: &OsStr) -> PathBuf {
+    let expanded = expand_tilde(command);
+    if expanded.is_absolute() || expanded.components().count() > 1 {
+        return expanded;
+    }
+
+    #[cfg(windows)]
+    let exts: Vec<String> = if expanded.extension().is_some() {
+        vec![String::new()]
+    } else {
+        std::env::var("PATHEXT")
+            .unwrap_or_else(|_| ".EXE;.CMD;.BAT;.COM".to_string())
+            .split(';')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect()
+    };
+
+    for dir in std::env::split_paths(search_path) {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        #[cfg(windows)]
+        {
+            for ext in &exts {
+                let candidate = if ext.is_empty() {
+                    dir.join(&expanded)
+                } else {
+                    dir.join(format!("{}{}", expanded.to_string_lossy(), ext))
+                };
+                if is_executable_file(&candidate) {
+                    return candidate;
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let candidate = dir.join(&expanded);
+            if is_executable_file(&candidate) {
+                return candidate;
+            }
+        }
+    }
+
+    expanded
+}
+
+/* -------------------------------------------------------------------------- */
 /* Stdio & HTTP JSON-RPC 2.0 Transports                                       */
 /* -------------------------------------------------------------------------- */
 
@@ -398,9 +660,14 @@ impl StdioConnection {
             .filter(|s| !s.is_empty())
             .ok_or_else(|| "MCP stdio server is missing a command.".to_string())?;
 
-        let mut cmd = Command::new(command);
+        let base_path = resolve_enriched_path().await;
+        let effective_path = merge_env_path(&entry.env, base_path);
+        let resolved_command = resolve_command_path(command, &effective_path);
+
+        let mut cmd = Command::new(&resolved_command);
         cmd.args(&entry.args)
             .envs(&entry.env)
+            .env("PATH", &effective_path)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -411,14 +678,21 @@ impl StdioConnection {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            cmd.current_dir(entry_cwd);
+            cmd.current_dir(expand_tilde(entry_cwd));
         } else if let Some(dir) = cwd {
             cmd.current_dir(dir);
         }
 
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| format!("Failed to spawn MCP command '{command}': {e}"))?;
+        let mut child = cmd.spawn().map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                format!(
+                    "Failed to spawn MCP command '{command}': {e}. \
+                     Ensure '{command}' is installed or specify its full path in MCP settings."
+                )
+            } else {
+                format!("Failed to spawn MCP command '{command}': {e}")
+            }
+        })?;
         let stdin = child
             .stdin
             .take()
@@ -995,7 +1269,7 @@ impl McpManager {
                         } else {
                             format!("[MCP: {}] {}", server.name, tool.description)
                         },
-                        "parameters": tool.input_schema,
+                        "parameters": sanitize_tool_schema(&tool.input_schema),
                     }
                 }));
             }
@@ -1078,6 +1352,235 @@ impl McpManager {
             content_for_model: truncated,
         })
     }
+}
+
+/// Normalize an MCP tool's JSON Schema into the strict subset accepted by
+/// OpenAI-compatible chat-completions APIs (OpenAI, Gemini, Anthropic proxies,
+/// DeepSeek, Qwen, Groq, vLLM, etc.).
+///
+/// Python/FastMCP servers (like `blender-mcp`) emit Pydantic schemas with
+/// `anyOf` nullables, `$defs`/`$ref`, `title`, `default`, and `object` nodes
+/// missing `properties`, which strict providers reject with `400 Bad Request`.
+fn sanitize_tool_schema(schema: &Value) -> Value {
+    let defs = schema
+        .get("$defs")
+        .or_else(|| schema.get("definitions"))
+        .and_then(Value::as_object);
+
+    let mut sanitized = sanitize_schema_node(schema, defs, 0);
+    let Some(obj) = sanitized.as_object_mut() else {
+        return json!({ "type": "object", "properties": {} });
+    };
+    obj.insert("type".to_string(), Value::String("object".to_string()));
+    if !obj.get("properties").is_some_and(Value::is_object) {
+        obj.insert("properties".to_string(), json!({}));
+    }
+    sanitized
+}
+
+fn resolve_local_ref<'a>(
+    ref_str: &str,
+    defs: Option<&'a serde_json::Map<String, Value>>,
+) -> Option<&'a Value> {
+    let defs = defs?;
+    let key = ref_str
+        .strip_prefix("#/$defs/")
+        .or_else(|| ref_str.strip_prefix("#/definitions/"))?;
+    defs.get(key)
+}
+
+fn is_null_branch(node: &Value) -> bool {
+    node.get("type").and_then(Value::as_str) == Some("null")
+}
+
+fn sanitize_schema_node(
+    node: &Value,
+    defs: Option<&serde_json::Map<String, Value>>,
+    depth: usize,
+) -> Value {
+    if depth > 12 {
+        return json!({ "type": "string" });
+    }
+    let Some(obj) = node.as_object() else {
+        return json!({ "type": "string" });
+    };
+
+    // Resolve local `$ref` pointers (e.g. `#/$defs/Vector3`).
+    if let Some(ref_str) = obj.get("$ref").and_then(Value::as_str)
+        && let Some(target) = resolve_local_ref(ref_str, defs)
+    {
+        let mut resolved = sanitize_schema_node(target, defs, depth + 1);
+        if let Some(desc) = obj.get("description").and_then(Value::as_str)
+            && !desc.is_empty()
+            && let Some(res_obj) = resolved.as_object_mut()
+        {
+            res_obj
+                .entry("description".to_string())
+                .or_insert_with(|| Value::String(desc.to_string()));
+        }
+        return resolved;
+    }
+
+    // Flatten `anyOf` / `oneOf` (e.g. Pydantic's `Optional[T]` ->
+    // `{"anyOf": [{"type": "string"}, {"type": "null"}]}`).
+    if let Some(branches) = obj
+        .get("anyOf")
+        .or_else(|| obj.get("oneOf"))
+        .and_then(Value::as_array)
+    {
+        let non_null: Vec<&Value> = branches.iter().filter(|b| !is_null_branch(b)).collect();
+        let chosen = non_null.first().copied();
+        let mut resolved = match chosen {
+            Some(branch) => sanitize_schema_node(branch, defs, depth + 1),
+            None => json!({ "type": "string" }),
+        };
+        if let Some(desc) = obj.get("description").and_then(Value::as_str)
+            && !desc.is_empty()
+            && let Some(res_obj) = resolved.as_object_mut()
+        {
+            res_obj.insert("description".to_string(), Value::String(desc.to_string()));
+        }
+        return resolved;
+    }
+
+    // Flatten `allOf` by merging sanitized branches into one object schema.
+    if let Some(branches) = obj.get("allOf").and_then(Value::as_array)
+        && !branches.is_empty()
+    {
+        if branches.len() == 1 {
+            let mut resolved = sanitize_schema_node(&branches[0], defs, depth + 1);
+            if let Some(desc) = obj.get("description").and_then(Value::as_str)
+                && !desc.is_empty()
+                && let Some(res_obj) = resolved.as_object_mut()
+            {
+                res_obj.insert("description".to_string(), Value::String(desc.to_string()));
+            }
+            return resolved;
+        }
+        let mut merged_props = serde_json::Map::new();
+        let mut merged_req: Vec<String> = Vec::new();
+        for branch in branches {
+            let clean = sanitize_schema_node(branch, defs, depth + 1);
+            if let Some(props) = clean.get("properties").and_then(Value::as_object) {
+                for (k, v) in props {
+                    merged_props.insert(k.clone(), v.clone());
+                }
+            }
+            if let Some(req) = clean.get("required").and_then(Value::as_array) {
+                for r in req.iter().filter_map(Value::as_str) {
+                    if !merged_req.iter().any(|existing| existing == r) {
+                        merged_req.push(r.to_string());
+                    }
+                }
+            }
+        }
+        let mut out = serde_json::Map::new();
+        out.insert("type".to_string(), Value::String("object".to_string()));
+        if let Some(desc) = obj.get("description").and_then(Value::as_str)
+            && !desc.is_empty()
+        {
+            out.insert("description".to_string(), Value::String(desc.to_string()));
+        }
+        out.insert("properties".to_string(), Value::Object(merged_props));
+        if !merged_req.is_empty() {
+            out.insert(
+                "required".to_string(),
+                Value::Array(merged_req.into_iter().map(Value::String).collect()),
+            );
+        }
+        return Value::Object(out);
+    }
+
+    let mut out = serde_json::Map::new();
+
+    // Normalize `type` (handles string, JSON Schema type array `["string","null"]`,
+    // or missing `type` inferred from `properties` / `items` / `enum`).
+    let resolved_type = match obj.get("type") {
+        Some(Value::String(t)) if t != "null" => t.clone(),
+        Some(Value::Array(arr)) => arr
+            .iter()
+            .filter_map(Value::as_str)
+            .find(|t| *t != "null")
+            .unwrap_or("string")
+            .to_string(),
+        _ => {
+            if obj.contains_key("properties") {
+                "object".to_string()
+            } else if obj.contains_key("items") {
+                "array".to_string()
+            } else if let Some(first_enum) = obj
+                .get("enum")
+                .and_then(Value::as_array)
+                .and_then(|a| a.first())
+            {
+                if first_enum.is_boolean() {
+                    "boolean".to_string()
+                } else if first_enum.is_i64() || first_enum.is_u64() {
+                    "integer".to_string()
+                } else if first_enum.is_number() {
+                    "number".to_string()
+                } else {
+                    "string".to_string()
+                }
+            } else {
+                "string".to_string()
+            }
+        }
+    };
+    out.insert("type".to_string(), Value::String(resolved_type.clone()));
+
+    if let Some(desc) = obj.get("description").and_then(Value::as_str)
+        && !desc.is_empty()
+    {
+        out.insert("description".to_string(), Value::String(desc.to_string()));
+    }
+
+    if let Some(enum_vals) = obj.get("enum").and_then(Value::as_array) {
+        let non_null: Vec<Value> = enum_vals.iter().filter(|v| !v.is_null()).cloned().collect();
+        if !non_null.is_empty() {
+            out.insert("enum".to_string(), Value::Array(non_null));
+        }
+    } else if let Some(const_val) = obj.get("const")
+        && !const_val.is_null()
+    {
+        out.insert("enum".to_string(), Value::Array(vec![const_val.clone()]));
+    }
+
+    if resolved_type == "object" {
+        let mut clean_props = serde_json::Map::new();
+        if let Some(props) = obj.get("properties").and_then(Value::as_object) {
+            for (k, v) in props {
+                clean_props.insert(k.clone(), sanitize_schema_node(v, defs, depth + 1));
+            }
+        }
+        if let Some(req) = obj.get("required").and_then(Value::as_array) {
+            let mut clean_req = Vec::new();
+            for r in req.iter().filter_map(Value::as_str) {
+                if clean_props.contains_key(r)
+                    && !clean_req
+                        .iter()
+                        .any(|existing: &Value| existing.as_str() == Some(r))
+                {
+                    clean_req.push(Value::String(r.to_string()));
+                }
+            }
+            if !clean_req.is_empty() {
+                out.insert("required".to_string(), Value::Array(clean_req));
+            }
+        }
+        out.insert("properties".to_string(), Value::Object(clean_props));
+    } else if resolved_type == "array" {
+        let items = match obj.get("items") {
+            Some(Value::Object(_)) => sanitize_schema_node(&obj["items"], defs, depth + 1),
+            Some(Value::Array(tuple)) if !tuple.is_empty() => {
+                sanitize_schema_node(&tuple[0], defs, depth + 1)
+            }
+            _ => json!({ "type": "string" }),
+        };
+        out.insert("items".to_string(), items);
+    }
+
+    Value::Object(out)
 }
 
 fn parse_tools_list(server_name: &str, val: &Value) -> Vec<McpToolSummary> {
@@ -1463,5 +1966,91 @@ mod tests {
             ]
         });
         assert_eq!(format_mcp_call_result(&call_res), "pong");
+    }
+
+    #[test]
+    fn resolves_executable_from_search_path_and_merges_env_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin_dir = tmp.path().join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let fake_uv = bin_dir.join(if cfg!(windows) { "uv.exe" } else { "uv" });
+        fs::write(&fake_uv, "#!/bin/sh\necho ok\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&fake_uv, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let search_path = std::env::join_paths([&bin_dir]).unwrap();
+        let resolved = resolve_command_path("uv", &search_path);
+        assert_eq!(resolved, fake_uv);
+
+        let mut env = BTreeMap::new();
+        env.insert("PATH".to_string(), "/custom/first".to_string());
+        let merged = merge_env_path(&env, &search_path);
+        let parts: Vec<PathBuf> = std::env::split_paths(&merged).collect();
+        assert_eq!(parts[0], PathBuf::from("/custom/first"));
+        assert_eq!(parts[1], bin_dir);
+    }
+
+    #[test]
+    fn sanitizes_pydantic_mcp_tool_schemas_and_caps_long_names() {
+        let pydantic_schema = json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "$defs": {
+                "Color": {
+                    "type": "object",
+                    "title": "Color",
+                    "properties": {
+                        "r": { "type": "number", "default": 1.0 }
+                    },
+                    "required": ["r"]
+                }
+            },
+            "type": "object",
+            "title": "create_objectArguments",
+            "additionalProperties": false,
+            "properties": {
+                "name": {
+                    "anyOf": [{ "type": "string" }, { "type": "null" }],
+                    "default": null,
+                    "title": "Name",
+                    "description": "Object name"
+                },
+                "tags": {
+                    "type": "array"
+                },
+                "color": {
+                    "$ref": "#/$defs/Color",
+                    "description": "RGB color"
+                }
+            },
+            "required": ["name", "nonexistent_field"]
+        });
+
+        let clean = sanitize_tool_schema(&pydantic_schema);
+        assert_eq!(clean["type"], "object");
+        assert!(clean.get("$schema").is_none());
+        assert!(clean.get("$defs").is_none());
+        assert!(clean.get("title").is_none());
+        assert!(clean.get("additionalProperties").is_none());
+        assert_eq!(clean["properties"]["name"]["type"], "string");
+        assert_eq!(clean["properties"]["name"]["description"], "Object name");
+        assert!(clean["properties"]["name"].get("anyOf").is_none());
+        assert!(clean["properties"]["name"].get("default").is_none());
+        assert_eq!(clean["properties"]["tags"]["items"]["type"], "string");
+        assert_eq!(clean["properties"]["color"]["type"], "object");
+        assert_eq!(
+            clean["properties"]["color"]["properties"]["r"]["type"],
+            "number"
+        );
+        assert_eq!(clean["required"], json!(["name"]));
+
+        let long_name = format_mcp_tool_name(
+            "very_long_mcp_server_name",
+            "extremely_verbose_tool_name_that_exceeds_sixty_four_characters_total",
+        );
+        assert!(long_name.len() <= 64);
+        assert!(is_mcp_tool_name(&long_name));
     }
 }

@@ -15,8 +15,14 @@ import {
 } from "lucide-react";
 import CustomSelect from "../../components/CustomSelect";
 import type { AgentModel } from "../../lib/externalProvider";
-import { filterSlashCommands, type SlashCommandDef } from "../../lib/slashCommands";
-import { parseSkillInvocation, skillSlashCommands } from "../../lib/skills";
+import {
+  CHAT_SLASH_COMMANDS,
+  SLASH_COMMANDS,
+  findSlashTrigger,
+  removeSlashTrigger,
+  type SlashCommandDef,
+} from "../../lib/slashCommands";
+import { parseSkillInvocations, skillSlashCommands } from "../../lib/skills";
 import {
   thinkingPolicyDescription,
   type ThinkingLevel,
@@ -41,8 +47,8 @@ type ComposerProps = {
   placeholder: string;
   workspaceFiles: WorkspaceFileEntry[];
   skills?: SkillInfo[];
-  selectedSkillName?: string | null;
-  onSelectSkillName?: (name: string | null) => void;
+  selectedSkillNames?: string[];
+  onSelectSkillNames?: (names: string[]) => void;
   models: AgentModel[];
   selectedModelKey: string;
   supportsVision: boolean;
@@ -110,8 +116,8 @@ const Composer = memo(function Composer({
   placeholder,
   workspaceFiles,
   skills = [],
-  selectedSkillName: controlledSkillName,
-  onSelectSkillName,
+  selectedSkillNames: controlledSkillNames,
+  onSelectSkillNames,
   models,
   selectedModelKey,
   attachments,
@@ -139,22 +145,21 @@ const Composer = memo(function Composer({
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [selectedIndex, setSelectedIndex] = useState(0);
+  const [caretPos, setCaretPos] = useState<number>(value.length);
   /**
-   * The skill picked from the `/` list, held apart from the text.
+   * Skills picked from the `/` list, held apart from the text as chips.
    *
-   * A skill invocation is `/<name> <task>` as far as the backend is
-   * concerned, but typing the whole thing out leaves the popup open and the
-   * command sitting in the prompt. Keeping the name here renders it as a
-   * badge instead, and the prefix is only put back together on submit.
+   * Multiple skills can be combined on a single message: each picked skill
+   * renders as a badge and is prepended as `/<name>` tokens on submit.
    */
-  const [localSkillName, setLocalSkillName] = useState<string | null>(null);
-  const selectedSkillName =
-    controlledSkillName !== undefined ? controlledSkillName : localSkillName;
-  const setSelectedSkillName = (name: string | null) => {
-    if (onSelectSkillName) {
-      onSelectSkillName(name);
+  const [localSkillNames, setLocalSkillNames] = useState<string[]>([]);
+  const selectedSkillNames =
+    controlledSkillNames !== undefined ? controlledSkillNames : localSkillNames;
+  const setSelectedSkillNames = (names: string[]) => {
+    if (onSelectSkillNames) {
+      onSelectSkillNames(names);
     } else {
-      setLocalSkillName(name);
+      setLocalSkillNames(names);
     }
   };
 
@@ -179,26 +184,45 @@ const Composer = memo(function Composer({
     [models]
   );
 
-  const selectedSkill = useMemo(
-    () =>
-      mode === "code" && selectedSkillName
-        ? skills.find(
-            (skill) => skill.enabled && skill.name === selectedSkillName
-          ) ?? null
-        : null,
-    [mode, skills, selectedSkillName]
+  const selectedSkills = useMemo(() => {
+    const byName = new Map(
+      skills.filter((skill) => skill.enabled).map((skill) => [skill.name, skill])
+    );
+    const out: SkillInfo[] = [];
+    const seen = new Set<string>();
+    for (const name of selectedSkillNames) {
+      if (seen.has(name)) continue;
+      const skill = byName.get(name);
+      if (skill) {
+        seen.add(name);
+        out.push(skill);
+      }
+    }
+    return out;
+  }, [skills, selectedSkillNames]);
+
+  const effectiveCaret = Math.min(caretPos, value.length);
+  const slashTrigger = useMemo(
+    () => findSlashTrigger(value, effectiveCaret),
+    [value, effectiveCaret]
   );
 
-  // The popup is closed while a skill badge is up: the badge already means
-  // "this message is for that skill", so a second `/` could only be a task
-  // the skill is being asked to do. Removing the badge brings the list back.
-  const slashSuggestions = useMemo(
-    () =>
-      mode === "code" && !selectedSkill
-        ? filterSlashCommands(value, skillSlashCommands(skills))
-        : [],
-    [mode, value, skills, selectedSkill]
-  );
+  // `/` works anywhere in the prompt (at start or after whitespace), in both
+  // Code and Chat modes, and stays open for adding additional skills even when
+  // one or more skill chips are already selected.
+  const slashSuggestions = useMemo(() => {
+    if (!slashTrigger) return [];
+    const selectedSet = new Set(selectedSkills.map((s) => s.name));
+    const availableSkills = skillSlashCommands(skills).filter(
+      (s) => !selectedSet.has(s.name)
+    );
+    const builtins = mode === "code" ? SLASH_COMMANDS : CHAT_SLASH_COMMANDS;
+    const pool =
+      slashTrigger.atStart && selectedSkills.length === 0
+        ? [...builtins, ...availableSkills]
+        : availableSkills;
+    return pool.filter((c) => c.name.startsWith(slashTrigger.query));
+  }, [mode, slashTrigger, skills, selectedSkills]);
 
   // `@` mentions list files in the selected workspace. They are file-generic,
   // not code-specific — only the code *graph* needs source files — so they
@@ -224,24 +248,56 @@ const Composer = memo(function Composer({
   }, [activeSuggestionsCount, value]);
 
   function applySlash(cmd: SlashCommandDef) {
+    const trigger = slashTrigger ?? findSlashTrigger(value, effectiveCaret);
     if (cmd.kind === "skill") {
-      // A skill takes the rest of the prompt as its task, so the name moves
-      // into a badge and the text box is cleared for the task itself.
-      setSelectedSkillName(cmd.name);
-      onChange("");
-      textareaRef.current?.focus();
+      if (!selectedSkillNames.includes(cmd.name)) {
+        setSelectedSkillNames([...selectedSkillNames, cmd.name]);
+      }
+      if (trigger) {
+        const { text, cursor } = removeSlashTrigger(value, trigger);
+        onChange(text);
+        setCaretPos(cursor);
+        requestAnimationFrame(() => {
+          const el = textareaRef.current;
+          if (el) {
+            el.focus();
+            el.setSelectionRange(cursor, cursor);
+          }
+        });
+      } else {
+        textareaRef.current?.focus();
+      }
       return;
     }
-    const needsArg = cmd.name === "profile" || cmd.name === "probe";
-    onChange(needsArg ? `/${cmd.name} ` : `/${cmd.name}`);
-    textareaRef.current?.focus();
+    const needsArg =
+      cmd.name === "profile" || cmd.name === "probe" || cmd.name === "think";
+    const replacement = needsArg ? `/${cmd.name} ` : `/${cmd.name}`;
+    if (trigger) {
+      const next =
+        value.slice(0, trigger.start) + replacement + value.slice(trigger.end);
+      const nextCursor = trigger.start + replacement.length;
+      onChange(next);
+      setCaretPos(nextCursor);
+      requestAnimationFrame(() => {
+        const el = textareaRef.current;
+        if (el) {
+          el.focus();
+          el.setSelectionRange(nextCursor, nextCursor);
+        }
+      });
+    } else {
+      onChange(replacement);
+      setCaretPos(replacement.length);
+      textareaRef.current?.focus();
+    }
   }
 
-  /** What actually goes to the agent: the badge's skill, then the task. */
+  /** What actually goes to the agent: all selected skills, then the task. */
   function composedText(): string {
-    if (!selectedSkill) return value;
+    if (selectedSkills.length === 0) return value;
+    const prefix = selectedSkills.map((s) => `/${s.name}`).join(" ");
     const task = value.trim();
-    return task ? `/${selectedSkill.name} ${task}` : `/${selectedSkill.name}`;
+    return task ? `${prefix} ${task}` : prefix;
   }
 
   function submit() {
@@ -253,14 +309,14 @@ const Composer = memo(function Composer({
   }
 
   // A turn starting is the signal that the message was accepted. The paths
-  // that refuse one — no model, no workspace — never reach it, so the skill
-  // stays picked and the text is still there to send again.
+  // that refuse one — no model, no workspace — never reach it, so the skills
+  // stay picked and the text is still there to send again.
   useEffect(() => {
-    if (isStreaming) setSelectedSkillName(null);
+    if (isStreaming) setSelectedSkillNames([]);
   }, [isStreaming]);
 
-  function clearSkill() {
-    setSelectedSkillName(null);
+  function removeSkill(name: string) {
+    setSelectedSkillNames(selectedSkillNames.filter((n) => n !== name));
     textareaRef.current?.focus();
   }
 
@@ -298,6 +354,17 @@ const Composer = memo(function Composer({
           return;
         }
       }
+    }
+
+    if (
+      e.key === "Backspace" &&
+      value.length === 0 &&
+      selectedSkills.length > 0
+    ) {
+      e.preventDefault();
+      const last = selectedSkills[selectedSkills.length - 1];
+      removeSkill(last.name);
+      return;
     }
 
     if (e.key === "Enter" && !e.shiftKey) {
@@ -385,25 +452,28 @@ const Composer = memo(function Composer({
           </div>
         )}
 
-        {selectedSkill && (
-          <div
-            className="composer-skill-chip"
-            title={selectedSkill.description || undefined}
-          >
-            <BookOpen size={12} className="composer-skill-chip-icon" />
-            <span className="composer-skill-chip-name">
-              /{selectedSkill.name}
-            </span>
-            <span className="composer-skill-chip-label">Skill</span>
-            <button
-              type="button"
-              className="composer-attachment-remove"
-              onClick={clearSkill}
-              aria-label={`Remove skill ${selectedSkill.name}`}
-              disabled={disabled}
-            >
-              <X size={11} />
-            </button>
+        {selectedSkills.length > 0 && (
+          <div className="composer-skills">
+            {selectedSkills.map((skill) => (
+              <div
+                key={skill.name}
+                className="composer-skill-chip"
+                title={skill.description || undefined}
+              >
+                <BookOpen size={12} className="composer-skill-chip-icon" />
+                <span className="composer-skill-chip-name">/{skill.name}</span>
+                <span className="composer-skill-chip-label">Skill</span>
+                <button
+                  type="button"
+                  className="composer-attachment-remove"
+                  onClick={() => removeSkill(skill.name)}
+                  aria-label={`Remove skill ${skill.name}`}
+                  disabled={disabled}
+                >
+                  <X size={11} />
+                </button>
+              </div>
+            ))}
           </div>
         )}
 
@@ -444,10 +514,22 @@ const Composer = memo(function Composer({
           rows={1}
           value={value}
           disabled={disabled}
-          onChange={(e) => onChange(e.target.value)}
+          onChange={(e) => {
+            setCaretPos(e.target.selectionStart ?? e.target.value.length);
+            onChange(e.target.value);
+          }}
+          onClick={(e) => {
+            setCaretPos(e.currentTarget.selectionStart ?? value.length);
+          }}
+          onKeyUp={(e) => {
+            setCaretPos(e.currentTarget.selectionStart ?? value.length);
+          }}
+          onSelect={(e) => {
+            setCaretPos(e.currentTarget.selectionStart ?? value.length);
+          }}
           onKeyDown={handleKeyDown}
           onCopy={(e) => {
-            if (!selectedSkill) return;
+            if (selectedSkills.length === 0) return;
             const el = e.currentTarget;
             const selStart = el.selectionStart ?? 0;
             const selEnd = el.selectionEnd ?? 0;
@@ -468,24 +550,28 @@ const Composer = memo(function Composer({
               onAddAttachments(imageFiles);
               return;
             }
-            if (mode === "code" && !selectedSkill) {
-              const el = e.currentTarget;
-              const selStart = el.selectionStart ?? 0;
-              const selEnd = el.selectionEnd ?? 0;
-              const replacesAll =
-                value.length === 0 || (selStart === 0 && selEnd === value.length);
-              if (replacesAll) {
-                const pastedText = e.clipboardData.getData("text/plain");
-                const parsed = parseSkillInvocation(pastedText, skills);
-                if (parsed) {
-                  e.preventDefault();
-                  setSelectedSkillName(parsed.skillName);
-                  onChange(parsed.task);
-                }
+            const el = e.currentTarget;
+            const selStart = el.selectionStart ?? 0;
+            const selEnd = el.selectionEnd ?? 0;
+            const replacesAll =
+              value.length === 0 || (selStart === 0 && selEnd === value.length);
+            if (replacesAll) {
+              const pastedText = e.clipboardData.getData("text/plain");
+              const parsed = parseSkillInvocations(pastedText, skills);
+              if (parsed.skillNames.length > 0) {
+                e.preventDefault();
+                const merged = Array.from(
+                  new Set([...selectedSkillNames, ...parsed.skillNames])
+                );
+                setSelectedSkillNames(merged);
+                onChange(parsed.task);
+                setCaretPos(parsed.task.length);
               }
             }
           }}
-          placeholder={selectedSkill ? "Describe the task…" : placeholder}
+          placeholder={
+            selectedSkills.length > 0 ? "Describe the task…" : placeholder
+          }
           aria-label="Prompt input"
         />
 
@@ -640,7 +726,9 @@ const Composer = memo(function Composer({
                 className="composer-send-btn"
                 disabled={
                   disabled ||
-                  (!value.trim() && !selectedSkill && attachments.length === 0)
+                  (!value.trim() &&
+                    selectedSkills.length === 0 &&
+                    attachments.length === 0)
                 }
                 onClick={submit}
                 title="Send message (Enter)"

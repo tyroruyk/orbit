@@ -6,6 +6,15 @@ All notable changes and features in **ORBIT** are documented in this file.
 
 ---
 
+## v0.3.2
+
+### Highlights
+- **Reliable MCP STDIO Spawning & Schema Compatibility**: Enriched MCP stdio subprocess `PATH` resolution using the user's login shell plus common user/Homebrew/runtime binary directories (`~/.local/bin`, `~/.cargo/bin`, `/opt/homebrew/bin`, `~/.nvm`, etc.), resolving commands like `uv`, `uvx`, and `npx` when launched from a bundled GUI app and expanding `~/` paths. Added `sanitize_tool_schema` (inlining `$ref`/`$defs`, flattening Pydantic `anyOf`/`oneOf`/`allOf` nullables, stripping unsupported keywords, and ensuring valid `properties`/`items`) and capped exposed `mcp__<server>__<tool>` names at 64 characters to prevent `400 Bad Request` rejections from strict OpenAI-compatible providers.
+- **Multi-Skill Composer & `/` Anywhere in Chat**: Upgraded the composer to support attaching multiple skills per message as wrapping chips (with individual remove buttons, Backspace-to-remove, and multi-skill copy/paste/undo restoration) and enabled `/` autocomplete anywhere in the prompt (at start or after whitespace, based on caret position, ignoring paths/URLs) in both **Code** and **Chat** modes. Updated backend skill matching (`match_slash_skills`) to detect and inject all enabled `/<skill>` tokens anywhere in the user's message.
+- **OpenAI-Compatible System Message Normalization & Session Checkpoints**: Updated `to_openai_messages` to fold mid-conversation and trailing `role: "system"` messages (invoked skills, todos, retry/repeat nudges) into a single leading `system` message for strict OpenAI-compatible APIs. Cleared in-memory turn checkpoints on session delete, archive, and undo/retry, tagged local Ollama models with `· Local` on the empty-console readiness badge, and added a release-workflow step (`finalize-updater-json`) to rewrite `latest.json` updater URLs to direct download links.
+
+---
+
 ## v0.3.1
 
 ### Highlights

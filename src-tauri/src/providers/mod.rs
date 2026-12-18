@@ -39,11 +39,42 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 /// - A tool result is matched to its call by `tool_call_id`. The canonical
 ///   shape also carries `tool_name`, which this API does not know.
 ///
+/// - Strict OpenAI-compatible servers (Gemini, Anthropic proxies, Mistral,
+///   Qwen, DeepSeek, llama.cpp templates) reject `role: "system"` messages
+///   after the first message or multiple consecutive `system` messages, so all
+///   system messages are folded into a single leading `system` message.
+///
 /// So the translation lives here, at the boundary, rather than in the agent
 /// loop: the loop stays provider-agnostic and each server only ever sees the
 /// fields it documents.
 pub fn to_openai_messages(messages: &[Value]) -> Vec<Value> {
-    messages.iter().map(to_openai_message).collect()
+    let mut system_parts: Vec<String> = Vec::new();
+    let mut non_system: Vec<Value> = Vec::with_capacity(messages.len());
+
+    for message in messages {
+        if message.get("role").and_then(Value::as_str) == Some("system") {
+            if let Some(text) = message.get("content").and_then(Value::as_str) {
+                let trimmed = text.trim();
+                if !trimmed.is_empty() {
+                    system_parts.push(trimmed.to_string());
+                }
+            }
+            continue;
+        }
+        non_system.push(to_openai_message(message));
+    }
+
+    if system_parts.is_empty() {
+        return non_system;
+    }
+
+    let mut out = Vec::with_capacity(non_system.len() + 1);
+    out.push(json!({
+        "role": "system",
+        "content": system_parts.join("\n\n"),
+    }));
+    out.extend(non_system);
+    out
 }
 
 /// Render one message for an OpenAI-compatible server.
@@ -484,5 +515,27 @@ mod tests {
             to_ollama_messages(&[message]),
             vec![json!({ "role": "user", "content": "hello" })]
         );
+    }
+
+    #[test]
+    fn openai_folds_mid_and_trailing_system_messages_into_leading_system() {
+        let messages = vec![
+            json!({ "role": "system", "content": "Base prompt" }),
+            json!({ "role": "user", "content": "/seo /copy fix meta tags" }),
+            json!({ "role": "system", "content": "Skill 1 instructions" }),
+            json!({ "role": "system", "content": "Skill 2 instructions" }),
+            json!({ "role": "assistant", "content": "Working on it." }),
+            json!({ "role": "system", "content": "Active todos" }),
+        ];
+
+        let rendered = to_openai_messages(&messages);
+        assert_eq!(rendered.len(), 3);
+        assert_eq!(rendered[0]["role"], "system");
+        assert_eq!(
+            rendered[0]["content"],
+            "Base prompt\n\nSkill 1 instructions\n\nSkill 2 instructions\n\nActive todos"
+        );
+        assert_eq!(rendered[1]["role"], "user");
+        assert_eq!(rendered[2]["role"], "assistant");
     }
 }

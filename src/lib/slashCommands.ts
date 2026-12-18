@@ -57,6 +57,13 @@ export const SLASH_COMMANDS: SlashCommandDef[] = [
   },
 ];
 
+const CHAT_BUILTIN_NAMES = new Set(["think", "clear", "help"]);
+
+/** Built-in slash commands that apply in Chat mode. */
+export const CHAT_SLASH_COMMANDS: SlashCommandDef[] = SLASH_COMMANDS.filter(
+  (c) => CHAT_BUILTIN_NAMES.has(c.name)
+);
+
 export type ParsedSlashCommand =
   | { kind: "profile"; profile: HarnessProfile }
   | { kind: "think"; policy: ThinkingPolicy }
@@ -133,16 +140,69 @@ export function parseSlashCommand(input: string): ParsedSlashCommand | null {
   }
 }
 
+export type SlashTrigger = {
+  /** Index of the `/` character in the input string. */
+  start: number;
+  /** Index immediately after the typed token (usually the caret). */
+  end: number;
+  /** Lowercased query after `/` (without the `/`). */
+  query: string;
+  /** True when `/` is the first non-whitespace token in the input. */
+  atStart: boolean;
+};
+
+/**
+ * Find an active `/command` autocomplete trigger immediately before `cursor`.
+ *
+ * Matches `/` at the start of the input or after whitespace (never inside file
+ * paths like `src/lib` or URLs like `https://...`), so users can invoke `/`
+ * anywhere in the prompt.
+ */
+export function findSlashTrigger(
+  input: string,
+  cursor: number = input.length
+): SlashTrigger | null {
+  const safeCursor = Math.max(0, Math.min(cursor, input.length));
+  const before = input.slice(0, safeCursor);
+  const match = before.match(/(?:^|\s)\/([^\s/]*)$/);
+  if (!match) return null;
+  const query = match[1].toLowerCase();
+  const start = before.length - match[1].length - 1;
+  const atStart = input.slice(0, start).trim().length === 0;
+  return { start, end: safeCursor, query, atStart };
+}
+
+/**
+ * Remove a matched `/query` trigger from `input`, collapsing redundant spaces
+ * around the removal point and returning the updated text + cursor offset.
+ */
+export function removeSlashTrigger(
+  input: string,
+  trigger: SlashTrigger
+): { text: string; cursor: number } {
+  const before = input.slice(0, trigger.start);
+  const after = input.slice(trigger.end);
+
+  if (before.length === 0) {
+    const trimmedAfter = after.replace(/^\s+/, "");
+    return { text: trimmedAfter, cursor: 0 };
+  }
+  if (/\s$/.test(before) && /^\s/.test(after)) {
+    const trimmedAfter = after.replace(/^\s+/, "");
+    return { text: before + trimmedAfter, cursor: before.length };
+  }
+  return { text: before + after, cursor: before.length };
+}
+
 export function filterSlashCommands(
   query: string,
-  extra: SlashCommandDef[] = []
+  extra: SlashCommandDef[] = [],
+  builtins: SlashCommandDef[] = SLASH_COMMANDS
 ): SlashCommandDef[] {
-  const trimmed = query.trim();
-  if (!trimmed.startsWith("/") || trimmed.includes(" ")) return [];
-  const needle = trimmed.slice(1).toLowerCase();
-  return [...SLASH_COMMANDS, ...extra].filter((c) =>
-    c.name.startsWith(needle)
-  );
+  const trigger = findSlashTrigger(query);
+  if (!trigger) return [];
+  const pool = trigger.atStart ? [...builtins, ...extra] : extra;
+  return pool.filter((c) => c.name.startsWith(trigger.query));
 }
 
 /** The command name a `/`-prefixed message names, lowercased, or null. */

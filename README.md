@@ -8,7 +8,7 @@
 </p>
 
 <p align="center">
-  <a href="RELEASES.md"><img alt="Version" src="https://img.shields.io/badge/version-v0.3.1-8B7CF6?style=for-the-badge&labelColor=0B0B0C"></a>
+  <a href="RELEASES.md"><img alt="Version" src="https://img.shields.io/badge/version-v0.3.2-8B7CF6?style=for-the-badge&labelColor=0B0B0C"></a>
   <a href="https://github.com/tyroruyk/orbit"><img alt="Tauri + Rust" src="https://img.shields.io/badge/Tauri_2-Rust_+_React-FF8A2A?style=for-the-badge&labelColor=0B0B0C"></a>
   <a href="https://ollama.com"><img alt="Local Ollama" src="https://img.shields.io/badge/Ollama-Local_First-0E9FD8?style=for-the-badge&labelColor=0B0B0C"></a>
   <a href="LICENSE"><img alt="License: Apache 2.0" src="https://img.shields.io/badge/license-Apache_2.0-3A78FF?style=for-the-badge&labelColor=0B0B0C"></a>

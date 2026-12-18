@@ -436,26 +436,56 @@ pub fn roster_prompt(skills: &[SkillInfo]) -> String {
     out
 }
 
-/// Check if a user message starts with `/<skill-name>` and return the matching skill
-/// along with its full `SKILL.md` body.
+/// Find all enabled skills explicitly invoked via `/<skill-name>` anywhere in
+/// a user message (at the start of the message or preceded by whitespace).
+///
+/// Matches are returned in first-seen order, deduplicated by skill name, along
+/// with each skill's `SKILL.md` body.
+pub fn match_slash_skills<'a>(
+    skills: &'a [SkillInfo],
+    user_text: &str,
+) -> Vec<(&'a SkillInfo, String)> {
+    let mut matched = Vec::new();
+    let mut seen: HashSet<&str> = HashSet::new();
+
+    for token in user_text.split_whitespace() {
+        let Some(rest) = token.strip_prefix('/') else {
+            continue;
+        };
+        let raw_name: String = rest
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+            .collect();
+        // Ignore path-like tokens such as `/foo/bar` so file paths never
+        // accidentally invoke a skill named `foo`.
+        if raw_name.is_empty() || rest[raw_name.len()..].starts_with('/') {
+            continue;
+        }
+        let needle = raw_name.to_ascii_lowercase();
+        let Some(skill) = skills.iter().find(|s| s.enabled && s.name == needle) else {
+            continue;
+        };
+        if !seen.insert(skill.name.as_str()) {
+            continue;
+        }
+        let Ok(content) = fs::read_to_string(&skill.path) else {
+            continue;
+        };
+        let (_, body) = parse_skill_frontmatter(&content);
+        matched.push((skill, body));
+    }
+
+    matched
+}
+
+/// Check if a user message invokes a `/<skill-name>` and return the first
+/// matching skill along with its full `SKILL.md` body.
+#[allow(dead_code)]
 pub fn match_slash_skill<'a>(
     skills: &'a [SkillInfo],
     user_text: &str,
 ) -> Option<(&'a SkillInfo, String)> {
-    let trimmed = user_text.trim();
-    let rest = trimmed.strip_prefix('/')?;
-    let token = rest
-        .split_whitespace()
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    if token.is_empty() {
-        return None;
-    }
-    let skill = skills.iter().find(|s| s.enabled && s.name == token)?;
-    let content = fs::read_to_string(&skill.path).ok()?;
-    let (_, body) = parse_skill_frontmatter(&content);
-    Some((skill, body))
+    match_slash_skills(skills, user_text).into_iter().next()
 }
 
 /// Safely read `SKILL.md` (or a relative file inside the skill directory, such as
@@ -948,5 +978,53 @@ mod tests {
             validate_skill_name("generative_ui").unwrap(),
             "generative_ui"
         );
+    }
+
+    #[test]
+    fn matches_multiple_slash_skills_anywhere_in_message() {
+        let tmp = tempfile::tempdir().unwrap();
+        let make_skill = |name: &str, body: &str, enabled: bool| {
+            let dir = tmp.path().join(name);
+            fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("SKILL.md");
+            fs::write(
+                &path,
+                format!("---\nname: {name}\ndescription: {name}\n---\n{body}"),
+            )
+            .unwrap();
+            SkillInfo {
+                key: format!("workspace:orbit:{name}"),
+                name: name.into(),
+                description: name.into(),
+                scope: SkillScope::Workspace,
+                source: SkillSource::Orbit,
+                path: path.to_string_lossy().to_string(),
+                dir_path: dir.to_string_lossy().to_string(),
+                enabled,
+                allowed_tools: vec![],
+                disable_model_invocation: false,
+                license: None,
+                compatibility: None,
+                removable: true,
+            }
+        };
+
+        let skills = vec![
+            make_skill("blender", "Use Blender tools.", true),
+            make_skill("ui-design", "Design clean UI.", true),
+            make_skill("disabled-skill", "Should not run.", false),
+        ];
+
+        let hits = match_slash_skills(
+            &skills,
+            "Build a scene with /blender, /ui-design, /blender, /disabled-skill and /blender/path.py",
+        );
+        let names: Vec<&str> = hits.iter().map(|(s, _)| s.name.as_str()).collect();
+        assert_eq!(names, vec!["blender", "ui-design"]);
+        assert_eq!(hits[0].1, "Use Blender tools.");
+        assert_eq!(hits[1].1, "Design clean UI.");
+
+        // Pure file path `/blender/foo` should not trigger skill `blender`.
+        assert!(match_slash_skills(&skills, "Check /blender/foo.py").is_empty());
     }
 }

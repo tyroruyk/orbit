@@ -688,6 +688,7 @@ pub async fn delete_agent_session(
         return Err("This session is still running. Stop it before deleting.".into());
     }
 
+    state.clear_turn_checkpoint(&session_id);
     let pool = pool_for(&db);
     sessions::delete_session(&pool, &session_id).await
 }
@@ -707,6 +708,7 @@ pub async fn archive_agent_session(
         return Err("This session is still running. Stop it before archiving.".into());
     }
 
+    state.clear_turn_checkpoint(&session_id);
     let pool = pool_for(&db);
     sessions::set_session_archived(&pool, &session_id, true).await
 }
@@ -755,10 +757,12 @@ pub async fn append_agent_message(
 /// retried, from the user's question to the assistant's answer.
 #[tauri::command]
 pub async fn delete_agent_messages_from(
+    state: tauri::State<'_, AgentState>,
     db: tauri::State<'_, DbState>,
     session_id: String,
     from_id: i64,
 ) -> Result<(), String> {
+    state.clear_turn_checkpoint(session_id.trim());
     let pool = pool_for(&db);
     sessions::delete_messages_from(&pool, session_id.trim(), from_id).await
 }

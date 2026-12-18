@@ -182,3 +182,121 @@ jobs:
           releaseDraft: false
           prerelease: false
           args: ${{ matrix.args }}
+
+  finalize-updater-json:
+    needs: bundle
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Rewrite latest.json URLs to direct download links
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          node - <<'EOF'
+          async function main() {
+            const token = process.env.GITHUB_TOKEN;
+            const repo = process.env.GITHUB_REPOSITORY;
+            const tag = process.env.RELEASE_TAG;
+
+            const apiHeaders = {
+              Authorization: `Bearer ${token}`,
+              Accept: 'application/vnd.github+json',
+              'X-GitHub-Api-Version': '2022-11-28',
+              'User-Agent': 'orbit-release-workflow',
+            };
+
+            const releaseRes = await fetch(
+              `https://api.github.com/repos/${repo}/releases/tags/${encodeURIComponent(tag)}`,
+              { headers: apiHeaders }
+            );
+            if (!releaseRes.ok) {
+              throw new Error(
+                `Failed to fetch release ${tag}: ${releaseRes.status} ${await releaseRes.text()}`
+              );
+            }
+            const release = await releaseRes.json();
+
+            const assets = Array.isArray(release.assets) ? release.assets : [];
+            const latestAsset = assets.find((a) => a.name === 'latest.json');
+            if (!latestAsset) {
+              throw new Error(`latest.json not found in release ${tag}`);
+            }
+
+            const byId = new Map();
+            const byApiUrl = new Map();
+            for (const asset of assets) {
+              byId.set(String(asset.id), asset.browser_download_url);
+              if (asset.url) byApiUrl.set(asset.url, asset.browser_download_url);
+            }
+
+            const manifestRes = await fetch(latestAsset.url, {
+              headers: {
+                ...apiHeaders,
+                Accept: 'application/octet-stream',
+              },
+            });
+            if (!manifestRes.ok) {
+              throw new Error(
+                `Failed to download latest.json: ${manifestRes.status} ${await manifestRes.text()}`
+              );
+            }
+            const manifest = await manifestRes.json();
+
+            let rewritten = 0;
+            for (const [platform, entry] of Object.entries(manifest.platforms || {})) {
+              if (!entry || typeof entry.url !== 'string') continue;
+              const match = entry.url.match(/\/releases\/assets\/(\d+)$/);
+              const directUrl =
+                byApiUrl.get(entry.url) || (match ? byId.get(match[1]) : undefined);
+              if (match && !directUrl) {
+                throw new Error(
+                  `Could not resolve browser_download_url for ${platform}: ${entry.url}`
+                );
+              }
+              if (directUrl && directUrl !== entry.url) {
+                console.log(`${platform}: ${entry.url} -> ${directUrl}`);
+                entry.url = directUrl;
+                rewritten += 1;
+              }
+            }
+
+            if (rewritten === 0) {
+              console.log('All latest.json platform URLs already use direct download links.');
+              return;
+            }
+
+            const delRes = await fetch(latestAsset.url, {
+              method: 'DELETE',
+              headers: apiHeaders,
+            });
+            if (!delRes.ok) {
+              throw new Error(
+                `Failed to delete old latest.json: ${delRes.status} ${await delRes.text()}`
+              );
+            }
+
+            const uploadBase = release.upload_url.replace(/\{[^}]*\}$/, '');
+            const uploadRes = await fetch(`${uploadBase}?name=latest.json`, {
+              method: 'POST',
+              headers: {
+                ...apiHeaders,
+                'Content-Type': 'application/json',
+              },
+              body: `${JSON.stringify(manifest, null, 2)}\n`,
+            });
+            if (!uploadRes.ok) {
+              throw new Error(
+                `Failed to upload rewritten latest.json: ${uploadRes.status} ${await uploadRes.text()}`
+              );
+            }
+
+            console.log(`Rewrote ${rewritten} updater URLs in latest.json for ${tag}.`);
+          }
+
+          main().catch((err) => {
+            console.error(err);
+            process.exit(1);
+          });
+          EOF
