@@ -6,6 +6,18 @@ All notable changes and features in **ORBIT** are documented in this file.
 
 ---
 
+## v0.3.3
+
+### Highlights
+- **Pure-Rust Designer Document Generation (`generate_document`)**: Added native offline generation for **PDF (`.pdf`), Word (`.docx`), PowerPoint (`.pptx`), and Excel (`.xlsx`)** with zero external runtime dependencies (no Python, Pandoc, or LibreOffice). Includes 6 curated visual themes (`modern`, `executive`, `editorial`, `dark`, `forest`, `minimal`) plus custom hex `accent_color` overrides:
+  - **PDF & DOCX**: Optional full-bleed cover pages (`cover_page`), 2–4 column KPI metric summary cards (`metrics`), Markdown callout boxes (`> [!NOTE]`, `> [!TIP]`, `> [!IMPORTANT]`, `> [!WARNING]`, quotes), native vector LaTeX math (`$...$` inline & `$$...$$` display equation cards with stacked `\frac`, `\sqrt`, `\ce{...}` chemistry, true superscripts/subscripts, Greek `/Symbol` glyphs, and vector arrows/equilibrium harpoons `⇌`), theme-colored zebra-striped tables, fenced code blocks, running headers/footers, and `letter`/`a4` + `portrait`/`landscape` page setup.
+  - **PowerPoint (`.pptx`)**: 16:9 widescreen decks with 6 layouts (`cover`, `section`, `content`, `two_column`, `metrics`, `quote`), speaker notes, and automatic Markdown-to-slides fallback.
+  - **Excel (`.xlsx`)**: Multi-sheet workbooks with merged title/subtitle banners, theme-colored headers, frozen header panes, auto-filters, zebra striping, automatic currency (`$#,##0.00`) & percentage (`0.0%`) formatting, formulas (`=SUM(...)`), styled Total/Summary rows, and Markdown table/CSV fallback.
+- **Direct Document Reading via `read_file` & Enhanced Extraction**: Upgraded `read_file` to natively extract and paginate **`.pdf`, `.docx`, `.pptx`, `.xlsx`, and `.rtf`** files (up to `MAX_DOCUMENT_BYTES`) with line numbers and format metadata in both **Code** and workspace-attached **Chat** modes, offloaded to `spawn_blocking`. Enhanced `extraction.rs` to also extract PowerPoint speaker notes (`ppt/notesSlides/notesSlide*.xml`) and real Excel worksheet tab names (`xl/workbook.xml`).
+- **Chat & Code Mode Tooling & Permission Parity**: Exposed `read_file`, `generate_document` (with `create_document`/`export_document` aliases), and `doc_toc`/`doc_search`/`doc_read_range` cleanly in Chat mode allowlists when a workspace is attached, wired `generate_document` into `HarnessProfile::Hybrid`, workspace symlink/containment guards, approval gating, permission rules, and console UI mutation refresh.
+
+---
+
 ## v0.3.2
 
 ### Highlights

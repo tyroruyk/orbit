@@ -442,9 +442,13 @@ fn extract_ooxml(path: &Path, kind: OoxmlKind) -> Result<ExtractedText, String> 
                             || name == "word/endnotes.xml"))
                         && name.ends_with(".xml")
             }
-            OoxmlKind::PowerPoint => name
-                .strip_prefix("ppt/slides/slide")
-                .is_some_and(|suffix| suffix.strip_suffix(".xml").is_some()),
+            OoxmlKind::PowerPoint => {
+                name.strip_prefix("ppt/slides/slide")
+                    .is_some_and(|suffix| suffix.strip_suffix(".xml").is_some())
+                    || name
+                        .strip_prefix("ppt/notesSlides/notesSlide")
+                        .is_some_and(|suffix| suffix.strip_suffix(".xml").is_some())
+            }
         };
 
         if include {
@@ -465,10 +469,21 @@ fn extract_ooxml(path: &Path, kind: OoxmlKind) -> Result<ExtractedText, String> 
     match kind {
         OoxmlKind::Word => parts.sort_by(|left, right| left.0.cmp(&right.0)),
         OoxmlKind::PowerPoint => parts.sort_by_key(|(name, _)| {
-            name.strip_prefix("ppt/slides/slide")
+            if let Some(num) = name
+                .strip_prefix("ppt/slides/slide")
                 .and_then(|suffix| suffix.strip_suffix(".xml"))
                 .and_then(|number| number.parse::<u32>().ok())
-                .unwrap_or(u32::MAX)
+            {
+                (num, 0u8)
+            } else if let Some(num) = name
+                .strip_prefix("ppt/notesSlides/notesSlide")
+                .and_then(|suffix| suffix.strip_suffix(".xml"))
+                .and_then(|number| number.parse::<u32>().ok())
+            {
+                (num, 1u8)
+            } else {
+                (u32::MAX, 2u8)
+            }
         }),
     }
 
@@ -583,6 +598,7 @@ fn extract_spreadsheet(path: &Path) -> Result<Option<ExtractedText>, String> {
     let mut archive =
         ZipArchive::new(file).map_err(|error| format!("invalid spreadsheet file: {error}"))?;
     let mut shared_strings_index = None;
+    let mut workbook_index = None;
     let mut worksheets = Vec::new();
 
     for index in 0..archive.len() {
@@ -593,6 +609,8 @@ fn extract_spreadsheet(path: &Path) -> Result<Option<ExtractedText>, String> {
 
         if name == "xl/sharedStrings.xml" {
             shared_strings_index = Some(index);
+        } else if name == "xl/workbook.xml" {
+            workbook_index = Some(index);
         } else if name.starts_with("xl/worksheets/sheet") && name.ends_with(".xml") {
             worksheets.push((name, index));
         }
@@ -609,6 +627,22 @@ fn extract_spreadsheet(path: &Path) -> Result<Option<ExtractedText>, String> {
     let shared_strings = if let Some(index) = shared_strings_index {
         let xml = read_xml_part(&mut archive, index, &mut total_part_bytes)?;
         parse_shared_strings(&xml)?
+    } else {
+        Vec::new()
+    };
+
+    let sheet_names: Vec<String> = if let Some(index) = workbook_index {
+        read_xml_part(&mut archive, index, &mut total_part_bytes)
+            .ok()
+            .and_then(|xml| {
+                parse_xml(&xml, "workbook").ok().map(|doc| {
+                    doc.descendants()
+                        .filter(|node| node.is_element() && node.tag_name().name() == "sheet")
+                        .filter_map(|node| node.attribute("name").map(str::to_string))
+                        .collect()
+                })
+            })
+            .unwrap_or_default()
     } else {
         Vec::new()
     };
@@ -632,11 +666,11 @@ fn extract_spreadsheet(path: &Path) -> Result<Option<ExtractedText>, String> {
                 break;
             }
         }
-        if append_limited(
-            &mut output,
-            &format!("Sheet {}", sheet_index + 1),
-            MAX_FILE_CONTENT_BYTES,
-        ) {
+        let sheet_heading = sheet_names
+            .get(sheet_index)
+            .cloned()
+            .unwrap_or_else(|| format!("Sheet {}", sheet_index + 1));
+        if append_limited(&mut output, &sheet_heading, MAX_FILE_CONTENT_BYTES) {
             truncated = true;
             break;
         }

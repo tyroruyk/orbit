@@ -1346,6 +1346,7 @@ export default function HarnessConsole({
           (t) =>
             t.name === "write_file" ||
             t.name === "edit_file" ||
+            t.name === "generate_document" ||
             t.name === "run_command"
         );
 

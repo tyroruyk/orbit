@@ -994,7 +994,8 @@ fn rule_target(tool: &str, arguments: &Value) -> Option<String> {
             .get("command")
             .and_then(|value| value.as_str())
             .map(|value| value.to_string()),
-        "read_file" | "write_file" | "edit_file" | "Read" | "Write" | "Edit" => arguments
+        "read_file" | "write_file" | "edit_file" | "generate_document" | "Read" | "Write"
+        | "Edit" => arguments
             .get("path")
             .and_then(|value| value.as_str())
             .map(|value| value.to_string()),
@@ -1019,6 +1020,7 @@ fn canonical_tool(tool: &str) -> &str {
         "read" => "read_file",
         "write" => "write_file",
         "edit" | "multiedit" | "notebookedit" => "edit_file",
+        "create_document" | "export_document" => "generate_document",
         _ => tool,
     }
 }

@@ -651,6 +651,8 @@ function toolActivityLabel(trace: ToolExecutionTrace): string {
     case "edit_file":
     case "write_file":
       return "Editing file...";
+    case "generate_document":
+      return "Generating document...";
     case "read_file":
       return "Reading file...";
     case "run_command":

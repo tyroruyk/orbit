@@ -93,6 +93,7 @@ impl HarnessProfile {
                 "read_file",
                 "edit_file",
                 "write_file",
+                "generate_document",
                 "list_dir",
                 "search_code",
                 "search_workspace",
@@ -591,14 +592,15 @@ pub fn build_system_prompt_for_profile(
         ),
         HarnessProfile::Hybrid => String::from(
             "You are ORBIT's Coding Agent running locally inside the user's workspace.\n\
-             You have dedicated file tools (`read_file`, `edit_file`, `write_file`, `list_dir`, \
-             `search_code`), deterministic Code Knowledge Graph tools (`find_symbol`, `query_graph`, \
+             You have dedicated file tools (`read_file`, `edit_file`, `write_file`, `generate_document`, \
+             `list_dir`, `search_code`), deterministic Code Knowledge Graph tools (`find_symbol`, `query_graph`, \
              `explain_symbol`, `get_callers`, `get_callees`, `find_path`), `run_command` for builds, \
              tests, and git, and `manage_context` to control your context window when `[METER]` \
              shows high usage.\n\n\
              Work autonomously and efficiently:\n\
-             - Prefer `read_file`, `edit_file`, `write_file`, and `search_code` over shell commands \
-             for inspecting and editing files (they are faster, safer, and preserve diff/undo history).\n\
+             - Prefer `read_file` (supports code, text, images, PDF, DOCX, PPTX, XLSX, RTF), `edit_file`, \
+             `write_file`, `generate_document` (creates native PDF, DOCX, PPTX, XLSX), and `search_code` \
+             over shell commands for inspecting and editing files (they are faster, safer, and preserve diff/undo history).\n\
              - Batch independent read/search/graph tool calls in the same round — ORBIT executes \
              read-only calls in parallel.\n\
              - Verify changes directly (tests/build), cite exact file paths and line numbers, and \
@@ -607,9 +609,11 @@ pub fn build_system_prompt_for_profile(
         HarnessProfile::Auto | HarnessProfile::Guided => String::from(
             "You are ORBIT's Coding Agent, running locally on the user's machine.\n\
              You are exploring and working in a real codebase.\n\n\
-             You have read-only inspection tools, `run_command` to execute shell commands inside \
+             You have read-only inspection tools (`read_file` also reads PDF, DOCX, PPTX, XLSX, RTF, and images), \
+             `run_command` to execute shell commands inside \
              the workspace (for example to run tests, builds, linters, or git commands), \
-             `write_file` / `edit_file` to change files, and `manage_context` to compact or prune \
+             `write_file` / `edit_file` to change files, `generate_document` to create native PDF, DOCX, PPTX, or XLSX files, \
+             and `manage_context` to compact or prune \
              your own context when `[METER]` reports high usage. Depending on the user's mode, shell \
              commands and file changes either run automatically (autopilot) or wait for the user \
              to approve or reject them. When a file change needs approval, the user sees the diff \
@@ -746,7 +750,11 @@ fn decide(
         CommandMode::Approve | CommandMode::Rules => {
             // Read-only tools need no approval; anything that can change the
             // system does.
-            if tool == "run_command" || tool == "write_file" || tool == "edit_file" {
+            if tool == "run_command"
+                || tool == "write_file"
+                || tool == "edit_file"
+                || tool == "generate_document"
+            {
                 Gate::Ask
             } else {
                 Gate::Proceed
@@ -876,9 +884,14 @@ pub async fn run_agent_turn(
                 "todo_list".to_string(),
                 "todo_add".to_string(),
                 "todo_update".to_string(),
+                "doc_toc".to_string(),
+                "doc_search".to_string(),
+                "doc_read_range".to_string(),
             ];
             if chat_ctx.has_workspace {
                 allowed.push("search_workspace".to_string());
+                allowed.push("read_file".to_string());
+                allowed.push("generate_document".to_string());
             }
             if chat_ctx.web_search {
                 allowed.push("web_search".to_string());
@@ -2465,12 +2478,17 @@ async fn run_tool_call(
                     images.push(data_url);
                     Ok(outcome)
                 }
-                Ok(None) => tools::execute_tool(
-                    context.workspace,
-                    context.graph,
-                    canonical_name,
-                    &call.arguments,
-                ),
+                Ok(None) => {
+                    let workspace = context.workspace.clone();
+                    let name = canonical_name.to_string();
+                    let args = call.arguments.clone();
+                    tokio::task::spawn_blocking(move || {
+                        tools::execute_tool(&workspace, None, &name, &args)
+                    })
+                    .await
+                    .map_err(|err| format!("Tool worker failed: {err}"))
+                    .and_then(|res| res)
+                }
                 Err(message) => Err(message),
             }
         } else if canonical_name == "delegate" {
@@ -2507,7 +2525,13 @@ async fn run_tool_call(
             tools::fetch_url(&call.arguments).await
         } else if matches!(
             canonical_name,
-            "read_file" | "list_dir" | "search_code" | "run_command" | "write_file" | "edit_file"
+            "read_file"
+                | "list_dir"
+                | "search_code"
+                | "run_command"
+                | "write_file"
+                | "edit_file"
+                | "generate_document"
         ) {
             let workspace = context.workspace.clone();
             let name = canonical_name.to_string();
@@ -3776,6 +3800,7 @@ mod tests {
             "read_file",
             "edit_file",
             "write_file",
+            "generate_document",
             "list_dir",
             "search_code",
             "run_command",
@@ -3799,6 +3824,7 @@ mod tests {
 
         assert!(!is_parallel_safe_tool("edit_file"));
         assert!(!is_parallel_safe_tool("write_file"));
+        assert!(!is_parallel_safe_tool("generate_document"));
         assert!(!is_parallel_safe_tool("run_command"));
         assert!(!is_parallel_safe_tool("manage_context"));
         assert!(!is_parallel_safe_tool("todo_add"));

@@ -83,7 +83,7 @@ pub fn tool_definitions() -> Vec<Value> {
             "type": "function",
             "function": {
                 "name": "read_file",
-                "description": "Read a source file from the workspace. Returns the lines with their line numbers so you can cite exact locations. Use offset and limit to page through a large file.",
+                "description": "Read a file from the workspace (source code, text, images, or documents: PDF, DOCX, PPTX, XLSX, RTF). Returns lines with line numbers so you can cite exact locations. Use offset and limit to page through large files.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -276,6 +276,7 @@ pub fn tool_definitions() -> Vec<Value> {
                 }
             }
         }),
+        generate_document_tool_definition(),
         json!({
             "type": "function",
             "function": {
@@ -370,7 +371,146 @@ fn todo_tool_definitions() -> Vec<Value> {
     ]
 }
 
-/// Tool definitions exposed in Chat mode (read-only utility tools + optional folder search).
+/// Tool schema for `generate_document`, shared by Code and Chat modes.
+fn generate_document_tool_definition() -> Value {
+    let metric_item_schema = json!({
+        "type": "object",
+        "properties": {
+            "label": { "type": "string" },
+            "value": { "type": "string" },
+            "delta": { "type": "string", "description": "Optional trend or sub-label, e.g. '+18% QoQ'." }
+        },
+        "required": ["label", "value"]
+    });
+
+    let slides_schema = json!({
+        "type": "array",
+        "description": "Structured designer slides for PPTX presentations.",
+        "items": {
+            "type": "object",
+            "properties": {
+                "title": { "type": "string" },
+                "subtitle": { "type": "string" },
+                "layout": {
+                    "type": "string",
+                    "enum": ["cover", "section", "content", "two_column", "metrics", "quote"],
+                    "description": "Slide visual layout (auto-inferred if omitted)."
+                },
+                "bullets": { "type": "array", "items": { "type": "string" } },
+                "body": { "type": "string" },
+                "left_title": { "type": "string" },
+                "left_bullets": { "type": "array", "items": { "type": "string" } },
+                "left_body": { "type": "string" },
+                "right_title": { "type": "string" },
+                "right_bullets": { "type": "array", "items": { "type": "string" } },
+                "right_body": { "type": "string" },
+                "metrics": { "type": "array", "items": metric_item_schema },
+                "quote": { "type": "string" },
+                "attribution": { "type": "string" },
+                "table": {
+                    "type": "object",
+                    "properties": {
+                        "headers": { "type": "array", "items": { "type": "string" } },
+                        "rows": { "type": "array", "items": { "type": "array", "items": { "type": "string" } } }
+                    }
+                },
+                "notes": { "type": "string", "description": "Optional speaker notes." }
+            },
+            "required": ["title"]
+        }
+    });
+
+    let sheets_schema = json!({
+        "type": "array",
+        "description": "Structured worksheets for XLSX workbooks.",
+        "items": {
+            "type": "object",
+            "properties": {
+                "name": { "type": "string", "description": "Worksheet tab name." },
+                "title": { "type": "string", "description": "Optional merged title banner above the table." },
+                "subtitle": { "type": "string", "description": "Optional subtitle under the banner." },
+                "headers": { "type": "array", "items": { "type": "string" } },
+                "rows": {
+                    "type": "array",
+                    "description": "Rows of cell values (strings, numbers, booleans, currency like '$1,250.50', percent like '42.5%', or Excel formulas starting with '='). Rows starting with 'Total' get summary styling.",
+                    "items": { "type": "array" }
+                }
+            },
+            "required": ["name"]
+        }
+    });
+
+    json!({
+        "type": "function",
+        "function": {
+            "name": "generate_document",
+            "description": "Generate a designer-grade native PDF (.pdf), Word document (.docx), PowerPoint presentation (.pptx), or Excel workbook (.xlsx) inside the workspace. Choose a fitting 'theme' and layout components based on the user's need (e.g. 'executive' + cover_page + metrics for board reports/proposals, 'editorial' for essays/briefs, 'dark' + multi-layout slides for tech pitch decks, 'forest' for financial/sustainability sheets). Supports LaTeX math ($...$ inline and $$...$$ display equation blocks with \\frac, \\sqrt, \\ce{...} chemistry, subscripts/superscripts, Greek letters, \\rightarrow, \\rightleftharpoons), Markdown callouts (> [!NOTE], > [!TIP], > [!IMPORTANT], > [!WARNING]), KPI metric cards, multi-layout slides (cover, section, content, two_column, metrics, quote), and styled Excel sheets with banners, zebra striping, frozen headers, auto-filters, currency ('$1,250.00'), percentage ('42.5%'), and formulas ('=SUM(...)').",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Output file path relative to the workspace root, ending in .pdf, .docx, .pptx, or .xlsx."
+                    },
+                    "format": {
+                        "type": "string",
+                        "enum": ["pdf", "docx", "pptx", "xlsx"],
+                        "description": "Optional format override; normally inferred from the file extension."
+                    },
+                    "theme": {
+                        "type": "string",
+                        "enum": ["modern", "executive", "editorial", "dark", "forest", "minimal"],
+                        "description": "Visual design theme matched to the document purpose. Defaults to 'modern'."
+                    },
+                    "accent_color": {
+                        "type": "string",
+                        "description": "Optional custom brand accent hex color (e.g. '#2563EB')."
+                    },
+                    "cover_page": {
+                        "type": "boolean",
+                        "description": "Include a full-bleed designer cover page for PDF/DOCX reports and proposals."
+                    },
+                    "page_size": {
+                        "type": "string",
+                        "enum": ["letter", "a4"],
+                        "description": "Paper size for PDF/DOCX (defaults to 'letter')."
+                    },
+                    "orientation": {
+                        "type": "string",
+                        "enum": ["portrait", "landscape"],
+                        "description": "Page orientation for PDF/DOCX (defaults to 'portrait')."
+                    },
+                    "title": {
+                        "type": "string",
+                        "description": "Document, presentation, or workbook title."
+                    },
+                    "subtitle": {
+                        "type": "string",
+                        "description": "Optional subtitle, date, or metadata line."
+                    },
+                    "author": {
+                        "type": "string",
+                        "description": "Optional author or organization name."
+                    },
+                    "metrics": {
+                        "type": "array",
+                        "description": "Optional KPI / metric summary cards displayed at the top of PDF/DOCX documents.",
+                        "items": metric_item_schema
+                    },
+                    "content": {
+                        "type": "string",
+                        "description": "Markdown body supporting headings (#, ##, ###), paragraphs, bold/italic/code, callouts (> [!NOTE]/[TIP]/[IMPORTANT]/[WARNING]), bullet/numbered lists, fenced code blocks, and pipe tables. For PPTX, slides can be separated by '---' or headings; for XLSX, pipe tables or CSV."
+                    },
+                    "slides": slides_schema,
+                    "sheets": sheets_schema
+                },
+                "required": ["path"]
+            }
+        }
+    })
+}
+
+/// Tool definitions exposed in Chat mode (utility tools + workspace reading & document generation).
 pub fn chat_tool_definitions(has_workspace: bool, web_search: bool) -> Vec<Value> {
     let mut defs = vec![
         json!({
@@ -421,7 +561,7 @@ pub fn chat_tool_definitions(has_workspace: bool, web_search: bool) -> Vec<Value
             "type": "function",
             "function": {
                 "name": "search_workspace",
-                "description": "Search the attached folder's indexed files (including Markdown, PDFs, DOCX, code, and text) for additional relevant excerpts.",
+                "description": "Search the attached folder's indexed files (including Markdown, PDFs, DOCX, PPTX, XLSX, code, and text) for additional relevant excerpts.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -432,6 +572,23 @@ pub fn chat_tool_definitions(has_workspace: bool, web_search: bool) -> Vec<Value
                 }
             }
         }));
+        defs.push(json!({
+            "type": "function",
+            "function": {
+                "name": "read_file",
+                "description": "Read a file from the workspace (text, Markdown, code, images, PDF, DOCX, PPTX, XLSX, or RTF). Use offset and limit to page through large documents.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string", "description": "Path to the file, relative to the workspace root." },
+                        "offset": { "type": "integer", "description": "Zero-based line to start reading from. Defaults to 0." },
+                        "limit": { "type": "integer", "description": "Number of lines to read. Defaults to 800." }
+                    },
+                    "required": ["path"]
+                }
+            }
+        }));
+        defs.push(generate_document_tool_definition());
     }
 
     defs.extend(todo_tool_definitions());
@@ -535,6 +692,7 @@ pub fn is_registered_tool(name: &str) -> bool {
             | "run_command"
             | "write_file"
             | "edit_file"
+            | "generate_document"
             | "delegate"
             | "manage_context"
             | "probe_approaches"
@@ -560,6 +718,7 @@ pub fn canonical_tool_name(name: &str) -> &str {
         "write" => "write_file",
         "edit" | "multiedit" | "notebookedit" => "edit_file",
         "bash" => "run_command",
+        "create_document" | "export_document" => "generate_document",
         _ => name,
     }
 }
@@ -609,6 +768,7 @@ pub fn summarize_tool_call(name: &str, arguments: &Value) -> String {
         "run_command" => format!("Run `{}`", text("command")),
         "write_file" => format!("Write {}", text("path")),
         "edit_file" => format!("Edit {}", text("path")),
+        "generate_document" => format!("Generate {}", text("path")),
         "delegate" => format!("Delegate to {}", text("agent")),
         "manage_context" => format!("Context: {}", text("action")),
         "probe_approaches" => format!("Probe: {}", text("task")),
@@ -1025,6 +1185,7 @@ pub fn execute_tool(
         "run_command" => run_command(workspace, arguments),
         "write_file" => write_file(workspace, arguments),
         "edit_file" => edit_file(workspace, arguments),
+        "generate_document" => generate_document(workspace, arguments),
         "calculate_math" => execute_calculate_math(arguments),
         "convert_units" => execute_convert_units(arguments),
         "get_current_datetime" => execute_get_current_datetime(),
@@ -1119,6 +1280,10 @@ fn execute_get_current_datetime() -> Result<ToolOutcome, String> {
 /* Textual tools                                                              */
 /* -------------------------------------------------------------------------- */
 
+fn is_extractable_document_extension(ext: &str) -> bool {
+    matches!(ext, "pdf" | "docx" | "pptx" | "xlsx" | "rtf")
+}
+
 fn read_file(workspace: &Workspace, arguments: &Value) -> Result<ToolOutcome, String> {
     let raw_path = arguments
         .get("path")
@@ -1131,11 +1296,29 @@ fn read_file(workspace: &Workspace, arguments: &Value) -> Result<ToolOutcome, St
     if !metadata.is_file() {
         return Err("That path is not a file.".into());
     }
-    if metadata.len() > MAX_TOOL_FILE_BYTES {
-        return Err("That file is too large to read.".into());
-    }
 
-    let source = fs::read_to_string(&resolved).map_err(|error| error.to_string())?;
+    let extension = resolved
+        .extension()
+        .and_then(|value| value.to_str())
+        .map(|value| value.to_ascii_lowercase())
+        .unwrap_or_default();
+
+    let (source, document_format, extraction_warnings) =
+        if is_extractable_document_extension(&extension) {
+            if metadata.len() > crate::extraction::MAX_DOCUMENT_BYTES {
+                return Err("That document is too large to read.".into());
+            }
+            let extracted = crate::extraction::extract_file(&resolved, &extension, metadata.len())?
+                .ok_or_else(|| "Could not extract text from that document.".to_string())?;
+            (extracted.text, Some(extension), extracted.warnings)
+        } else {
+            if metadata.len() > MAX_TOOL_FILE_BYTES {
+                return Err("That file is too large to read.".into());
+            }
+            let text = fs::read_to_string(&resolved).map_err(|error| error.to_string())?;
+            (text, None, Vec::new())
+        };
+
     let lines: Vec<&str> = source.lines().collect();
     let total_lines = lines.len();
 
@@ -1170,20 +1353,37 @@ fn read_file(workspace: &Workspace, arguments: &Value) -> Result<ToolOutcome, St
 
     let relative = workspace.display_path(&resolved);
     let truncated = end < total_lines;
-    let model_content = json!({
+    let mut payload = json!({
         "path": relative,
         "totalLines": total_lines,
         "lines": body,
         "truncated": truncated,
-    })
-    .to_string();
+    });
+    if let Some(fmt) = &document_format {
+        payload["format"] = json!(fmt);
+    }
+    if !extraction_warnings.is_empty() {
+        payload["warnings"] = json!(extraction_warnings);
+    }
+    let model_content = payload.to_string();
 
-    Ok(ToolOutcome {
-        ui_result: format!(
+    let ui_result = if let Some(fmt) = &document_format {
+        format!(
+            "{} ({}, {total_lines} lines{})",
+            relative,
+            fmt.to_ascii_uppercase(),
+            if truncated { ", partial" } else { "" }
+        )
+    } else {
+        format!(
             "{} ({total_lines} lines{})",
             relative,
             if truncated { ", partial" } else { "" }
-        ),
+        )
+    };
+
+    Ok(ToolOutcome {
+        ui_result,
         content_for_model: model_content,
     })
 }
@@ -2424,6 +2624,47 @@ fn edit_file(workspace: &Workspace, arguments: &Value) -> Result<ToolOutcome, St
     Ok(write_outcome(&change))
 }
 
+fn generate_document(workspace: &Workspace, arguments: &Value) -> Result<ToolOutcome, String> {
+    let raw_path = arguments
+        .get("path")
+        .or_else(|| arguments.get("file_path"))
+        .and_then(|value| value.as_str())
+        .ok_or_else(|| "Missing string argument 'path'.".to_string())?;
+
+    let resolved = workspace.resolve_writable(raw_path)?;
+    let format_arg = arguments.get("format").and_then(|v| v.as_str());
+    let format = crate::docgen::DocumentFormat::from_str_or_path(format_arg, &resolved)?;
+    let spec: crate::docgen::DocumentSpec = serde_json::from_value(arguments.clone())
+        .map_err(|error| format!("Invalid document specification: {error}"))?;
+
+    let generated = crate::docgen::generate(format, &spec)?;
+
+    if let Some(parent) = resolved.parent()
+        && !parent.exists()
+    {
+        fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    }
+    reject_symlink_in_chain(workspace.root(), &resolved)?;
+    assert_still_inside(workspace, &resolved)?;
+
+    fs::write(&resolved, &generated.bytes).map_err(|error| error.to_string())?;
+
+    let relative = workspace.display_path(&resolved);
+    let model_content = json!({
+        "path": relative,
+        "format": format.extension(),
+        "bytes": generated.bytes.len(),
+        "written": true,
+        "summary": generated.summary,
+    })
+    .to_string();
+
+    Ok(ToolOutcome {
+        ui_result: format!("{} · {}", relative, generated.summary),
+        content_for_model: model_content,
+    })
+}
+
 /// The result of a successful write, shared by both mutating tools.
 pub fn write_outcome(change: &FileChange) -> ToolOutcome {
     let added = change.new_text.lines().count();
@@ -3063,5 +3304,104 @@ mod tests {
             assert!(outcome.ui_result.contains("done"));
             assert!(started.elapsed() < std::time::Duration::from_secs(3));
         }
+    }
+
+    #[test]
+    fn generate_document_and_read_file_roundtrip_all_formats() {
+        let (_temp, workspace) = temp_workspace();
+
+        // 1. PDF
+        let pdf_out = execute_tool(
+            &workspace,
+            None,
+            "generate_document",
+            &json!({
+                "path": "docs/report.pdf",
+                "title": "Orbit Report",
+                "content": "# Summary\n\nGenerated inside workspace."
+            }),
+        )
+        .expect("generate pdf");
+        assert!(pdf_out.ui_result.contains("docs/report.pdf"));
+        let pdf_read = execute_tool(
+            &workspace,
+            None,
+            "read_file",
+            &json!({ "path": "docs/report.pdf" }),
+        )
+        .expect("read pdf");
+        assert!(pdf_read.content_for_model.contains("Orbit Report"));
+        assert!(pdf_read.ui_result.contains("PDF"));
+
+        // 2. DOCX
+        execute_tool(
+            &workspace,
+            None,
+            "generate_document",
+            &json!({
+                "path": "docs/memo.docx",
+                "title": "Design Memo",
+                "content": "## Decisions\n- Keep it local"
+            }),
+        )
+        .expect("generate docx");
+        let docx_read = execute_tool(
+            &workspace,
+            None,
+            "read_file",
+            &json!({ "path": "docs/memo.docx" }),
+        )
+        .expect("read docx");
+        assert!(docx_read.content_for_model.contains("Design Memo"));
+        assert!(docx_read.content_for_model.contains("Keep it local"));
+
+        // 3. PPTX
+        execute_tool(
+            &workspace,
+            None,
+            "generate_document",
+            &json!({
+                "path": "docs/deck.pptx",
+                "slides": [
+                    { "title": "Launch Deck", "subtitle": "Q4" },
+                    { "title": "Highlights", "bullets": ["Fast", "Private"], "notes": "Speak slowly." }
+                ]
+            }),
+        )
+        .expect("generate pptx");
+        let pptx_read = execute_tool(
+            &workspace,
+            None,
+            "read_file",
+            &json!({ "path": "docs/deck.pptx" }),
+        )
+        .expect("read pptx");
+        assert!(pptx_read.content_for_model.contains("Launch Deck"));
+        assert!(pptx_read.content_for_model.contains("Speak slowly."));
+
+        // 4. XLSX
+        execute_tool(
+            &workspace,
+            None,
+            "generate_document",
+            &json!({
+                "path": "docs/metrics.xlsx",
+                "sheets": [{
+                    "name": "KPIs",
+                    "headers": ["Metric", "Value"],
+                    "rows": [["Users", 1200], ["NPS", 72]]
+                }]
+            }),
+        )
+        .expect("generate xlsx");
+        let xlsx_read = execute_tool(
+            &workspace,
+            None,
+            "read_file",
+            &json!({ "path": "docs/metrics.xlsx" }),
+        )
+        .expect("read xlsx");
+        assert!(xlsx_read.content_for_model.contains("KPIs"));
+        assert!(xlsx_read.content_for_model.contains("1200"));
     }
 }
