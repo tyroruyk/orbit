@@ -1301,16 +1301,178 @@ fn char_width_pt(ch: char, size: f32, bold: bool, mono: bool) -> f32 {
     if mono {
         return size * 0.60;
     }
-    let base = match ch {
-        ' ' => 0.28,
-        'i' | 'l' | '!' | '|' | '.' | ',' | ':' | ';' | '\'' | '`' => 0.27,
-        'f' | 'j' | 'r' | 't' | '(' | ')' | '[' | ']' | '/' | '\\' | '-' => 0.34,
-        'm' | 'w' | 'M' | 'W' => 0.78,
-        'A'..='Z' => 0.65,
-        '0'..='9' => 0.56,
-        _ => 0.52,
+    // Standard 14 PDF Type1 AFM advance widths (in 1/1000 em) for Helvetica / Helvetica-Bold.
+    let w_1000 = if bold {
+        match ch {
+            ' ' => 278,
+            '!' => 333,
+            '"' => 474,
+            '#' => 556,
+            '$' => 556,
+            '%' => 889,
+            '&' => 722,
+            '\'' => 238,
+            '(' | ')' => 333,
+            '*' => 389,
+            '+' => 584,
+            ',' => 278,
+            '-' => 333,
+            '.' => 278,
+            '/' => 278,
+            '0'..='9' => 556,
+            ':' | ';' => 333,
+            '<' | '=' | '>' => 584,
+            '?' => 611,
+            '@' => 975,
+            'A' | 'B' | 'C' | 'D' => 722,
+            'E' => 667,
+            'F' => 611,
+            'G' => 778,
+            'H' => 722,
+            'I' => 278,
+            'J' => 556,
+            'K' => 722,
+            'L' => 611,
+            'M' => 833,
+            'N' | 'O' => 722,
+            'P' => 667,
+            'Q' => 778,
+            'R' => 722,
+            'S' => 667,
+            'T' => 611,
+            'U' => 722,
+            'V' => 667,
+            'W' => 944,
+            'X' | 'Y' => 667,
+            'Z' => 611,
+            '[' => 333,
+            '\\' => 278,
+            ']' => 333,
+            '^' => 584,
+            '_' => 556,
+            '`' => 333,
+            'a' => 556,
+            'b' => 611,
+            'c' => 556,
+            'd' | 'e' => 611,
+            'f' => 333,
+            'g' | 'h' => 611,
+            'i' | 'j' => 278,
+            'k' => 556,
+            'l' => 278,
+            'm' => 889,
+            'n' | 'o' | 'p' | 'q' => 611,
+            'r' => 389,
+            's' => 556,
+            't' => 333,
+            'u' => 611,
+            'v' => 556,
+            'w' => 778,
+            'x' | 'y' => 556,
+            'z' => 500,
+            '{' | '}' => 389,
+            '|' => 280,
+            '~' => 584,
+            '–' => 556,
+            '—' => 1000,
+            '•' => 350,
+            '−' => 584,
+            'ø' => 611,
+            'Ø' => 778,
+            '°' => 400,
+            '±' => 584,
+            '×' => 584,
+            '÷' => 584,
+            '‘' | '’' => 278,
+            '“' | '”' => 500,
+            '…' => 1000,
+            _ => 556,
+        }
+    } else {
+        match ch {
+            ' ' => 278,
+            '!' => 278,
+            '"' => 355,
+            '#' | '$' => 556,
+            '%' => 889,
+            '&' => 667,
+            '\'' => 191,
+            '(' | ')' => 333,
+            '*' => 389,
+            '+' => 584,
+            ',' => 278,
+            '-' => 333,
+            '.' | '/' => 278,
+            '0'..='9' => 556,
+            ':' | ';' => 278,
+            '<' | '=' | '>' => 584,
+            '?' => 556,
+            '@' => 1015,
+            'A' | 'B' => 667,
+            'C' | 'D' => 722,
+            'E' => 667,
+            'F' => 611,
+            'G' => 778,
+            'H' => 722,
+            'I' => 278,
+            'J' => 500,
+            'K' => 667,
+            'L' => 556,
+            'M' => 833,
+            'N' => 722,
+            'O' => 778,
+            'P' => 667,
+            'Q' => 778,
+            'R' => 722,
+            'S' => 667,
+            'T' => 611,
+            'U' => 722,
+            'V' => 667,
+            'W' => 944,
+            'X' | 'Y' => 667,
+            'Z' => 611,
+            '[' | '\\' | ']' => 278,
+            '^' => 469,
+            '_' => 556,
+            '`' => 333,
+            'a' | 'b' => 556,
+            'c' => 500,
+            'd' | 'e' => 556,
+            'f' => 278,
+            'g' | 'h' => 556,
+            'i' | 'j' => 222,
+            'k' => 500,
+            'l' => 222,
+            'm' => 833,
+            'n' | 'o' | 'p' | 'q' => 556,
+            'r' => 333,
+            's' => 500,
+            't' => 278,
+            'u' => 556,
+            'v' => 500,
+            'w' => 722,
+            'x' | 'y' => 500,
+            'z' => 500,
+            '{' | '}' => 334,
+            '|' => 260,
+            '~' => 584,
+            '–' => 556,
+            '—' => 1000,
+            '•' => 350,
+            '−' => 584,
+            'ø' => 556,
+            'Ø' => 778,
+            '°' => 400,
+            '±' => 584,
+            '×' => 584,
+            '÷' => 584,
+            '‘' | '’' => 222,
+            '“' | '”' => 333,
+            '…' => 1000,
+            _ => 556,
+        }
     };
-    size * if bold { base * 1.07 } else { base }
+    size * (w_1000 as f32 / 1000.0)
 }
 
 fn str_width_pt(s: &str, size: f32, bold: bool, mono: bool) -> f32 {
@@ -1430,6 +1592,22 @@ fn measure_node(node: &MathNode, size: f32) -> MathMetrics {
     }
 }
 
+/// Merge adjacent same-style text runs so PDF viewers handle glyph positioning
+/// and kerning natively within each contiguous run instead of splitting words.
+fn coalesce_text_nodes(nodes: &[MathNode]) -> Vec<MathNode> {
+    let mut merged: Vec<MathNode> = Vec::with_capacity(nodes.len());
+    for node in nodes {
+        match (merged.last_mut(), node) {
+            (Some(MathNode::Text(prev)), MathNode::Text(next)) => prev.push_str(next),
+            (Some(MathNode::Bold(prev)), MathNode::Bold(next)) => prev.push_str(next),
+            (Some(MathNode::Var(prev)), MathNode::Var(next)) => prev.push_str(next),
+            (Some(MathNode::Mono(prev)), MathNode::Mono(next)) => prev.push_str(next),
+            _ => merged.push(node.clone()),
+        }
+    }
+    merged
+}
+
 /// Render a sequence of `MathNode`s into a PDF content stream at baseline `(x, y)`.
 /// Returns the final x-coordinate after drawing.
 pub fn draw_nodes_pdf(
@@ -1440,7 +1618,8 @@ pub fn draw_nodes_pdf(
     size: f32,
     rgb: (f32, f32, f32),
 ) -> f32 {
-    for node in nodes {
+    let merged = coalesce_text_nodes(nodes);
+    for node in &merged {
         x = draw_node_pdf(stream, x, y, node, size, rgb);
     }
     x

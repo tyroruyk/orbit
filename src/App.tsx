@@ -10,6 +10,8 @@ import {
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open } from "@tauri-apps/plugin-dialog";
+import { listen } from "@tauri-apps/api/event";
+import { ContextMenu } from "./components/ContextMenu";
 import { FolderPlus } from "lucide-react";
 import "./App.css";
 import { UpdateBanner, useUpdater } from "./components/UpdateBanner";
@@ -797,6 +799,15 @@ export default function App() {
     }
   }, [activeWorkspace, openWorkspacePath]);
 
+  useEffect(() => {
+    const unlistenPromise = listen("menu:open-folder", () => {
+      void handleAddWorkspace();
+    });
+    return () => {
+      void unlistenPromise.then((unlisten) => unlisten());
+    };
+  }, [handleAddWorkspace]);
+
   const handleRemoveWorkspace = useCallback(
     async (path: string) => {
       try {
@@ -1250,6 +1261,8 @@ export default function App() {
           onOpenSettings={() => setActiveView("settings")}
         />
       )}
+
+      <ContextMenu onOpenFolder={() => void handleAddWorkspace()} />
     </div>
   );
 }

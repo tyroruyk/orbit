@@ -1,4 +1,5 @@
 import { memo, useEffect, useMemo, useRef, useState } from "react";
+import { openContextMenu } from "../../components/ContextMenu";
 import {
   Archive,
   ArchiveRestore,
@@ -727,6 +728,43 @@ const WorkspaceRail = memo(function WorkspaceRail({
                     className={`session-item ${isActive ? "active" : ""} ${
                       showArchived ? "archived" : ""
                     }`}
+                    onContextMenu={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      openContextMenu(e.clientX, e.clientY, [
+                        {
+                          label: "Open",
+                          icon: <MessageSquare size={14} />,
+                          onClick: () => onSelectSession(session),
+                        },
+                        ...(showArchived
+                          ? [
+                              {
+                                label: "Restore",
+                                icon: <ArchiveRestore size={14} />,
+                                onClick: () => onUnarchiveSession(session.id),
+                              },
+                            ]
+                          : [
+                              {
+                                label: "Rename",
+                                icon: <Pencil size={14} />,
+                                onClick: () => startRename(session),
+                              },
+                              {
+                                label: "Archive",
+                                icon: <Archive size={14} />,
+                                onClick: () => onArchiveSession(session.id),
+                              },
+                            ]),
+                        {
+                          label: "Delete",
+                          icon: <Trash2 size={14} />,
+                          danger: true,
+                          onClick: () => onDeleteSession(session.id),
+                        },
+                      ]);
+                    }}
                   >
                     <button
                       type="button"
@@ -811,7 +849,7 @@ const WorkspaceRail = memo(function WorkspaceRail({
         >
           <Settings size={15} />
           <span>Settings</span>
-          <span className="rail-version">v0.3.3</span>
+          <span className="rail-version">v0.3.4</span>
         </button>
       </div>
     </aside>

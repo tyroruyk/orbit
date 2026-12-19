@@ -21,6 +21,172 @@ use tauri_plugin_opener::OpenerExt;
 
 use db::{DbState, HarnessStorageStats, TodoItem, WorkspaceEntry};
 
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SystemMemoryInfo {
+    /// `"unified"` (Apple Silicon), `"vram"` (discrete GPU), or `"ram"`.
+    kind: String,
+    label: String,
+    total_mb: u64,
+    available_mb: u64,
+    used_mb: u64,
+    used_percent: u8,
+}
+
+#[cfg(target_os = "macos")]
+fn read_system_memory() -> Option<SystemMemoryInfo> {
+    use std::process::Command;
+
+    let memsize_out = Command::new("sysctl").args(["-n", "hw.memsize"]).output().ok()?;
+    let total_bytes: u64 = String::from_utf8_lossy(&memsize_out.stdout)
+        .trim()
+        .parse()
+        .ok()?;
+    let total_mb = total_bytes / (1024 * 1024);
+
+    let vm_out = Command::new("vm_stat").output().ok()?;
+    let vm_text = String::from_utf8_lossy(&vm_out.stdout);
+    let mut page_size: u64 = 16384;
+    let mut free_pages: u64 = 0;
+    let mut inactive_pages: u64 = 0;
+    let mut speculative_pages: u64 = 0;
+
+    for line in vm_text.lines() {
+        if let Some(rest) = line.split("page size of ").nth(1) {
+            if let Some(num) = rest.split_whitespace().next() {
+                if let Ok(ps) = num.parse::<u64>() {
+                    page_size = ps;
+                }
+            }
+        } else if let Some((k, v)) = line.split_once(':') {
+            let pages = v.trim().trim_end_matches('.').parse::<u64>().unwrap_or(0);
+            match k.trim() {
+                "Pages free" => free_pages = pages,
+                "Pages inactive" => inactive_pages = pages,
+                "Pages speculative" => speculative_pages = pages,
+                _ => {}
+            }
+        }
+    }
+
+    let available_mb = (free_pages + inactive_pages + speculative_pages)
+        .saturating_mul(page_size)
+        / (1024 * 1024);
+    let used_mb = total_mb.saturating_sub(available_mb);
+    let used_percent = if total_mb == 0 {
+        0
+    } else {
+        ((used_mb.saturating_mul(100)) / total_mb).min(100) as u8
+    };
+
+    let arch_out = Command::new("uname").arg("-m").output().ok();
+    let is_arm64 = arch_out
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "arm64")
+        .unwrap_or(false);
+
+    Some(SystemMemoryInfo {
+        kind: if is_arm64 { "unified" } else { "ram" }.to_string(),
+        label: if is_arm64 { "Unified" } else { "RAM" }.to_string(),
+        total_mb,
+        available_mb,
+        used_mb,
+        used_percent,
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
+fn read_system_memory() -> Option<SystemMemoryInfo> {
+    use std::process::Command;
+
+    // Prefer discrete GPU VRAM via nvidia-smi when available
+    if let Ok(out) = Command::new("nvidia-smi")
+        .args([
+            "--query-gpu=memory.total,memory.free,memory.used",
+            "--format=csv,noheader,nounits",
+        ])
+        .output()
+    {
+        if out.status.success() {
+            let text = String::from_utf8_lossy(&out.stdout);
+            if let Some(first_line) = text.lines().next() {
+                let parts: Vec<u64> = first_line
+                    .split(',')
+                    .filter_map(|p| p.trim().parse::<u64>().ok())
+                    .collect();
+                if parts.len() == 3 && parts[0] > 0 {
+                    let (total_mb, available_mb, used_mb) = (parts[0], parts[1], parts[2]);
+                    let used_percent =
+                        ((used_mb.saturating_mul(100)) / total_mb).min(100) as u8;
+                    return Some(SystemMemoryInfo {
+                        kind: "vram".to_string(),
+                        label: "VRAM".to_string(),
+                        total_mb,
+                        available_mb,
+                        used_mb,
+                        used_percent,
+                    });
+                }
+            }
+        }
+    }
+
+    // Fallback to Linux /proc/meminfo
+    #[cfg(target_os = "linux")]
+    if let Ok(meminfo) = std::fs::read_to_string("/proc/meminfo") {
+        let mut total_kb: u64 = 0;
+        let mut avail_kb: u64 = 0;
+        for line in meminfo.lines() {
+            if let Some(rest) = line.strip_prefix("MemTotal:") {
+                total_kb = rest.split_whitespace().next().and_then(|s| s.parse().ok()).unwrap_or(0);
+            } else if let Some(rest) = line.strip_prefix("MemAvailable:") {
+                avail_kb = rest.split_whitespace().next().and_then(|s| s.parse().ok()).unwrap_or(0);
+            }
+        }
+        if total_kb > 0 {
+            let total_mb = total_kb / 1024;
+            let available_mb = avail_kb / 1024;
+            let used_mb = total_mb.saturating_sub(available_mb);
+            let used_percent = ((used_mb.saturating_mul(100)) / total_mb).min(100) as u8;
+            return Some(SystemMemoryInfo {
+                kind: "ram".to_string(),
+                label: "RAM".to_string(),
+                total_mb,
+                available_mb,
+                used_mb,
+                used_percent,
+            });
+        }
+    }
+
+    None
+}
+
+#[tauri::command]
+async fn get_system_memory() -> Result<Option<SystemMemoryInfo>, String> {
+    tokio::task::spawn_blocking(read_system_memory)
+        .await
+        .map_err(|e| format!("Failed to read system memory: {e}"))
+}
+
+#[tauri::command]
+async fn open_new_window(app: tauri::AppHandle) -> Result<String, String> {
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    let label = format!("orbit-{ts}");
+    tauri::WebviewWindowBuilder::new(
+        &app,
+        &label,
+        tauri::WebviewUrl::App("index.html".into()),
+    )
+    .title("orbit")
+    .inner_size(1200.0, 800.0)
+    .build()
+    .map_err(|e| format!("Failed to open new window: {e}"))?;
+    Ok(label)
+}
+
 #[tauri::command]
 async fn list_todos(db: State<'_, DbState>, session_id: String) -> Result<Vec<TodoItem>, String> {
     db::list_todos(&db.pool, &session_id).await
@@ -533,6 +699,90 @@ pub fn run() {
                 let _ = window.show();
             }
             app.manage(store);
+
+            // Native application menu bar with File -> New Window / Open Folder
+            let new_window_item = tauri::menu::MenuItem::with_id(
+                app,
+                "file:new-window",
+                "New Window",
+                true,
+                Some("CmdOrCtrl+N"),
+            )?;
+            let open_folder_item = tauri::menu::MenuItem::with_id(
+                app,
+                "file:open-folder",
+                "Open Folder...",
+                true,
+                Some("CmdOrCtrl+O"),
+            )?;
+            let file_menu = tauri::menu::Submenu::with_items(
+                app,
+                "File",
+                true,
+                &[
+                    &new_window_item,
+                    &open_folder_item,
+                    &tauri::menu::PredefinedMenuItem::separator(app)?,
+                    &tauri::menu::PredefinedMenuItem::close_window(app, None)?,
+                ],
+            )?;
+            let edit_menu = tauri::menu::Submenu::with_items(
+                app,
+                "Edit",
+                true,
+                &[
+                    &tauri::menu::PredefinedMenuItem::undo(app, None)?,
+                    &tauri::menu::PredefinedMenuItem::redo(app, None)?,
+                    &tauri::menu::PredefinedMenuItem::separator(app)?,
+                    &tauri::menu::PredefinedMenuItem::cut(app, None)?,
+                    &tauri::menu::PredefinedMenuItem::copy(app, None)?,
+                    &tauri::menu::PredefinedMenuItem::paste(app, None)?,
+                    &tauri::menu::PredefinedMenuItem::select_all(app, None)?,
+                ],
+            )?;
+            #[cfg(target_os = "macos")]
+            let menu = {
+                let app_menu = tauri::menu::Submenu::with_items(
+                    app,
+                    "orbit",
+                    true,
+                    &[
+                        &tauri::menu::PredefinedMenuItem::about(app, None, None)?,
+                        &tauri::menu::PredefinedMenuItem::separator(app)?,
+                        &tauri::menu::PredefinedMenuItem::hide(app, None)?,
+                        &tauri::menu::PredefinedMenuItem::hide_others(app, None)?,
+                        &tauri::menu::PredefinedMenuItem::show_all(app, None)?,
+                        &tauri::menu::PredefinedMenuItem::separator(app)?,
+                        &tauri::menu::PredefinedMenuItem::quit(app, None)?,
+                    ],
+                )?;
+                tauri::menu::Menu::with_items(app, &[&app_menu, &file_menu, &edit_menu])?
+            };
+            #[cfg(not(target_os = "macos"))]
+            let menu = tauri::menu::Menu::with_items(app, &[&file_menu, &edit_menu])?;
+            app.set_menu(menu)?;
+
+            app.on_menu_event(|app_handle, event| match event.id().as_ref() {
+                "file:new-window" => {
+                    let ts = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_millis();
+                    let label = format!("orbit-{ts}");
+                    let _ = tauri::WebviewWindowBuilder::new(
+                        app_handle,
+                        &label,
+                        tauri::WebviewUrl::App("index.html".into()),
+                    )
+                    .title("orbit")
+                    .inner_size(1200.0, 800.0)
+                    .build();
+                }
+                "file:open-folder" => {
+                    let _ = app_handle.emit("menu:open-folder", ());
+                }
+                _ => {}
+            });
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -574,6 +824,8 @@ pub fn run() {
             get_storage_stats,
             compact_storage,
             clear_code_graph_cache,
+            get_system_memory,
+            open_new_window,
             list_todos,
             create_todo,
             update_todo,

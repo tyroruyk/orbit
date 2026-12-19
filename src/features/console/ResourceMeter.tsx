@@ -7,10 +7,24 @@ import {
   ChevronDown,
   ChevronRight,
   Clock,
+  Cpu,
   ListTodo,
   Wrench,
 } from "lucide-react";
 import type { MeterSnapshot, TodoItem, TodoStatus } from "../../lib/types";
+
+type SystemMemoryInfo = {
+  kind: "unified" | "vram" | "ram";
+  label: string;
+  totalMb: number;
+  availableMb: number;
+  usedMb: number;
+  usedPercent: number;
+};
+
+function formatGb(mb: number): string {
+  return `${(mb / 1024).toFixed(1)}G`;
+}
 
 type ResourceMeterProps = {
   meter: MeterSnapshot | null;
@@ -49,6 +63,25 @@ const ResourceMeter = memo(function ResourceMeter({
 }: ResourceMeterProps) {
   const [todos, setTodos] = useState<TodoItem[]>([]);
   const [expanded, setExpanded] = useState(false);
+  const [sysMem, setSysMem] = useState<SystemMemoryInfo | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    const poll = async () => {
+      try {
+        const info = await invoke<SystemMemoryInfo | null>("get_system_memory");
+        if (active) setSysMem(info);
+      } catch {
+        // Ignore on unsupported platforms
+      }
+    };
+    void poll();
+    const timer = window.setInterval(poll, 5000);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, []);
 
   const loadTodos = useCallback(async () => {
     if (!sessionId) {
@@ -79,7 +112,7 @@ const ResourceMeter = memo(function ResourceMeter({
     };
   }, [sessionId, loadTodos]);
 
-  if (!meter && todos.length === 0) {
+  if (!meter && todos.length === 0 && !sysMem) {
     return null;
   }
 
@@ -181,6 +214,18 @@ const ResourceMeter = memo(function ResourceMeter({
               </div>
             )}
           </>
+        )}
+
+        {sysMem && (
+          <div
+            className="meter-item"
+            title={`${sysMem.label}: ${formatGb(sysMem.usedMb)} used / ${formatGb(sysMem.totalMb)} total (${sysMem.usedPercent}%)`}
+          >
+            <Cpu size={12} />
+            <span>
+              {sysMem.label} {formatGb(sysMem.availableMb)} free
+            </span>
+          </div>
         )}
 
         <div className="meter-item meter-todo-trigger">

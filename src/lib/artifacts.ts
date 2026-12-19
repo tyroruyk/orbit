@@ -1,4 +1,10 @@
-export type ArtifactKind = "html" | "svg" | "mermaid" | "markdown" | "code";
+export type ArtifactKind =
+  | "html"
+  | "svg"
+  | "mermaid"
+  | "markdown"
+  | "code"
+  | "document";
 
 export type ArtifactItem = {
   id: string;
@@ -8,6 +14,8 @@ export type ArtifactItem = {
   language: string;
   content: string;
   lineCount: number;
+  /** Absolute or workspace-relative file path for generated documents (PDF/DOCX/PPTX/XLSX). */
+  filePath?: string;
 };
 
 const PREVIEWABLE_LANGS: Record<string, ArtifactKind> = {
@@ -98,6 +106,8 @@ export function artifactFileExtension(artifact: ArtifactItem): string {
       return "md";
     case "code":
       return artifact.language || "txt";
+    case "document":
+      return artifact.language || "pdf";
   }
 }
 
@@ -113,6 +123,8 @@ export function artifactKindLabel(artifact: ArtifactItem): string {
       return "Markdown";
     case "code":
       return LANGUAGE_LABELS[artifact.language] ?? (artifact.language.toUpperCase() || "Code");
+    case "document":
+      return (artifact.language || "DOC").toUpperCase();
   }
 }
 
@@ -157,6 +169,60 @@ export function extractArtifacts(messageId: string, content: string): ArtifactIt
       language: rawLang || kind,
       content: body,
       lineCount,
+    });
+  }
+
+  return artifacts;
+}
+
+const DOC_TOOL_NAMES = new Set(["create_document", "generate_document", "write_document"]);
+
+/**
+ * Extract generated document artifacts (PDF, DOCX, PPTX, XLSX) from an
+ * assistant message's tool call traces.
+ */
+export function extractDocumentArtifacts(
+  messageId: string,
+  toolCalls?: Array<{
+    name?: string;
+    args?: Record<string, unknown>;
+    result?: string;
+    status?: string;
+  }>
+): ArtifactItem[] {
+  if (!toolCalls || toolCalls.length === 0) return [];
+  const artifacts: ArtifactItem[] = [];
+  let index = 0;
+
+  for (const call of toolCalls) {
+    if (!call.name || !DOC_TOOL_NAMES.has(call.name)) continue;
+    if (call.status === "error") continue;
+    const rawPath =
+      typeof call.args?.path === "string"
+        ? call.args.path
+        : typeof call.args?.file_path === "string"
+          ? call.args.file_path
+          : "";
+    if (!rawPath) continue;
+    const extMatch = rawPath.match(/\.([a-zA-Z0-9]+)$/);
+    const ext = (extMatch?.[1] ?? "pdf").toLowerCase();
+    if (!["pdf", "docx", "pptx", "xlsx"].includes(ext)) continue;
+
+    const fileName = rawPath.split(/[\\/]/).pop() ?? rawPath;
+    const title =
+      typeof call.args?.title === "string" && call.args.title.trim()
+        ? call.args.title.trim()
+        : fileName;
+
+    artifacts.push({
+      id: `${messageId}::doc::${index++}`,
+      messageId,
+      title,
+      kind: "document",
+      language: ext,
+      content: call.result ?? `Generated ${fileName}`,
+      lineCount: 1,
+      filePath: rawPath,
     });
   }
 

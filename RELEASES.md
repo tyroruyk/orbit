@@ -6,6 +6,17 @@ All notable changes and features in **ORBIT** are documented in this file.
 
 ---
 
+## v0.3.4
+
+### Highlights
+- **PDF Word/Character Spacing Fix**: Coalesced adjacent same-style text runs in `draw_nodes_pdf` and replaced coarse character-width buckets with exact Standard 14 Type1 AFM advance widths for Helvetica and Helvetica-Bold in `math_render.rs`, eliminating colliding words and uneven spacing in generated PDFs.
+- **Multi-Window & Native Menu Bar**: Added a native application menu bar (`File → New Window` / `Cmd+N`, `File → Open Folder...` / `Cmd+O`, `Close Window`, plus standard `Edit` and macOS app menus) backed by `open_new_window` and the `menu:open-folder` event listener.
+- **Live Memory Availability on `ResourceMeter`**: Added `get_system_memory` to report Unified memory (Apple Silicon), VRAM (`nvidia-smi`), or RAM (Intel Mac / Linux) and display live free memory on the resource meter every 5 seconds.
+- **Context-Aware Right-Click Menu**: Replaced the default browser context menu (removing *Inspect Element* and *Reload*) with a custom Orbit `ContextMenu` supporting context-specific actions for editable inputs, selected text, dialogs, and sidebar sessions (*Open*, *Rename*/*Restore*, *Archive*, *Delete*), with macOS WKWebView right-click word-selection suppression.
+- **Document Artifact Support**: Extended `src/lib/artifacts.ts` with `"document"` artifact kind, optional `filePath`, and `extractDocumentArtifacts` for generated PDF/DOCX/PPTX/XLSX tool calls.
+
+---
+
 ## v0.3.3
 
 ### Highlights
