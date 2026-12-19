@@ -37,7 +37,10 @@ struct SystemMemoryInfo {
 fn read_system_memory() -> Option<SystemMemoryInfo> {
     use std::process::Command;
 
-    let memsize_out = Command::new("sysctl").args(["-n", "hw.memsize"]).output().ok()?;
+    let memsize_out = Command::new("sysctl")
+        .args(["-n", "hw.memsize"])
+        .output()
+        .ok()?;
     let total_bytes: u64 = String::from_utf8_lossy(&memsize_out.stdout)
         .trim()
         .parse()
@@ -69,9 +72,8 @@ fn read_system_memory() -> Option<SystemMemoryInfo> {
         }
     }
 
-    let available_mb = (free_pages + inactive_pages + speculative_pages)
-        .saturating_mul(page_size)
-        / (1024 * 1024);
+    let available_mb =
+        (free_pages + inactive_pages + speculative_pages).saturating_mul(page_size) / (1024 * 1024);
     let used_mb = total_mb.saturating_sub(available_mb);
     let used_percent = if total_mb == 0 {
         0
@@ -115,8 +117,7 @@ fn read_system_memory() -> Option<SystemMemoryInfo> {
                     .collect();
                 if parts.len() == 3 && parts[0] > 0 {
                     let (total_mb, available_mb, used_mb) = (parts[0], parts[1], parts[2]);
-                    let used_percent =
-                        ((used_mb.saturating_mul(100)) / total_mb).min(100) as u8;
+                    let used_percent = ((used_mb.saturating_mul(100)) / total_mb).min(100) as u8;
                     return Some(SystemMemoryInfo {
                         kind: "vram".to_string(),
                         label: "VRAM".to_string(),
@@ -137,9 +138,17 @@ fn read_system_memory() -> Option<SystemMemoryInfo> {
         let mut avail_kb: u64 = 0;
         for line in meminfo.lines() {
             if let Some(rest) = line.strip_prefix("MemTotal:") {
-                total_kb = rest.split_whitespace().next().and_then(|s| s.parse().ok()).unwrap_or(0);
+                total_kb = rest
+                    .split_whitespace()
+                    .next()
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0);
             } else if let Some(rest) = line.strip_prefix("MemAvailable:") {
-                avail_kb = rest.split_whitespace().next().and_then(|s| s.parse().ok()).unwrap_or(0);
+                avail_kb = rest
+                    .split_whitespace()
+                    .next()
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0);
             }
         }
         if total_kb > 0 {
@@ -175,15 +184,11 @@ async fn open_new_window(app: tauri::AppHandle) -> Result<String, String> {
         .unwrap_or_default()
         .as_millis();
     let label = format!("orbit-{ts}");
-    tauri::WebviewWindowBuilder::new(
-        &app,
-        &label,
-        tauri::WebviewUrl::App("index.html".into()),
-    )
-    .title("orbit")
-    .inner_size(1200.0, 800.0)
-    .build()
-    .map_err(|e| format!("Failed to open new window: {e}"))?;
+    tauri::WebviewWindowBuilder::new(&app, &label, tauri::WebviewUrl::App("index.html".into()))
+        .title("orbit")
+        .inner_size(1200.0, 800.0)
+        .build()
+        .map_err(|e| format!("Failed to open new window: {e}"))?;
     Ok(label)
 }
 
