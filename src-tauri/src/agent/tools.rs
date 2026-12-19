@@ -561,7 +561,7 @@ pub fn chat_tool_definitions(has_workspace: bool, web_search: bool) -> Vec<Value
             "type": "function",
             "function": {
                 "name": "search_workspace",
-                "description": "Search the attached folder's indexed files (including Markdown, PDFs, DOCX, PPTX, XLSX, code, and text) for additional relevant excerpts.",
+                "description": "Search the attached folder's indexed files (including Markdown, PDFs, DOCX, PPTX, XLSX, code, and text) for additional relevant excerpts. Do not call for general questions unrelated to the folder or when retrieved excerpts already answer.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -576,7 +576,7 @@ pub fn chat_tool_definitions(has_workspace: bool, web_search: bool) -> Vec<Value
             "type": "function",
             "function": {
                 "name": "read_file",
-                "description": "Read a file from the workspace (text, Markdown, code, images, PDF, DOCX, PPTX, XLSX, or RTF). Use offset and limit to page through large documents.",
+                "description": "Read a file from the attached folder (text, Markdown, code, images, PDF, DOCX, PPTX, XLSX, or RTF). Use offset and limit to page through large documents. Do not call if retrieved excerpts already contain the needed content or for general questions unrelated to the folder.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -589,55 +589,54 @@ pub fn chat_tool_definitions(has_workspace: bool, web_search: bool) -> Vec<Value
             }
         }));
         defs.push(generate_document_tool_definition());
+        defs.push(json!({
+            "type": "function",
+            "function": {
+                "name": "doc_toc",
+                "description": "Get a compact Table of Contents (headings and chunk ranges) for an indexed document in the attached folder so you can navigate large documents without overflowing context. Only call when needed for a folder-specific question not already answered by retrieved excerpts.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "file_path": { "type": "string", "description": "Optional relative file path or filename to inspect. Omit to list all indexed documents." }
+                    }
+                }
+            }
+        }));
+        defs.push(json!({
+            "type": "function",
+            "function": {
+                "name": "doc_search",
+                "description": "Search inside an indexed document (or all attached-folder documents) for pinpoint snippets with section headings and chunk numbers. Only call when retrieved excerpts do not already answer a folder-specific question.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "query": { "type": "string", "description": "Keywords or phrase to find." },
+                        "file_path": { "type": "string", "description": "Optional file path or filename to restrict the search." },
+                        "limit": { "type": "integer", "description": "Maximum results (default 5, max 10)." }
+                    },
+                    "required": ["query"]
+                }
+            }
+        }));
+        defs.push(json!({
+            "type": "function",
+            "function": {
+                "name": "doc_read_range",
+                "description": "Read an exact range of indexed chunks from a document (max 6 chunks per call) after locating them via doc_toc or doc_search.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "file_path": { "type": "string", "description": "Relative file path or filename." },
+                        "start_chunk": { "type": "integer", "description": "Starting chunk index (0-based)." },
+                        "end_chunk": { "type": "integer", "description": "Ending chunk index (inclusive, capped at start_chunk + 5)." }
+                    },
+                    "required": ["file_path", "start_chunk", "end_chunk"]
+                }
+            }
+        }));
     }
 
     defs.extend(todo_tool_definitions());
-
-    defs.push(json!({
-        "type": "function",
-        "function": {
-            "name": "doc_toc",
-            "description": "Get a compact Table of Contents (headings and chunk ranges) for an indexed document or the whole workspace so you can navigate large documents without overflowing context.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "file_path": { "type": "string", "description": "Optional relative file path or filename to inspect. Omit to list all indexed documents." }
-                }
-            }
-        }
-    }));
-    defs.push(json!({
-        "type": "function",
-        "function": {
-            "name": "doc_search",
-            "description": "Search inside an indexed document (or all workspace documents) for pinpoint snippets with section headings and chunk numbers.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "query": { "type": "string", "description": "Keywords or phrase to find." },
-                    "file_path": { "type": "string", "description": "Optional file path or filename to restrict the search." },
-                    "limit": { "type": "integer", "description": "Maximum results (default 5, max 10)." }
-                },
-                "required": ["query"]
-            }
-        }
-    }));
-    defs.push(json!({
-        "type": "function",
-        "function": {
-            "name": "doc_read_range",
-            "description": "Read an exact range of indexed chunks from a document (max 6 chunks per call) after locating them via doc_toc or doc_search.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "file_path": { "type": "string", "description": "Relative file path or filename." },
-                    "start_chunk": { "type": "integer", "description": "Starting chunk index (0-based)." },
-                    "end_chunk": { "type": "integer", "description": "Ending chunk index (inclusive, capped at start_chunk + 5)." }
-                },
-                "required": ["file_path", "start_chunk", "end_chunk"]
-            }
-        }
-    }));
 
     if web_search {
         defs.push(json!({
@@ -3403,5 +3402,53 @@ mod tests {
         .expect("read xlsx");
         assert!(xlsx_read.content_for_model.contains("KPIs"));
         assert!(xlsx_read.content_for_model.contains("1200"));
+    }
+
+    #[test]
+    fn general_chat_without_workspace_excludes_all_folder_and_document_tools() {
+        let general_defs = chat_tool_definitions(false, false);
+        let names: Vec<&str> = general_defs
+            .iter()
+            .filter_map(|d| d.get("function")?.get("name")?.as_str())
+            .collect();
+
+        for forbidden in [
+            "search_workspace",
+            "read_file",
+            "generate_document",
+            "doc_toc",
+            "doc_search",
+            "doc_read_range",
+            "web_search",
+            "fetch_url",
+        ] {
+            assert!(
+                !names.contains(&forbidden),
+                "General Chat without a folder must not expose `{forbidden}`"
+            );
+        }
+
+        assert!(names.contains(&"calculate_math"));
+        assert!(names.contains(&"convert_units"));
+        assert!(names.contains(&"get_current_datetime"));
+
+        let folder_defs = chat_tool_definitions(true, false);
+        let folder_names: Vec<&str> = folder_defs
+            .iter()
+            .filter_map(|d| d.get("function")?.get("name")?.as_str())
+            .collect();
+        for expected in [
+            "search_workspace",
+            "read_file",
+            "generate_document",
+            "doc_toc",
+            "doc_search",
+            "doc_read_range",
+        ] {
+            assert!(
+                folder_names.contains(&expected),
+                "Folder-attached Chat should expose `{expected}`"
+            );
+        }
     }
 }

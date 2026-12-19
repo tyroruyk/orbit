@@ -805,12 +805,21 @@ pub async fn run_agent_turn(
     // subagent it spawns — talks to the same backend.
     let provider = state.provider_for_id(provider_id);
 
-    let agents = subagents::load_agents(workspace.root());
+    let has_attached_workspace = chat_mode
+        .as_ref()
+        .map_or(enable_tools, |ctx| ctx.has_workspace);
+    let workspace_root_opt = has_attached_workspace.then(|| workspace.root());
+
+    let agents = if has_attached_workspace {
+        subagents::load_agents(workspace.root())
+    } else {
+        Vec::new()
+    };
     let disabled_skills = match pool {
         Some(p) => skills::load_disabled_skills(p).await,
         None => std::collections::HashSet::new(),
     };
-    let loaded_skills = skills::load_skills(Some(workspace.root()), &disabled_skills);
+    let loaded_skills = skills::load_skills(workspace_root_opt, &disabled_skills);
     let resolved_profile = harness_profile.resolve(provider_id);
 
     let system_prompt = if let Some(ref chat_ctx) = chat_mode {
@@ -884,14 +893,14 @@ pub async fn run_agent_turn(
                 "todo_list".to_string(),
                 "todo_add".to_string(),
                 "todo_update".to_string(),
-                "doc_toc".to_string(),
-                "doc_search".to_string(),
-                "doc_read_range".to_string(),
             ];
             if chat_ctx.has_workspace {
                 allowed.push("search_workspace".to_string());
                 allowed.push("read_file".to_string());
                 allowed.push("generate_document".to_string());
+                allowed.push("doc_toc".to_string());
+                allowed.push("doc_search".to_string());
+                allowed.push("doc_read_range".to_string());
             }
             if chat_ctx.web_search {
                 allowed.push("web_search".to_string());
@@ -913,7 +922,7 @@ pub async fn run_agent_turn(
     if enable_tools && let Some(db_pool) = pool {
         let mcp_defs = state
             .mcp
-            .tool_definitions_for_workspace(db_pool, Some(workspace.root()))
+            .tool_definitions_for_workspace(db_pool, workspace_root_opt)
             .await;
         if !mcp_defs.is_empty() {
             if let Some(ref mut allowed) = allowed_chat_tools {

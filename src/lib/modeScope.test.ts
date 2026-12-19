@@ -3,7 +3,10 @@ import { test } from "node:test";
 
 import {
   filterSessionsForScope,
+  isWorkspaceVisibleInMode,
   normalizeWorkspace,
+  reconcileModeWorkspaceScope,
+  resolveInitialChatScope,
   sessionBelongsToScope,
   sessionMatchesMode,
   sessionTargetMode,
@@ -178,4 +181,111 @@ test("sessionTargetMode falls back to code for a session with no mode", () => {
   const legacy = session("c1");
   delete legacy.mode;
   assert.equal(sessionTargetMode(legacy), "code");
+});
+
+test("isWorkspaceVisibleInMode hides Default and Code-only folders in Chat mode", () => {
+  const modeMap: Record<AppMode, string[]> = {
+    code: ["/code/repo"],
+    chat: ["/notes/research"],
+  };
+
+  assert.equal(
+    isWorkspaceVisibleInMode({ path: "/default", isDefault: true }, "chat", modeMap),
+    false
+  );
+  assert.equal(
+    isWorkspaceVisibleInMode({ path: "/default", isDefault: true }, "code", modeMap),
+    true
+  );
+  assert.equal(
+    isWorkspaceVisibleInMode({ path: "/code/repo", isDefault: false }, "chat", modeMap),
+    false
+  );
+  assert.equal(
+    isWorkspaceVisibleInMode({ path: "/legacy/repo", isDefault: false }, "chat", modeMap),
+    false
+  );
+  assert.equal(
+    isWorkspaceVisibleInMode({ path: "/legacy/repo", isDefault: false }, "code", modeMap),
+    true
+  );
+  assert.equal(
+    isWorkspaceVisibleInMode({ path: "/notes/research", isDefault: false }, "chat", modeMap),
+    true
+  );
+});
+
+test("resolveInitialChatScope defaults to General Chat unless an explicit Chat folder is stored", () => {
+  assert.deepEqual(resolveInitialChatScope("", false, ["/notes"]), {
+    workspacePath: "",
+    noFolderChosen: true,
+  });
+  assert.deepEqual(resolveInitialChatScope("/code/repo", false, ["/notes"]), {
+    workspacePath: "",
+    noFolderChosen: true,
+  });
+  assert.deepEqual(resolveInitialChatScope("/notes", true, ["/notes"]), {
+    workspacePath: "",
+    noFolderChosen: true,
+  });
+  assert.deepEqual(resolveInitialChatScope("/notes", false, ["/notes"]), {
+    workspacePath: "/notes",
+    noFolderChosen: false,
+  });
+});
+
+test("reconcileModeWorkspaceScope resets polluted Chat scopes to General Chat instead of Default Workspace", () => {
+  const workspaces = [
+    { path: "/default", isDefault: true },
+    { path: "/code/repo", isDefault: false },
+    { path: "/notes", isDefault: false },
+  ];
+  const modeMap: Record<AppMode, string[]> = {
+    code: ["/code/repo"],
+    chat: ["/notes"],
+  };
+
+  // Polluted with Default Workspace -> resets to General Chat
+  assert.deepEqual(
+    reconcileModeWorkspaceScope(
+      "chat",
+      { workspacePath: "/default", sessionId: null, noFolderChosen: false },
+      workspaces,
+      modeMap
+    ),
+    { workspacePath: "", noFolderChosen: true }
+  );
+
+  // Polluted with Code-only workspace -> resets to General Chat
+  assert.deepEqual(
+    reconcileModeWorkspaceScope(
+      "chat",
+      { workspacePath: "/code/repo", sessionId: null, noFolderChosen: false },
+      workspaces,
+      modeMap
+    ),
+    { workspacePath: "", noFolderChosen: true }
+  );
+
+  // Valid attached Chat folder -> untouched
+  assert.equal(
+    reconcileModeWorkspaceScope(
+      "chat",
+      { workspacePath: "/notes", sessionId: "s1", noFolderChosen: false },
+      workspaces,
+      modeMap
+    ),
+    null
+  );
+
+  // Code mode with missing folder -> falls back to Default Workspace
+  assert.deepEqual(
+    reconcileModeWorkspaceScope(
+      "code",
+      { workspacePath: "/missing", sessionId: null },
+      workspaces,
+      modeMap
+    ),
+    { workspacePath: "/default", noFolderChosen: false }
+  );
 });

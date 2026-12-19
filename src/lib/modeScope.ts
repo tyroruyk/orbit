@@ -6,7 +6,12 @@
  * Tauri, so they can be unit tested with `node --test`.
  */
 
-import type { AgentSession, AppMode } from "./types";
+import type {
+  AgentSession,
+  AppMode,
+  ModeScope,
+  WorkspaceEntry,
+} from "./types";
 
 /**
  * The folder a scope points at, normalised for comparison.
@@ -84,4 +89,85 @@ export function filterSessionsForScope(
     if (needle && !session.title.toLowerCase().includes(needle)) return false;
     return true;
   });
+}
+
+/**
+ * Whether a registered workspace belongs in the given mode's folder picker
+ * and active workspace resolution.
+ *
+ * The Default Workspace (`~/.orbit/workspace`) is Code-only — General Chat
+ * replaces it in Chat mode. Any other folder only appears in Chat when it was
+ * explicitly opened or selected in Chat mode.
+ */
+export function isWorkspaceVisibleInMode(
+  workspace: Pick<WorkspaceEntry, "path" | "isDefault">,
+  mode: AppMode,
+  modeWorkspacePaths: Record<AppMode, string[]>
+): boolean {
+  if (workspace.isDefault) return mode === "code";
+  if (modeWorkspacePaths[mode].includes(workspace.path)) return true;
+  // Legacy workspaces created before per-mode lists default to Code mode
+  // unless they were explicitly assigned to Chat.
+  if (mode === "code" && !modeWorkspacePaths.chat.includes(workspace.path)) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Resolve the initial Chat scope on boot.
+ *
+ * Unlike Code mode, Chat mode never inherits a legacy Code workspace or
+ * silently attaches an unassigned folder: unless a valid Chat folder was
+ * explicitly stored, Chat starts in General Chat (`workspacePath: ""`).
+ */
+export function resolveInitialChatScope(
+  storedChatPath: string,
+  noFolderChosen: boolean,
+  chatWorkspacePaths: string[]
+): Pick<ModeScope, "workspacePath" | "noFolderChosen"> {
+  const trimmed = normalizeWorkspace(storedChatPath);
+  if (noFolderChosen || !trimmed || !chatWorkspacePaths.includes(trimmed)) {
+    return { workspacePath: "", noFolderChosen: true };
+  }
+  return { workspacePath: trimmed, noFolderChosen: false };
+}
+
+/**
+ * Reconcile a mode's workspace scope against the loaded workspace list.
+ *
+ * Returns `null` when the scope is already valid, or the updated fields when
+ * the folder is missing or disallowed in that mode. Chat falls back to General
+ * Chat (`""`), whereas Code falls back to the first workspace (Default).
+ */
+export function reconcileModeWorkspaceScope(
+  mode: AppMode,
+  scope: ModeScope,
+  workspaces: Pick<WorkspaceEntry, "path" | "isDefault">[],
+  modeWorkspacePaths: Record<AppMode, string[]>
+): Pick<ModeScope, "workspacePath" | "noFolderChosen"> | null {
+  const current = normalizeWorkspace(scope.workspacePath);
+
+  if (mode === "chat") {
+    if (scope.noFolderChosen || !current) {
+      if (scope.workspacePath === "" && scope.noFolderChosen === true) {
+        return null;
+      }
+      return { workspacePath: "", noFolderChosen: true };
+    }
+    const entry = workspaces.find((w) => w.path === current);
+    if (entry && isWorkspaceVisibleInMode(entry, "chat", modeWorkspacePaths)) {
+      return null;
+    }
+    return { workspacePath: "", noFolderChosen: true };
+  }
+
+  if (current && workspaces.some((w) => w.path === current)) {
+    return null;
+  }
+  const fallback = workspaces[0]?.path ?? "";
+  if (scope.workspacePath === fallback && !scope.noFolderChosen) {
+    return null;
+  }
+  return { workspacePath: fallback, noFolderChosen: false };
 }

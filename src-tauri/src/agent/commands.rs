@@ -211,28 +211,37 @@ pub async fn agent_chat(
                 .map(|m| m.content.clone())
                 .collect();
             let question = user_msgs.last().cloned().unwrap_or_default();
-            let prior: Vec<String> = if user_msgs.len() > 1 {
-                let start = user_msgs.len().saturating_sub(3);
-                user_msgs[start..user_msgs.len() - 1].to_vec()
-            } else {
-                Vec::new()
-            };
-            let ret = crate::chat_rag::retrieve_folder_context(
-                &pool,
-                resolved.root(),
-                &workspace_key,
+            if crate::chat_rag::should_retrieve_folder_context(
                 &question,
-                &prior,
                 overview_requested,
-            )
-            .await;
-            if !ret.sources.is_empty() {
-                let _ = on_event.send(AgentEvent::Sources {
-                    sources: ret.sources.clone(),
-                });
-                retrieved_sources = Some(ret.sources.clone());
+                strict_folder,
+            ) {
+                let prior: Vec<String> = if user_msgs.len() > 1 {
+                    let start = user_msgs.len().saturating_sub(3);
+                    user_msgs[start..user_msgs.len() - 1].to_vec()
+                } else {
+                    Vec::new()
+                };
+                let ret = crate::chat_rag::retrieve_folder_context(
+                    &pool,
+                    resolved.root(),
+                    &workspace_key,
+                    &question,
+                    &prior,
+                    overview_requested,
+                    strict_folder,
+                )
+                .await;
+                if !ret.sources.is_empty() {
+                    let _ = on_event.send(AgentEvent::Sources {
+                        sources: ret.sources.clone(),
+                    });
+                    retrieved_sources = Some(ret.sources.clone());
+                }
+                Some(ret)
+            } else {
+                None
             }
-            Some(ret)
         } else {
             None
         };

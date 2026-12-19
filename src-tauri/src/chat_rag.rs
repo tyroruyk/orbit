@@ -35,7 +35,10 @@ const MAX_RETRIEVED_SOURCES: usize = 8;
 const MAX_OVERVIEW_SOURCES: usize = 10;
 const MAX_CONTEXT_CHARS: usize = 14_000;
 const MAX_MANIFEST_ENTRIES: usize = 60;
+const MAX_INLINE_MANIFEST_HINT: usize = 20;
 const MAX_EXCERPT_CHARS: usize = 1_200;
+const MIN_HYBRID_SEMANTIC_SIM: f64 = 0.38;
+const MIN_PURE_SEMANTIC_SIM: f64 = 0.55;
 
 /// A single retrieved file excerpt cited in a Chat mode answer.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -583,9 +586,57 @@ fn tokenize_search_words(text: &str) -> Vec<String> {
     terms
 }
 
+fn is_followup_cue(word: &str) -> bool {
+    matches!(
+        word,
+        "it" | "its"
+            | "this"
+            | "that"
+            | "these"
+            | "those"
+            | "they"
+            | "them"
+            | "their"
+            | "there"
+            | "more"
+            | "else"
+            | "also"
+            | "too"
+            | "instead"
+            | "about"
+            | "elaborate"
+            | "detail"
+            | "details"
+            | "example"
+            | "examples"
+            | "why"
+            | "how"
+            | "same"
+            | "other"
+            | "another"
+            | "next"
+            | "previous"
+            | "above"
+            | "earlier"
+    )
+}
+
+fn is_followup_question(question: &str, question_terms: &[String]) -> bool {
+    if question_terms.is_empty() {
+        return true;
+    }
+    if question_terms.len() >= 3 {
+        return false;
+    }
+    question
+        .split(|ch: char| !ch.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .any(|w| is_followup_cue(&w.to_lowercase()))
+}
+
 fn extract_rag_terms(question: &str, prior_user_messages: &[String]) -> Vec<String> {
     let mut terms = tokenize_search_words(question);
-    if terms.len() < 3 {
+    if is_followup_question(question, &terms) {
         let mut seen: HashSet<String> = terms.iter().cloned().collect();
         for msg in prior_user_messages.iter().rev().take(2) {
             for t in tokenize_search_words(msg) {
@@ -600,6 +651,155 @@ fn extract_rag_terms(question: &str, prior_user_messages: &[String]) -> Vec<Stri
     }
     terms.truncate(10);
     terms
+}
+
+fn is_chitchat_word(word: &str) -> bool {
+    matches!(
+        word,
+        "hi" | "hello"
+            | "hey"
+            | "yo"
+            | "good"
+            | "morning"
+            | "afternoon"
+            | "evening"
+            | "night"
+            | "there"
+            | "orbit"
+            | "assistant"
+            | "how"
+            | "are"
+            | "you"
+            | "doing"
+            | "today"
+            | "whats"
+            | "up"
+            | "thanks"
+            | "thank"
+            | "thx"
+            | "ty"
+            | "much"
+            | "so"
+            | "very"
+            | "for"
+            | "that"
+            | "it"
+            | "this"
+            | "the"
+            | "your"
+            | "help"
+            | "helping"
+            | "answer"
+            | "ok"
+            | "okay"
+            | "k"
+            | "kk"
+            | "got"
+            | "gotcha"
+            | "understood"
+            | "makes"
+            | "sense"
+            | "cool"
+            | "great"
+            | "awesome"
+            | "nice"
+            | "perfect"
+            | "neat"
+            | "sweet"
+            | "alright"
+            | "sure"
+            | "yep"
+            | "yeah"
+            | "yes"
+            | "no"
+            | "nope"
+            | "bye"
+            | "goodbye"
+            | "cya"
+            | "see"
+            | "ya"
+            | "later"
+            | "ping"
+            | "pong"
+            | "test"
+            | "testing"
+    )
+}
+
+/// Returns `false` for casual greetings, acknowledgements, pure arithmetic, or
+/// clock/date questions that clearly do not need folder indexing or RAG reads.
+pub fn should_retrieve_folder_context(
+    question: &str,
+    overview_requested: bool,
+    strict_folder: bool,
+) -> bool {
+    if strict_folder || overview_requested {
+        return true;
+    }
+    let trimmed = question.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    // Explicit `@file` mentions always retrieve from the folder.
+    if trimmed.contains('@') {
+        return true;
+    }
+
+    let words: Vec<String> = trimmed
+        .split(|ch: char| !ch.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(|w| w.to_lowercase())
+        .collect();
+    if words.is_empty() {
+        return false;
+    }
+    if words.len() <= 6 && words.iter().all(|w| is_chitchat_word(w)) {
+        return false;
+    }
+
+    let normalized_phrase = words.join(" ");
+    if matches!(
+        normalized_phrase.as_str(),
+        "what time is it"
+            | "current time"
+            | "whats the time"
+            | "what is the time"
+            | "what date is it"
+            | "what is todays date"
+            | "whats todays date"
+            | "what day is it"
+            | "what day is today"
+            | "todays date"
+    ) {
+        return false;
+    }
+
+    // Pure arithmetic expression (e.g. "25 * 48", "what is sqrt(144) + 10?").
+    let lower = trimmed.to_lowercase();
+    let mut math_candidate = lower.as_str();
+    for prefix in [
+        "calculate ",
+        "compute ",
+        "evaluate ",
+        "what is ",
+        "what's ",
+        "whats ",
+    ] {
+        if let Some(rest) = math_candidate.strip_prefix(prefix) {
+            math_candidate = rest;
+            break;
+        }
+    }
+    let math_candidate =
+        math_candidate.trim_matches(|c: char| c.is_whitespace() || c == '?' || c == '=');
+    let has_math_op = math_candidate
+        .chars()
+        .any(|c| matches!(c, '+' | '-' | '*' | '/' | '^'));
+    if has_math_op && evaluate_math(math_candidate).is_ok() {
+        return false;
+    }
+
+    true
 }
 
 fn build_strict_fts_query(terms: &[String]) -> Option<String> {
@@ -1044,6 +1244,7 @@ pub async fn retrieve_folder_context(
     question: &str,
     prior_user_messages: &[String],
     overview_requested: bool,
+    strict_folder: bool,
 ) -> ChatRetrievalResult {
     let started = Instant::now();
 
@@ -1113,8 +1314,41 @@ pub async fn retrieve_folder_context(
         };
     }
 
-    // 1. Overview mode: sample the largest content-bearing files in the folder.
+    // Keep chunk tables synced even for small folders so `doc_toc`, `doc_search`,
+    // and `doc_read_range` always work if the model explicitly needs them.
+    let _ = ensure_chat_rag_schema(pool).await;
+    let _ = sync_workspace_chunks(pool, workspace_key, &readable_files).await;
+
+    let total_readable_chars: usize = readable_files.iter().map(|f| f.content.len()).sum();
+    let is_small_folder = readable_files.len() <= SMALL_FOLDER_MAX_FILES
+        && total_readable_chars <= SMALL_FOLDER_MAX_CHARS;
+
+    // 1. Overview mode: use full context when the whole folder fits cleanly,
+    //    or sample the largest content-bearing files for larger folders.
     if overview_requested {
+        if is_small_folder {
+            let sources = readable_files
+                .into_iter()
+                .map(|f| ChatSource {
+                    path: f.path,
+                    name: f.name,
+                    excerpt: f.content.trim().to_string(),
+                    heading: String::new(),
+                    match_type: "full-context".to_string(),
+                })
+                .collect();
+
+            return ChatRetrievalResult {
+                sources,
+                manifest,
+                total_files,
+                overview_requested,
+                retrieval_mode: "full-context".to_string(),
+                embedding_model: None,
+                retrieval_ms: started.elapsed().as_millis() as u64,
+            };
+        }
+
         let mut by_size: Vec<&WorkspaceFileRow> = readable_files.iter().collect();
         by_size.sort_by(|a, b| b.content.len().cmp(&a.content.len()));
         let sources = by_size
@@ -1140,37 +1374,10 @@ pub async fn retrieve_folder_context(
         };
     }
 
-    // 2. Full-context mode for small folders (<= 8 readable files, <= 16k chars total).
-    let total_readable_chars: usize = readable_files.iter().map(|f| f.content.len()).sum();
-    if readable_files.len() <= SMALL_FOLDER_MAX_FILES
-        && total_readable_chars <= SMALL_FOLDER_MAX_CHARS
-    {
-        let sources = readable_files
-            .into_iter()
-            .map(|f| ChatSource {
-                path: f.path,
-                name: f.name,
-                excerpt: f.content.trim().to_string(),
-                heading: String::new(),
-                match_type: "full-context".to_string(),
-            })
-            .collect();
-
-        return ChatRetrievalResult {
-            sources,
-            manifest,
-            total_files,
-            overview_requested,
-            retrieval_mode: "full-context".to_string(),
-            embedding_model: None,
-            retrieval_ms: started.elapsed().as_millis() as u64,
-        };
-    }
-
-    // 3. Hybrid (FTS5 + Ollama embeddings) chunk retrieval.
-    let _ = ensure_chat_rag_schema(pool).await;
-    let _ = sync_workspace_chunks(pool, workspace_key, &readable_files).await;
-
+    // 2. Hybrid (FTS5 + Ollama embeddings) chunk retrieval.
+    //    Unlike the old unconditional small-folder dump, normal turns only
+    //    inject files that actually match lexically or semantically, avoiding
+    //    unnecessary document reads on general non-folder questions.
     let name_by_path: HashMap<&str, &str> = readable_files
         .iter()
         .map(|f| (f.path.as_str(), f.name.as_str()))
@@ -1178,7 +1385,8 @@ pub async fn retrieve_folder_context(
 
     let mut candidate_map: HashMap<i64, ChunkCandidate> = HashMap::new();
 
-    // 3a. Lexical FTS5 retrieval on chunks (strict AND first, then relaxed OR).
+    // 2a. Lexical FTS5 retrieval on chunks (strict AND first, then relaxed OR).
+    let question_terms = tokenize_search_words(question);
     let terms = extract_rag_terms(question, prior_user_messages);
     let mut lexical_ids: Vec<i64> = Vec::new();
     for query_opt in [
@@ -1237,17 +1445,24 @@ pub async fn retrieve_folder_context(
         }
     }
 
-    // 3b. Semantic vector retrieval via local Ollama embeddings (if available).
+    // 2b. Semantic vector retrieval via local Ollama embeddings (if available).
     let client = reqwest::Client::new();
     let embedding_model = detect_ollama_embedding_model(&client).await;
     let mut used_semantic = false;
+    let min_semantic_sim = if !lexical_ids.is_empty() || strict_folder {
+        MIN_HYBRID_SEMANTIC_SIM
+    } else {
+        MIN_PURE_SEMANTIC_SIM
+    };
 
     if let Some(ref model) = embedding_model {
         if ensure_workspace_embeddings(pool, &client, workspace_key, model)
             .await
             .is_ok()
         {
-            let query_text = if question.chars().count() < 40 && !prior_user_messages.is_empty() {
+            let query_text = if is_followup_question(question, &question_terms)
+                && !prior_user_messages.is_empty()
+            {
                 format!("{} {}", prior_user_messages.join(" "), question)
             } else {
                 question.to_string()
@@ -1270,7 +1485,7 @@ pub async fn retrieve_folder_context(
                         for row in rows {
                             let blob: Vec<u8> = row.try_get("vector").unwrap_or_default();
                             if let Some(sim) = dot_product_le(q_norm, &blob) {
-                                if sim > 0.15 {
+                                if sim >= min_semantic_sim {
                                     let id: i64 = row.try_get("id").unwrap_or_default();
                                     let file_path: String =
                                         row.try_get("file_path").unwrap_or_default();
@@ -1361,8 +1576,27 @@ pub async fn retrieve_folder_context(
         }
     }
 
+    // In Strict Folder mode on a small folder, provide full-context fallback
+    // when lexical/semantic search found no direct keyword hit.
+    let mut used_full_context_fallback = false;
+    if sources.is_empty() && strict_folder && is_small_folder {
+        sources = readable_files
+            .into_iter()
+            .map(|f| ChatSource {
+                path: f.path,
+                name: f.name,
+                excerpt: f.content.trim().to_string(),
+                heading: String::new(),
+                match_type: "full-context".to_string(),
+            })
+            .collect();
+        used_full_context_fallback = !sources.is_empty();
+    }
+
     let retrieval_mode = if sources.is_empty() {
         "empty"
+    } else if used_full_context_fallback {
+        "full-context"
     } else if used_semantic {
         "hybrid"
     } else {
@@ -1389,65 +1623,97 @@ pub fn build_chat_system_prompt(
 ) -> String {
     let mut prompt = String::from(
         "You are ORBIT, a helpful, concise, local-first AI assistant.\n\
-         Respond clearly in Markdown. When you use facts from retrieved folder files, \
-         cite the file path naturally in your answer.\n",
+         Respond clearly in Markdown.\n",
     );
 
-    if let (Some(folder_name), Some(ret)) = (workspace_name, retrieval) {
-        let mode_label = match ret.embedding_model.as_deref() {
-            Some(m) if ret.retrieval_mode == "hybrid" => format!("hybrid via {m}"),
-            _ => ret.retrieval_mode.clone(),
+    let Some(folder_name) = workspace_name else {
+        return prompt;
+    };
+
+    let Some(ret) = retrieval else {
+        prompt.push_str(&format!(
+            "\nFolder `{folder_name}` is attached, but this message does not require reading folder documents. \
+             Answer directly and do NOT call `search_workspace`, `read_file`, `doc_toc`, `doc_search`, or `doc_read_range`.\n"
+        ));
+        return prompt;
+    };
+
+    prompt.push_str("When you use facts from retrieved folder files, cite the file path naturally in your answer.\n");
+
+    let mode_label = match ret.embedding_model.as_deref() {
+        Some(m) if ret.retrieval_mode == "hybrid" => format!("hybrid via {m}"),
+        _ => ret.retrieval_mode.clone(),
+    };
+    prompt.push_str(&format!(
+        "\n## Attached Folder Context: `{folder_name}` ({} indexed files, retrieval: {mode_label})\n",
+        ret.total_files
+    ));
+
+    if strict_folder {
+        prompt.push_str(
+            "\n**STRICT FOLDER MODE IS ON**:\n\
+             - Answer ONLY using the retrieved excerpts from this folder below (or results from `search_workspace` / `read_file` if needed).\n\
+             - Do NOT rely on outside general knowledge to fill in missing facts.\n\
+             - If the retrieved excerpts below already answer the question, answer directly without extra tool calls.\n\
+             - If the folder does not contain enough information to answer the question, state that clearly.\n",
+        );
+    } else if ret.sources.is_empty() {
+        prompt.push_str(&format!(
+            "\n- No matching file excerpts were retrieved from `{folder_name}` for this message.\n\
+             - If the user's message is general knowledge, coding, writing, math, or conversation that does not depend on `{folder_name}`, answer directly and do NOT call `search_workspace`, `read_file`, `doc_toc`, `doc_search`, or `doc_read_range`.\n\
+             - Only call a folder/document tool if the user is clearly asking about specific files or personal/project information stored in `{folder_name}` that automatic retrieval missed.\n"
+        ));
+    } else {
+        prompt.push_str(&format!(
+            "\n- Prefer the `Retrieved File Excerpts` below when they are relevant to the user's question.\n\
+             - Avoid unnecessary folder or document reads: if the retrieved excerpts already answer the question (or if the user's question is general and unrelated to these excerpts), answer directly WITHOUT calling `read_file`, `doc_toc`, `doc_search`, `doc_read_range`, or `search_workspace`.\n\
+             - Only call a folder/document tool if you genuinely need additional sections or another file from `{folder_name}` to complete a folder-specific answer.\n"
+        ));
+    }
+
+    if ret.overview_requested && !ret.manifest.is_empty() {
+        prompt.push_str("\n### Folder File Manifest\n");
+        for path in &ret.manifest {
+            prompt.push_str(&format!("- `{path}`\n"));
+        }
+    } else if ret.sources.is_empty() && !ret.manifest.is_empty() {
+        let preview: Vec<String> = ret
+            .manifest
+            .iter()
+            .take(MAX_INLINE_MANIFEST_HINT)
+            .map(|p| format!("`{p}`"))
+            .collect();
+        let suffix = if ret.manifest.len() > MAX_INLINE_MANIFEST_HINT {
+            format!(" (+{} more)", ret.manifest.len() - MAX_INLINE_MANIFEST_HINT)
+        } else {
+            String::new()
         };
         prompt.push_str(&format!(
-            "\n## Attached Folder Context: `{folder_name}` ({} indexed files, retrieval: {mode_label})\n",
-            ret.total_files
+            "\nFiles in `{folder_name}`: {}{suffix}\n",
+            preview.join(", ")
         ));
+    }
 
-        if strict_folder {
-            prompt.push_str(
-                "\n**STRICT FOLDER MODE IS ON**:\n\
-                 - Answer ONLY using the retrieved excerpts from this folder below (or results from `search_workspace`).\n\
-                 - Do NOT rely on outside general knowledge to fill in missing facts.\n\
-                 - If the folder does not contain enough information to answer the question, state that clearly.\n",
-            );
-        } else {
-            prompt.push_str(
-                "\nPrefer the retrieved excerpts from this folder when they are relevant to the user's question. \
-                 You may also call `search_workspace` if you need to look up additional files.\n",
-            );
-        }
-
-        if ret.overview_requested && !ret.manifest.is_empty() {
-            prompt.push_str("\n### Folder File Manifest\n");
-            for path in &ret.manifest {
-                prompt.push_str(&format!("- `{path}`\n"));
-            }
-        }
-
-        if ret.sources.is_empty() {
-            prompt
-                .push_str("\nNo directly matching file excerpts were retrieved for this query.\n");
-        } else {
-            prompt.push_str("\n### Retrieved File Excerpts\n");
-            for (idx, src) in ret.sources.iter().enumerate() {
-                if src.heading.is_empty() {
-                    prompt.push_str(&format!(
-                        "\n[Source {}: `{}` ({})]\n{}\n",
-                        idx + 1,
-                        src.path,
-                        src.match_type,
-                        src.excerpt
-                    ));
-                } else {
-                    prompt.push_str(&format!(
-                        "\n[Source {}: `{}` — {} ({})]\n{}\n",
-                        idx + 1,
-                        src.path,
-                        src.heading,
-                        src.match_type,
-                        src.excerpt
-                    ));
-                }
+    if !ret.sources.is_empty() {
+        prompt.push_str("\n### Retrieved File Excerpts\n");
+        for (idx, src) in ret.sources.iter().enumerate() {
+            if src.heading.is_empty() {
+                prompt.push_str(&format!(
+                    "\n[Source {}: `{}` ({})]\n{}\n",
+                    idx + 1,
+                    src.path,
+                    src.match_type,
+                    src.excerpt
+                ));
+            } else {
+                prompt.push_str(&format!(
+                    "\n[Source {}: `{}` — {} ({})]\n{}\n",
+                    idx + 1,
+                    src.path,
+                    src.heading,
+                    src.match_type,
+                    src.excerpt
+                ));
             }
         }
     }
@@ -1827,5 +2093,115 @@ mod tests {
         assert_eq!(sources[0].match_type, "hybrid");
         assert!(sources[0].excerpt.contains("First chunk"));
         assert!(sources[0].excerpt.contains("Second chunk"));
+    }
+
+    #[test]
+    fn should_retrieve_skips_greetings_math_and_time_unless_strict_or_overview() {
+        assert!(!should_retrieve_folder_context("hi", false, false));
+        assert!(!should_retrieve_folder_context(
+            "Hello there!",
+            false,
+            false
+        ));
+        assert!(!should_retrieve_folder_context(
+            "thanks so much for your help",
+            false,
+            false
+        ));
+        assert!(!should_retrieve_folder_context("ok got it", false, false));
+        assert!(!should_retrieve_folder_context(
+            "what is 25 * 48?",
+            false,
+            false
+        ));
+        assert!(!should_retrieve_folder_context(
+            "what time is it?",
+            false,
+            false
+        ));
+
+        // Substantive questions, @mentions, strict folder, and overview requests retrieve.
+        assert!(should_retrieve_folder_context(
+            "what is our refund policy?",
+            false,
+            false
+        ));
+        assert!(should_retrieve_folder_context("hi @notes.md", false, false));
+        assert!(should_retrieve_folder_context("hi", false, true));
+        assert!(should_retrieve_folder_context("overview", true, false));
+    }
+
+    #[test]
+    fn extract_rag_terms_only_blends_prior_messages_on_followups() {
+        let prior = vec!["What is our enterprise vacation policy?".to_string()];
+
+        // Standalone new topic ("What is Rust?") must NOT drag "vacation"/"policy" in.
+        let standalone = extract_rag_terms("What is Rust?", &prior);
+        assert_eq!(standalone, vec!["rust".to_string()]);
+
+        // Follow-up ("What about contractors?") SHOULD blend prior context.
+        let followup = extract_rag_terms("What about contractors?", &prior);
+        assert!(followup.contains(&"contractors".to_string()));
+        assert!(followup.contains(&"vacation".to_string()));
+    }
+
+    #[tokio::test]
+    async fn small_folder_does_not_dump_unrelated_files_on_general_questions() {
+        let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("grocery.md"),
+            "# Monday Grocery List\nBuy avocados, oats, and espresso beans.",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("taxes.md"),
+            "# Tax Notes\nQuarterly estimated filing deadline is April 15.",
+        )
+        .unwrap();
+
+        let ws_key = dir.path().to_string_lossy().to_string();
+
+        // 1. Unrelated general question -> 0 sources dumped!
+        let unrelated = retrieve_folder_context(
+            &pool,
+            dir.path(),
+            &ws_key,
+            "Explain binary search complexity",
+            &[],
+            false,
+            false,
+        )
+        .await;
+        assert!(unrelated.sources.is_empty());
+        assert_eq!(unrelated.retrieval_mode, "empty");
+
+        // 2. Targeted question -> retrieves ONLY grocery.md, NOT taxes.md!
+        let targeted = retrieve_folder_context(
+            &pool,
+            dir.path(),
+            &ws_key,
+            "What is on my Monday grocery list?",
+            &[],
+            false,
+            false,
+        )
+        .await;
+        assert_eq!(targeted.sources.len(), 1);
+        assert_eq!(targeted.sources[0].path, "grocery.md");
+
+        // 3. Explicit folder overview -> returns full context of the small folder.
+        let overview = retrieve_folder_context(
+            &pool,
+            dir.path(),
+            &ws_key,
+            "Summarize this folder",
+            &[],
+            true,
+            false,
+        )
+        .await;
+        assert_eq!(overview.sources.len(), 2);
+        assert_eq!(overview.retrieval_mode, "full-context");
     }
 }

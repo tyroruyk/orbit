@@ -221,18 +221,32 @@ const WorkspaceRail = memo(function WorkspaceRail({
 
         <div className="rail-compact-divider" />
 
-        {defaultWorkspace && (
-          <button
-            type="button"
-            className={`rail-icon-btn ${
-              activeWorkspace === defaultWorkspace.path ? "active" : ""
-            }`}
-            onClick={() => onSelectWorkspace(defaultWorkspace.path)}
-            title={`${defaultWorkspace.name} — ${defaultWorkspace.path}`}
-            aria-label="Default workspace"
-          >
-            <ShieldCheck size={16} />
-          </button>
+        {mode === "chat" ? (
+          currentWorkspaceObj && (
+            <button
+              type="button"
+              className="rail-icon-btn"
+              onClick={onSelectNoFolder}
+              title="Switch to General Chat (no folder)"
+              aria-label="General Chat"
+            >
+              <X size={15} />
+            </button>
+          )
+        ) : (
+          defaultWorkspace && (
+            <button
+              type="button"
+              className={`rail-icon-btn ${
+                activeWorkspace === defaultWorkspace.path ? "active" : ""
+              }`}
+              onClick={() => onSelectWorkspace(defaultWorkspace.path)}
+              title={`${defaultWorkspace.name} — ${defaultWorkspace.path}`}
+              aria-label="Default workspace"
+            >
+              <ShieldCheck size={16} />
+            </button>
+          )
         )}
 
         <button

@@ -42,6 +42,9 @@ import {
   type ModelPreferences,
 } from "./lib/modelPreferences";
 import {
+  isWorkspaceVisibleInMode,
+  reconcileModeWorkspaceScope,
+  resolveInitialChatScope,
   sessionBelongsToScope,
   sessionTargetMode,
 } from "./lib/modeScope";
@@ -170,17 +173,20 @@ function readInitialScopes(): ModeScopes {
   const legacy = readStoredString<string>(LAST_WORKSPACE_KEY, "");
   const chatPath = readStoredString<string>(CHAT_WORKSPACE_KEY, "");
   const codePath = readStoredString<string>(CODE_WORKSPACE_KEY, "");
+  const modeWorkspaces = loadModeWorkspaces();
 
-  // An empty stored folder means the user pointed Chat at the "no folder"
-  // scope. The key is only written once that choice has been made, so an
-  // absent key and an empty value mean different things.
-  const chatHasNoFolder = chatPath === "" && chatScopeChosen();
+  // Chat starts in General Chat ("no folder") unless a valid Chat folder was
+  // explicitly chosen. It never inherits Code's legacy workspace.
+  const initialChat = resolveInitialChatScope(
+    chatPath,
+    chatScopeChosen(),
+    modeWorkspaces.chat
+  );
 
   return {
     chat: {
-      workspacePath: chatHasNoFolder ? "" : chatPath || legacy,
+      ...initialChat,
       sessionId: readStoredSessionId(CHAT_SESSION_KEY),
-      noFolderChosen: chatHasNoFolder,
     },
     code: {
       workspacePath: codePath || legacy,
@@ -267,19 +273,15 @@ export default function App() {
   const [modeWorkspacePaths, setModeWorkspacePaths] = useState<
     Record<AppMode, string[]>
   >(loadModeWorkspaces);
-  const visibleWorkspaces = useMemo(() => {
-    const allowed = new Set(modeWorkspacePaths[mode]);
-    return workspaces.filter((w) => {
-      if (w.isDefault) return mode === "code";
-      if (allowed.has(w.path)) return true;
-      // Legacy workspaces created before per-mode lists default to Code mode
-      // if they aren't explicitly assigned to Chat.
-      if (mode === "code" && !modeWorkspacePaths.chat.includes(w.path)) {
-        return true;
-      }
-      return false;
-    });
-  }, [workspaces, modeWorkspacePaths, mode]);
+  const modeWorkspacePathsRef = useRef(modeWorkspacePaths);
+  modeWorkspacePathsRef.current = modeWorkspacePaths;
+  const visibleWorkspaces = useMemo(
+    () =>
+      workspaces.filter((w) =>
+        isWorkspaceVisibleInMode(w, mode, modeWorkspacePaths)
+      ),
+    [workspaces, modeWorkspacePaths, mode]
+  );
   // Chat and Code each remember their own folder and their own conversation,
   // so a research folder can stay open in Chat while a codebase is open in
   // Code. One object keyed by mode makes cross-mode clobbering impossible:
@@ -498,27 +500,30 @@ export default function App() {
     try {
       const list = await invoke<WorkspaceEntry[]>("list_workspaces");
       setWorkspaces(list);
-      // Each mode falls back on its own, so a missing folder in one mode
-      // never disturbs the other mode's folder.
+      // Each mode reconciles on its own: Chat falls back to General Chat
+      // ("no folder"), whereas Code falls back to the Default Workspace.
+      let scopeWorkspaceChanged = false;
       for (const targetMode of ["chat", "code"] as AppMode[]) {
         const scope = scopesRef.current[targetMode];
-        const current = scope.workspacePath;
-        if (current && list.some((w) => w.path === current)) continue;
-        // Chat has a scope of its own with no folder in it, and the user can
-        // choose it. Falling back from it to the Default Workspace would take
-        // the choice away on the next reload, so only Code falls back.
-        if (targetMode === "chat" && scope.noFolderChosen) continue;
-        // Fall back to the pinned Default Workspace so a fresh launch lands in
-        // a usable workspace without any folder setup.
-        updateScope(targetMode, {
-          workspacePath: list[0]?.path ?? "",
-          noFolderChosen: false,
-        });
+        const patch = reconcileModeWorkspaceScope(
+          targetMode,
+          scope,
+          list,
+          modeWorkspacePathsRef.current
+        );
+        if (!patch) continue;
+        if (patch.workspacePath !== scope.workspacePath) {
+          scopeWorkspaceChanged = true;
+        }
+        updateScope(targetMode, patch);
+      }
+      if (scopeWorkspaceChanged) {
+        void refreshSessions();
       }
     } catch {
       setWorkspaces([]);
     }
-  }, [updateScope]);
+  }, [updateScope, refreshSessions]);
 
   // Fast initial boot: load workspaces, sessions, and models in parallel.
   useEffect(() => {
@@ -580,11 +585,12 @@ export default function App() {
     };
   }, [selectedModelKey]);
 
-  // The workspace is available in both modes. Chat mode uses it for reading,
-  // search, and file mentions; Code mode adds the code knowledge graph.
+  // Resolve against `visibleWorkspaces` so the active workspace always matches
+  // what `WorkspaceRail` displays — when Chat shows "General Chat", no hidden
+  // Default or Code workspace can remain attached behind the scenes.
   const activeWorkspace = useMemo(
-    () => workspaces.find((w) => w.path === activeWorkspacePath) ?? null,
-    [workspaces, activeWorkspacePath]
+    () => visibleWorkspaces.find((w) => w.path === activeWorkspacePath) ?? null,
+    [visibleWorkspaces, activeWorkspacePath]
   );
 
   const activeSession = useMemo(
@@ -717,13 +723,15 @@ export default function App() {
   const openWorkspacePath = useCallback(
     async (path: string) => {
       const entry = await invoke<WorkspaceEntry>("add_workspace", { path });
-      setModeWorkspacePaths((prev) => {
-        const list = prev[mode];
-        if (list.includes(entry.path)) return prev;
-        const next = { ...prev, [mode]: [entry.path, ...list] };
+      if (!modeWorkspacePathsRef.current[mode].includes(entry.path)) {
+        const next = {
+          ...modeWorkspacePathsRef.current,
+          [mode]: [entry.path, ...modeWorkspacePathsRef.current[mode]],
+        };
+        modeWorkspacePathsRef.current = next;
         saveModeWorkspaces(next);
-        return next;
-      });
+        setModeWorkspacePaths(next);
+      }
       await refreshWorkspaces();
       updateScope(mode, {
         workspacePath: entry.path,
@@ -817,14 +825,13 @@ export default function App() {
           otherList.includes(path) ||
           (otherMode === "code" && !modeWorkspacePaths.chat.includes(path));
 
-        setModeWorkspacePaths((prev) => {
-          const next = {
-            ...prev,
-            [mode]: prev[mode].filter((p) => p !== path),
-          };
-          saveModeWorkspaces(next);
-          return next;
-        });
+        const nextPaths = {
+          ...modeWorkspacePathsRef.current,
+          [mode]: modeWorkspacePathsRef.current[mode].filter((p) => p !== path),
+        };
+        modeWorkspacePathsRef.current = nextPaths;
+        saveModeWorkspaces(nextPaths);
+        setModeWorkspacePaths(nextPaths);
 
         let list = workspaces;
         if (!stillUsedInOtherMode) {
@@ -858,6 +865,19 @@ export default function App() {
 
   const handleSelectWorkspace = useCallback(
     async (path: string) => {
+      const entry = workspaces.find((w) => w.path === path);
+      if (mode === "chat" && entry?.isDefault) {
+        return;
+      }
+      if (path && !entry?.isDefault) {
+        setModeWorkspacePaths((prev) => {
+          if (prev[mode].includes(path)) return prev;
+          const next = { ...prev, [mode]: [path, ...prev[mode]] };
+          modeWorkspacePathsRef.current = next;
+          saveModeWorkspaces(next);
+          return next;
+        });
+      }
       // Picking a folder sets it for the mode the user is in. It never moves
       // them to another mode. It also leaves the "no folder" scope, since the
       // user is now pointed at a folder.
@@ -873,7 +893,7 @@ export default function App() {
       // only the sessions of the folder on screen.
       void refreshSessions();
     },
-    [mode, updateScope, refreshWorkspaces, refreshSessions]
+    [mode, workspaces, updateScope, refreshWorkspaces, refreshSessions]
   );
 
   const handleNewSession = useCallback(() => {
@@ -914,10 +934,25 @@ export default function App() {
       // with no folder moves the mode to the "no folder" scope, which is
       // where such sessions live.
       const sessionWorkspace = session.workspace.trim();
+      const wsEntry = workspaces.find((w) => w.path === sessionWorkspace);
+      const effectiveWorkspace =
+        targetMode === "chat" && wsEntry?.isDefault ? "" : sessionWorkspace;
+      if (effectiveWorkspace && !wsEntry?.isDefault) {
+        setModeWorkspacePaths((prev) => {
+          if (prev[targetMode].includes(effectiveWorkspace)) return prev;
+          const next = {
+            ...prev,
+            [targetMode]: [effectiveWorkspace, ...prev[targetMode]],
+          };
+          modeWorkspacePathsRef.current = next;
+          saveModeWorkspaces(next);
+          return next;
+        });
+      }
       updateScope(targetMode, {
-        workspacePath: sessionWorkspace,
+        workspacePath: effectiveWorkspace,
         sessionId: session.id,
-        noFolderChosen: targetMode === "chat" && sessionWorkspace === "",
+        noFolderChosen: targetMode === "chat" && effectiveWorkspace === "",
       });
       setActiveView("console");
       // The rail lists the sessions of the folder it is showing, so it has to
@@ -929,7 +964,7 @@ export default function App() {
         window.localStorage.setItem(APP_MODE_KEY, targetMode);
       } catch {}
     },
-    [updateScope, refreshSessions]
+    [workspaces, updateScope, refreshSessions]
   );
 
   const handleEnsureSession = useCallback(
@@ -1167,7 +1202,7 @@ export default function App() {
           <HarnessConsole
             mode={mode}
             workspace={activeWorkspace}
-            workspaces={workspaces}
+            workspaces={visibleWorkspaces}
             session={activeSession}
             models={visibleModels}
             selectedModelKey={selectedModelKey}
