@@ -6,6 +6,16 @@ All notable changes and features in **ORBIT** are documented in this file.
 
 ---
 
+## v0.4.0
+
+### Highlights
+- **Managed Local Colibri MoE Runtime**: Integrated Colibri as a first-class managed local provider (`colibri`) alongside Ollama, with singleton SQLite configuration (`colibri_settings`), background auto-start, graceful shutdown on window close/exit, and OpenAI-compatible local endpoint probing (`src-tauri/src/colibri.rs`, `src-tauri/src/lib.rs`, `src-tauri/src/db.rs`).
+- **Colibri Settings, Installer & Diagnostics**: Added **Settings → Colibri** (`ColibriSection.tsx`) for one-click runtime installation (with safe tar.gz/zip extraction and progress events), model container scanning, port/context/cache configuration, server start/stop controls, and doctor diagnostics.
+- **Per-Turn Local Model Options & Tool-Schema Meter**: Added `LocalModelOptions` (`temperature`, `contextLength` for Ollama overrides, `maxOutputTokens`, `keepAlive`) wired into the composer and backend `ChatRequest`, and extended `MeterSnapshot` with `toolSchemaTokens` so the `ResourceMeter` surfaces tool-schema context overhead.
+- **Workspace Rail & Model Grouping**: Updated the `WorkspaceRail` runtime pill to include Colibri readiness status, grouped Colibri models under `"Colibri (Local MoE)"`, and tagged Colibri models with `· Local` on the empty-console readiness badge.
+
+---
+
 ## v0.3.4
 
 ### Highlights

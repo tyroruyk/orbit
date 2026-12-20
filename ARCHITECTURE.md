@@ -1486,3 +1486,22 @@ When changing:
 ### 21.3 Agent Harness, Permissions & Console Integration
 - **Tool registration & mode availability (`src-tauri/src/agent/tools.rs`, `src-tauri/src/agent/mod.rs`, `src-tauri/src/agent/permissions.rs`)**: Registered `generate_document` (aliases `create_document`, `export_document`) in `tool_definitions()`, `HarnessProfile::Hybrid`, and workspace-attached `chat_tool_definitions()` alongside `read_file` and `doc_toc`/`doc_search`/`doc_read_range`. Enforced workspace writable containment (`resolve_writable`, `reject_symlink_in_chain`, `assert_still_inside`), path-based permission rules (`rule_target`), approval gating in `decide()`, and sequential execution (`!is_parallel_safe_tool`).
 - **Frontend activity & workspace sync (`src/features/console/MessageItem.tsx`, `src/features/console/HarnessConsole.tsx`)**: Added `"Generating document..."` to `toolActivityLabel` and included `generate_document` in `hadWorkspaceMutation` so workspace file trees and indexes refresh automatically after document creation.
+
+---
+
+## 22. v0.4.0 Architecture Updates
+
+### 22.1 Managed Local Colibri MoE Runtime (`src-tauri/src/colibri.rs`)
+- **Runtime lifecycle & state (`ColibriState`, `src-tauri/src/lib.rs`)**: Added `colibri::ColibriState` as Tauri-managed state alongside `AgentState`. Supports background auto-start during app setup when `auto_start` is enabled and `active_model_path` is set, plus graceful shutdown (`shutdown_blocking()`) on last-window close and `RunEvent::ExitRequested` / `RunEvent::Exit`.
+- **SQLite persistence (`src-tauri/src/db.rs`)**: Added the singleton `colibri_settings` table (`id = 1`) storing `install_dir`, `models_dir`, `active_model_path`, `port` (default `11435`), `context_length`, `cache_cap`, `auto_start`, `extra_args`, and `updated_at`.
+- **Reserved provider & OpenAI-compatible bridge (`src-tauri/src/agent/providers.rs`, `src-tauri/src/providers/openai.rs`)**: Reserved `colibri` (`COLIBRI_PROVIDER_ID`) alongside `ollama` in both Rust and TypeScript provider validation. Exposed local Colibri models through the existing OpenAI-compatible provider layer and probed running endpoints via `probe_running_models`.
+- **Installation, discovery & diagnostics (`src-tauri/src/colibri.rs`)**: Added Tauri commands `get_colibri_status`, `save_colibri_settings`, `install_colibri_runtime` (with `select_release_asset`, `extract_tar_gz_safely`, and `extract_zip_safely` plus `ColibriInstallProgress` events), `scan_colibri_models` (`scan_model_containers`), `start_colibri_server`, `stop_colibri_server`, and `run_colibri_doctor`. Includes `detect_python3`, `locate_coli_executable`, `build_serve_command_spec`, and `build_device_hints`.
+
+### 22.2 Local Model Options & Resource Meter Updates
+- **Per-turn local controls (`src-tauri/src/providers/mod.rs`, `src/lib/localModelOptions.ts`, `src/lib/types.ts`)**: Added `LocalModelOptions` (`temperature`, `contextLength` for Ollama overrides, `maxOutputTokens` mapped to `num_predict`/`max_tokens` via `ChatRequest.max_output_tokens`, and `keepAlive` with `"0" | "5m" | "15m" | "1h" | "24h"` mapped by `ollama_keep_alive()`).
+- **Tool schema token accounting (`src-tauri/src/agent/meter.rs`, `src/features/console/ResourceMeter.tsx`, `src/lib/types.ts`)**: Extended `MeterSnapshot` with `toolSchemaTokens` to surface tool-schema context overhead alongside estimated tokens and clarified `contextLimit` as reported model capacity or per-turn override.
+
+### 22.3 Settings, Rail & Composer Integration
+- **Colibri settings UI (`src/features/settings/ColibriSection.tsx`, `src/features/settings/SettingsPage.tsx`, `src/lib/colibri.ts`)**: Added `ColibriSection` for runtime installation, directory/port/context/cache configuration, model scanning, server start/stop, and doctor diagnostics.
+- **Workspace rail & model labels (`src/features/workspaces/WorkspaceRail.tsx`, `src/lib/externalProvider.ts`, `src/lib/modelLabel.ts`, `src/lib/modelPreferences.ts`)**: Updated the runtime pill in `WorkspaceRail` to reflect Colibri readiness, tagged Colibri models with `· Local` in `formatReadinessModelLabel`, grouped them under `"Colibri (Local MoE)"` in `groupAndOrderModels`, and labeled them `· Colibri` in `describeAgentModel`.
+- **Console controls (`src/features/console/Composer.tsx`, `src/features/console/HarnessConsole.tsx`)**: Wired local model option controls into the composer and console turn lifecycle, backed by unit tests in `src/lib/colibri.test.ts` and `src/lib/localModelOptions.test.ts`.
