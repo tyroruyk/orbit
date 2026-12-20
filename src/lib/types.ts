@@ -173,8 +173,10 @@ export type MeterSnapshot = {
   maxRounds: number;
   toolCalls: number;
   estimatedTokens: number;
+  toolSchemaTokens: number;
   /**
-   * The context window the model was actually given, in tokens.
+   * Reported model context capacity or a per-turn context override, in tokens.
+   * When a provider uses its own default context, this may be an estimate.
    *
    * Named `contextLimit` to match the Rust `MeterSnapshot.context_limit`,
    * which serializes in camelCase.
@@ -183,6 +185,13 @@ export type MeterSnapshot = {
   contextPercent: number;
   elapsedMs: number;
   lowBudget: boolean;
+};
+
+export type LocalModelOptions = {
+  temperature: number;
+  contextLength: number;
+  maxOutputTokens: number;
+  keepAlive: "0" | "5m" | "15m" | "1h" | "24h";
 };
 
 export type PendingFileApproval = {

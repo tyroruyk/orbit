@@ -6,6 +6,9 @@ export const EXTERNAL_PROVIDER_ID = "external";
 /** The name the local Ollama provider is known by. */
 export const OLLAMA_PROVIDER_ID = "ollama";
 
+/** The name the managed local Colibri MoE provider is known by. */
+export const COLIBRI_PROVIDER_ID = "colibri";
+
 /**
  * The external provider's settings, as the app sees them.
  *
@@ -130,7 +133,13 @@ export function sanitizeProviderName(raw: string): string {
 
 /** Whether a provider name is valid and not reserved. */
 export function isValidProviderName(name: string): boolean {
-  if (!name || name === OLLAMA_PROVIDER_ID) return false;
+  if (
+    !name ||
+    name === OLLAMA_PROVIDER_ID ||
+    name === COLIBRI_PROVIDER_ID
+  ) {
+    return false;
+  }
   if (name.startsWith("-") || name.endsWith("-")) return false;
   return /^[a-z0-9-]+$/.test(name);
 }
@@ -138,6 +147,7 @@ export function isValidProviderName(name: string): boolean {
 /** Human-friendly group heading for a provider id. */
 export function providerDisplayName(provider: string): string {
   if (provider === OLLAMA_PROVIDER_ID) return "Ollama";
+  if (provider === COLIBRI_PROVIDER_ID) return "Colibri";
   if (provider === EXTERNAL_PROVIDER_ID) return "External";
   return provider;
 }
@@ -176,6 +186,9 @@ export function groupAgentModels(models: AgentModel[]): AgentModelGroup[] {
 export function describeAgentModel(model: AgentModel): string {
   if (model.provider === OLLAMA_PROVIDER_ID) {
     return `${model.label} · Ollama`;
+  }
+  if (model.provider === COLIBRI_PROVIDER_ID) {
+    return `${model.label} · Colibri`;
   }
   if (model.provider === EXTERNAL_PROVIDER_ID) {
     return `${model.label} · External`;

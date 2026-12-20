@@ -12,6 +12,7 @@ import {
   Trash2,
 } from "lucide-react";
 import ExternalApiSettings from "../../components/ExternalApiSettings";
+import ColibriSection from "./ColibriSection";
 import McpSection from "./McpSection";
 import SkillsSection from "./SkillsSection";
 import { releaseTagUrl, type UpdaterState } from "../../components/UpdateBanner";
@@ -365,6 +366,8 @@ export default function SettingsPage({
                 )}
               </div>
             </details>
+
+            <ColibriSection onRuntimeChanged={onProvidersChanged} />
 
             <div className="settings-row">
               <div className="settings-row-label">

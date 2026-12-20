@@ -195,6 +195,18 @@ pub async fn ensure_schema(pool: &SqlitePool) -> Result<(), String> {
             created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
             updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
         )",
+        "CREATE TABLE IF NOT EXISTS colibri_settings (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            install_dir TEXT NOT NULL DEFAULT '',
+            models_dir TEXT NOT NULL DEFAULT '',
+            active_model_path TEXT NOT NULL DEFAULT '',
+            port INTEGER NOT NULL DEFAULT 11435,
+            context_length INTEGER,
+            cache_cap TEXT NOT NULL DEFAULT '',
+            auto_start INTEGER NOT NULL DEFAULT 0,
+            extra_args TEXT NOT NULL DEFAULT '',
+            updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )",
     ];
 
     for sql in tables {

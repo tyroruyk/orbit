@@ -3012,6 +3012,7 @@ kbd {
 }
 
 .composer-box {
+  position: relative;
   border-radius: var(--radius-lg);
   border: 1px solid var(--border-strong);
   background: var(--bg-2);
@@ -3247,6 +3248,65 @@ kbd {
   display: flex;
   align-items: center;
   gap: 6px;
+}
+
+.local-model-options {
+  position: absolute;
+  z-index: 20;
+  right: 12px;
+  bottom: calc(100% + 8px);
+  width: min(320px, calc(100vw - 32px));
+  max-height: min(70vh, 480px);
+  overflow: auto;
+  padding: 12px;
+  display: grid;
+  gap: 12px;
+  border: 1px solid var(--border-strong);
+  border-radius: 10px;
+  background: var(--bg-2);
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.35);
+}
+
+.local-model-option {
+  display: grid;
+  gap: 6px;
+  color: var(--text-1);
+  font-size: 11.5px;
+}
+
+.local-model-option > span {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.local-model-option output {
+  color: var(--text-0);
+  font-variant-numeric: tabular-nums;
+}
+
+.local-model-option input[type="number"],
+.local-model-option select {
+  width: 100%;
+  min-height: 30px;
+  padding: 5px 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg-1);
+  color: var(--text-0);
+  font: inherit;
+}
+
+.local-model-option input[type="range"] {
+  width: 100%;
+  accent-color: var(--accent);
+}
+
+.local-model-options-note {
+  margin: 0;
+  color: var(--text-2);
+  font-size: 11px;
+  line-height: 1.45;
 }
 
 .composer-send-btn {
@@ -5340,6 +5400,12 @@ kbd {
   padding: 8px 10px;
 }
 
+.meter-detail {
+  margin-bottom: 8px;
+  color: var(--text-2);
+  font-size: 10.5px;
+}
+
 /* ============================================================================
    Model Visibility & Order (Settings -> Providers)
    ============================================================================ */
@@ -6584,4 +6650,411 @@ kbd {
 .orbit-context-menu-item {
   user-select: none;
   -webkit-user-select: none;
+}
+
+/* Colibri Managed Runtime Settings */
+.colibri-progress-banner {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  margin-bottom: 6px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--bg-1);
+  font-size: 12px;
+  color: var(--text-1);
+}
+
+.colibri-progress-top {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.colibri-progress-pct {
+  margin-left: auto;
+  color: var(--text-2);
+  font-size: 11px;
+}
+
+.colibri-progress-track {
+  height: 4px;
+  border-radius: 999px;
+  background: var(--bg-2);
+  overflow: hidden;
+}
+
+.colibri-progress-fill {
+  height: 100%;
+  background: var(--accent);
+  transition: width 120ms ease;
+}
+
+.colibri-warning-note {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin: 0;
+  padding: 7px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid rgba(234, 179, 8, 0.35);
+  background: rgba(234, 179, 8, 0.08);
+  color: var(--text-1);
+  font-size: 11.5px;
+}
+
+.colibri-folder-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 9px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--bg-1);
+}
+
+.colibri-folder-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.colibri-folder-meta strong {
+  font-size: 11.5px;
+  color: var(--text-0);
+}
+
+.colibri-folder-meta code {
+  font-size: 11px;
+  color: var(--text-2);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.colibri-folder-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.colibri-slow-disk-warn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 10.5px;
+  color: #eab308;
+  margin-top: 2px;
+}
+
+.colibri-curated-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 9px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--bg-1);
+}
+
+.colibri-curated-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.colibri-curated-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  color: var(--text-1);
+}
+
+.colibri-hf-browse-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: var(--text-2);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.colibri-hf-browse-link:hover {
+  color: var(--text-0);
+}
+
+.colibri-catalog-controls {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.colibri-spec-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 2px;
+  border-radius: 7px;
+  background: var(--bg-0);
+  border: 1px solid var(--border);
+}
+
+.colibri-spec-tab {
+  padding: 4px 9px;
+  border-radius: 5px;
+  border: none;
+  background: transparent;
+  color: var(--text-2);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition:
+    background 120ms ease,
+    color 120ms ease;
+}
+
+.colibri-spec-tab:hover {
+  color: var(--text-0);
+}
+
+.colibri-spec-tab.active {
+  background: var(--bg-2);
+  color: var(--text-0);
+}
+
+.colibri-size-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.colibri-size-pill {
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--bg-0);
+  color: var(--text-2);
+  font-size: 10.5px;
+  cursor: pointer;
+  transition:
+    border-color 120ms ease,
+    color 120ms ease;
+}
+
+.colibri-size-pill:hover {
+  color: var(--text-1);
+}
+
+.colibri-size-pill.active {
+  border-color: var(--accent-border, var(--accent));
+  color: var(--text-0);
+  background: var(--bg-2);
+}
+
+.colibri-curated-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  max-height: 290px;
+  overflow-y: auto;
+}
+
+.colibri-curated-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 6px 9px;
+  border-radius: 6px;
+  background: var(--bg-0);
+  border: 1px solid var(--border);
+}
+
+.colibri-curated-info {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  flex: 1;
+}
+
+.colibri-curated-title-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.colibri-curated-info strong {
+  font-size: 11.5px;
+  color: var(--text-0);
+  font-weight: 500;
+}
+
+.colibri-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--bg-1);
+  color: var(--text-2);
+  font-size: 10px;
+  white-space: nowrap;
+}
+
+.colibri-badge-accent {
+  color: var(--text-1);
+  border-color: var(--border-strong);
+}
+
+.colibri-curated-info > span {
+  font-size: 11px;
+  color: var(--text-2);
+}
+
+.colibri-repo-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  align-self: flex-start;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: var(--text-2);
+  cursor: pointer;
+}
+
+.colibri-repo-link code {
+  font-size: 10.5px;
+}
+
+.colibri-repo-link:hover {
+  color: var(--text-0);
+}
+
+.colibri-custom-repo-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding-top: 2px;
+}
+
+.colibri-custom-repo-row input {
+  flex: 1;
+  min-width: 0;
+  padding: 5px 9px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg-0);
+  color: var(--text-0);
+  font-size: 11.5px;
+  outline: none;
+}
+
+.colibri-custom-repo-row input:focus {
+  border-color: var(--accent);
+}
+
+.colibri-tuning-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.colibri-tuning-note {
+  margin: 0;
+  color: var(--text-2);
+  font-size: 11px;
+  line-height: 1.4;
+}
+
+.colibri-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.colibri-field > span {
+  font-size: 11px;
+  color: var(--text-2);
+  font-weight: 500;
+}
+
+.colibri-field input {
+  width: 100%;
+  padding: 6px 9px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg-0);
+  color: var(--text-0);
+  font-size: 12px;
+  outline: none;
+}
+
+.colibri-field input:focus {
+  border-color: var(--accent);
+}
+
+.colibri-tuning-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 2px;
+}
+
+.colibri-checkbox {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--text-1);
+  cursor: pointer;
+}
+
+.colibri-footer-btns {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.colibri-logs-details {
+  font-size: 11.5px;
+  color: var(--text-2);
+}
+
+.colibri-logs-details summary {
+  cursor: pointer;
+  user-select: none;
+  margin-bottom: 4px;
+}
+
+.colibri-log-box {
+  margin: 0;
+  padding: 8px 10px;
+  max-height: 180px;
+  overflow: auto;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg-0);
+  color: var(--text-1);
+  font-size: 11px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.colibri-error-text {
+  color: var(--red, #e06c75);
 }

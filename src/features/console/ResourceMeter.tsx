@@ -133,6 +133,18 @@ const ResourceMeter = memo(function ResourceMeter({
     >
       {expanded && (
         <div className="meter-todo-drawer">
+          {meter && (
+            <div className="meter-detail">
+              Estimated prompt: ~{formatTokens(meter.estimatedTokens)} tokens
+              {meter.toolSchemaTokens > 0 &&
+                ` (includes ~${formatTokens(meter.toolSchemaTokens)} tool-schema tokens)`}
+              {meter.contextLimit > 0 &&
+                ` against a reported/selected limit of ${formatTokens(
+                  meter.contextLimit
+                )}`}
+              . Estimates are approximate.
+            </div>
+          )}
           {todos.length === 0 ? (
             <div className="todo-empty">No todos yet.</div>
           ) : (
@@ -169,7 +181,7 @@ const ResourceMeter = memo(function ResourceMeter({
         className="resource-meter resource-meter-toggle"
         onClick={() => setExpanded((prev) => !prev)}
         aria-expanded={expanded}
-        title="Click to toggle todos"
+        title="Show resource details and todos"
       >
         {meter && (
           <>
@@ -183,7 +195,18 @@ const ResourceMeter = memo(function ResourceMeter({
             <div className="meter-item meter-context">
               {meter.contextLimit > 0 ? (
                 <>
-                  <span>Context {pct}%</span>
+                  <span
+                    title={`Estimated prompt: ~${formatTokens(
+                      meter.estimatedTokens
+                    )} against reported/selected limit ${formatTokens(
+                      meter.contextLimit
+                    )} tokens; includes ~${formatTokens(
+                      meter.toolSchemaTokens
+                    )} tool-schema tokens`}
+                  >
+                    Context {pct}% · {formatTokens(meter.estimatedTokens)}/
+                    {formatTokens(meter.contextLimit)} tok
+                  </span>
                   <div className="meter-bar">
                     <div
                       className="meter-bar-fill"
@@ -223,7 +246,8 @@ const ResourceMeter = memo(function ResourceMeter({
           >
             <Cpu size={12} />
             <span>
-              {sysMem.label} {formatGb(sysMem.availableMb)} free
+              {sysMem.label} {formatGb(sysMem.availableMb)} free ·{" "}
+              {sysMem.usedPercent}% used
             </span>
           </div>
         )}

@@ -21,7 +21,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::{
-    BoxFuture, ChatRequest, ChunkSink, ModelCapabilities, Provider, StreamChunk, ToolCall,
+    BoxFuture, ChatRequest, ChunkSink, ModelCapabilities, Provider, ReasoningEffort, StreamChunk,
+    ToolCall,
 };
 
 /// The default OpenAI endpoint.
@@ -32,6 +33,7 @@ pub struct OpenAiProvider {
     client: reqwest::Client,
     base_url: String,
     api_key: String,
+    is_local_colibri: bool,
     capabilities_cache: Mutex<HashMap<String, ModelCapabilities>>,
 }
 
@@ -54,8 +56,70 @@ impl OpenAiProvider {
             client,
             base_url: normalize_base_url(base_url),
             api_key: api_key.trim().to_string(),
+            is_local_colibri: false,
             capabilities_cache: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Create a loopback-tuned provider (e.g. for local Colibri MoE servers)
+    /// that bypasses system HTTP proxies and allows extended NVMe prefill windows.
+    pub fn loopback(base_url: &str) -> Self {
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .connect_timeout(Duration::from_secs(5))
+            .read_timeout(Duration::from_secs(600))
+            .tcp_keepalive(Some(Duration::from_secs(30)))
+            .pool_idle_timeout(Duration::from_secs(30))
+            .pool_max_idle_per_host(4)
+            .build()
+            .expect("valid loopback reqwest client configuration");
+
+        Self {
+            client,
+            base_url: normalize_base_url(base_url),
+            api_key: String::new(),
+            is_local_colibri: true,
+            capabilities_cache: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Non-blocking 1-token warmup request for local Colibri engines so Metal
+    /// shaders compile, dense weights page into RAM, and the base system prompt
+    /// enters `[PREFIX] store` before the user sends their first message.
+    pub async fn warm_prefix(&self, model: &str, system_prompt: &str) -> Result<(), String> {
+        let payload = json!({
+            "model": model,
+            "messages": [
+                { "role": "system", "content": system_prompt },
+                { "role": "user", "content": "ok" }
+            ],
+            "max_tokens": 1,
+            "temperature": 0.0,
+            "stream": false,
+            "enable_thinking": false,
+            "chat_template_kwargs": { "enable_thinking": false }
+        });
+        let response = self
+            .request(reqwest::Method::POST, "/chat/completions")
+            .json(&payload)
+            .send()
+            .await
+            .map_err(|error| {
+                format!(
+                    "Could not warm up Colibri at {}: {}",
+                    self.base_url,
+                    format_error_chain(&error)
+                )
+            })?;
+        let status = response.status();
+        if !status.is_success() {
+            let body = response
+                .text()
+                .await
+                .map_err(|error| format!("Could not read Colibri warmup error: {error}"))?;
+            return Err(describe_http_error(status, &body));
+        }
+        Ok(())
     }
 
     /// A request builder with the authorization header already set.
@@ -437,26 +501,29 @@ impl Provider for OpenAiProvider {
             .iter()
             .any(|needle| lower.contains(needle));
 
-            // Reasoning-capable models are recognised by name. There is no
-            // capability endpoint on an OpenAI-compatible server, so this is
-            // a heuristic — and it errs toward *not* claiming support, because
-            // sending `reasoning_effort` to a server that rejects it turns
-            // into a hard error.
-            let supports_thinking = [
-                "o1",
-                "o3",
-                "o4",
-                "gpt-5",
-                "deepseek-r1",
-                "deepseek-r",
-                "qwq",
-                "qwen3",
-                "magistral",
-                "phi-4-reasoning",
-                "reasoner",
-            ]
-            .iter()
-            .any(|needle| lower.contains(needle));
+            // Reasoning-capable models are recognised by name. On local Colibri
+            // (`openai_server.py`), `enable_thinking` is accepted on every family
+            // and must be controlled explicitly so Jinja templates (like
+            // `qwen3_coder`, `glm53`, `kimi`) do not default to burning
+            // thousands of `<think>` tokens on trivial queries.
+            let supports_thinking = self.is_local_colibri
+                || [
+                    "o1",
+                    "o3",
+                    "o4",
+                    "gpt-5",
+                    "deepseek-r1",
+                    "deepseek-r",
+                    "qwq",
+                    "qwen3",
+                    "glm-5",
+                    "kimi-k",
+                    "magistral",
+                    "phi-4-reasoning",
+                    "reasoner",
+                ]
+                .iter()
+                .any(|needle| lower.contains(needle));
 
             let (context_window, api_vision) = self.fetch_model_metadata(model).await;
             let supports_vision = api_vision.unwrap_or(heuristic_vision);
@@ -491,26 +558,23 @@ impl Provider for OpenAiProvider {
                 "stream": true,
                 "temperature": request.temperature,
             });
-
-            if !request.tools.is_empty()
+            if let Some(max_output_tokens) = request.max_output_tokens
                 && let Some(object) = payload.as_object_mut()
             {
-                object.insert("tools".into(), Value::Array(request.tools));
+                object.insert("max_tokens".into(), json!(max_output_tokens));
             }
 
-            // `reasoning_effort` is the OpenAI-compatible spelling of how much
-            // reasoning to request. Servers that do not understand it reject
-            // the request, so it is only sent when the harness has decided
-            // the model supports reasoning.
-            if let Some(think) = request.think
-                && think.is_enabled()
+            let mut tools = request.tools;
+            if self.is_local_colibri {
+                compact_tool_descriptions(&mut tools);
+            }
+            if !tools.is_empty()
                 && let Some(object) = payload.as_object_mut()
             {
-                object.insert(
-                    "reasoning_effort".into(),
-                    Value::String(think.as_str().to_string()),
-                );
+                object.insert("tools".into(), Value::Array(tools));
             }
+
+            apply_thinking_fields(&mut payload, request.think, self.is_local_colibri);
 
             let mut response = self
                 .request(reqwest::Method::POST, "/chat/completions")
@@ -610,6 +674,79 @@ impl Provider for OpenAiProvider {
     }
 }
 
+fn apply_thinking_fields(
+    payload: &mut Value,
+    think: Option<ReasoningEffort>,
+    is_local_colibri: bool,
+) {
+    let Some(object) = payload.as_object_mut() else {
+        return;
+    };
+
+    if is_local_colibri {
+        // Colibri's `openai_server.py` and Jinja templates (`qwen3_coder`, `glm53`,
+        // `kimi`) default `enable_thinking = True` when omitted, burning thousands
+        // of `<think>` tokens on simple questions. Always send an explicit flag.
+        match think {
+            Some(effort) if effort.is_enabled() => {
+                object.insert("enable_thinking".into(), Value::Bool(true));
+                object.insert(
+                    "chat_template_kwargs".into(),
+                    json!({ "enable_thinking": true }),
+                );
+                object.insert(
+                    "reasoning_effort".into(),
+                    Value::String(effort.as_str().to_string()),
+                );
+            }
+            _ => {
+                object.insert("enable_thinking".into(), Value::Bool(false));
+                object.insert(
+                    "chat_template_kwargs".into(),
+                    json!({ "enable_thinking": false }),
+                );
+            }
+        }
+        return;
+    }
+
+    // Standard OpenAI-compatible servers reject unknown `enable_thinking`, so
+    // only send `reasoning_effort` when reasoning was explicitly enabled.
+    if let Some(effort) = think
+        && effort.is_enabled()
+    {
+        object.insert(
+            "reasoning_effort".into(),
+            Value::String(effort.as_str().to_string()),
+        );
+    }
+}
+
+fn compact_tool_descriptions(tools: &mut [Value]) {
+    for tool in tools {
+        let Some(description) = tool
+            .pointer_mut("/function/description")
+            .and_then(|value| value.as_str())
+            .map(str::to_string)
+        else {
+            continue;
+        };
+
+        let boundary = description.char_indices().find_map(|(index, ch)| {
+            if ch != '.' {
+                return None;
+            }
+            let rest = &description[index + 1..];
+            let next = rest.trim_start().chars().next()?;
+            next.is_ascii_uppercase().then_some(index + 1)
+        });
+        if let Some(end) = boundary {
+            tool["function"]["description"] =
+                Value::String(description[..end].trim_end().to_string());
+        }
+    }
+}
+
 /// Format a `reqwest` (or any) error together with its underlying cause chain,
 /// since `reqwest::Error`'s `Display` output omits the inner hyper/IO reason
 /// (e.g. `error decoding response body` without `unexpected EOF`).
@@ -681,6 +818,49 @@ mod tests {
     #[test]
     fn a_response_without_data_yields_no_models() {
         assert!(parse_model_ids(&json!({ "object": "list" })).is_empty());
+    }
+
+    #[test]
+    fn colibri_thinking_flag_is_explicit_but_external_payloads_stay_compatible() {
+        let mut local_payload = json!({});
+        apply_thinking_fields(&mut local_payload, Some(ReasoningEffort::Off), true);
+        assert_eq!(local_payload["enable_thinking"], false);
+        assert_eq!(
+            local_payload["chat_template_kwargs"]["enable_thinking"],
+            false
+        );
+
+        let mut external_payload = json!({});
+        apply_thinking_fields(&mut external_payload, Some(ReasoningEffort::Off), false);
+        assert!(external_payload.get("enable_thinking").is_none());
+        assert!(external_payload.get("reasoning_effort").is_none());
+    }
+
+    #[test]
+    fn compacts_multisentence_tool_descriptions_without_touching_parameters() {
+        let mut tools = vec![json!({
+            "type": "function",
+            "function": {
+                "name": "read_file",
+                "description": "Read a file from the workspace. Use offset and limit to page through large files.",
+                "parameters": {
+                    "properties": {
+                        "path": { "description": "Path relative to the workspace root." }
+                    }
+                }
+            }
+        })];
+
+        compact_tool_descriptions(&mut tools);
+
+        assert_eq!(
+            tools[0]["function"]["description"],
+            "Read a file from the workspace."
+        );
+        assert_eq!(
+            tools[0]["function"]["parameters"]["properties"]["path"]["description"],
+            "Path relative to the workspace root."
+        );
     }
 
     #[test]

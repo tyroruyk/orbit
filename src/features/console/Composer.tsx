@@ -34,6 +34,7 @@ import type {
   CommandMode,
   HarnessProfile,
   InspectorTab,
+  LocalModelOptions,
   SkillInfo,
   WorkspaceFileEntry,
 } from "../../lib/types";
@@ -51,6 +52,8 @@ type ComposerProps = {
   onSelectSkillNames?: (names: string[]) => void;
   models: AgentModel[];
   selectedModelKey: string;
+  localModelOptions: LocalModelOptions;
+  onLocalModelOptionsChange: (options: LocalModelOptions) => void;
   supportsVision: boolean;
   attachments: ChatAttachment[];
   attachmentNotice?: string | null;
@@ -120,6 +123,8 @@ const Composer = memo(function Composer({
   onSelectSkillNames,
   models,
   selectedModelKey,
+  localModelOptions,
+  onLocalModelOptionsChange,
   attachments,
   attachmentNotice,
   onDismissAttachmentNotice,
@@ -153,8 +158,15 @@ const Composer = memo(function Composer({
    * renders as a badge and is prepended as `/<name>` tokens on submit.
    */
   const [localSkillNames, setLocalSkillNames] = useState<string[]>([]);
+  const [localOptionsOpen, setLocalOptionsOpen] = useState(false);
   const selectedSkillNames =
     controlledSkillNames !== undefined ? controlledSkillNames : localSkillNames;
+  const selectedModel = models.find(
+    (model) => `${model.provider}::${model.id}` === selectedModelKey
+  );
+  const isLocalModel =
+    selectedModel?.provider === "ollama" || selectedModel?.provider === "colibri";
+  const isOllamaModel = selectedModel?.provider === "ollama";
   const setSelectedSkillNames = (names: string[]) => {
     if (onSelectSkillNames) {
       onSelectSkillNames(names);
@@ -622,6 +634,23 @@ const Composer = memo(function Composer({
               disabled={disabled}
             />
 
+            {isLocalModel && (
+              <button
+                type="button"
+                className={`composer-mode-btn ${
+                  localOptionsOpen ? "is-active" : ""
+                }`}
+                onClick={() => setLocalOptionsOpen((open) => !open)}
+                title="Local model generation options"
+                aria-expanded={localOptionsOpen}
+                aria-controls="local-model-options"
+                disabled={disabled}
+              >
+                <Sliders size={12} />
+                <span>Options</span>
+              </button>
+            )}
+
             {mode === "code" && (
               <>
                 <CustomSelect
@@ -739,6 +768,108 @@ const Composer = memo(function Composer({
             )}
           </div>
         </div>
+
+        {isLocalModel && localOptionsOpen && (
+          <div
+            id="local-model-options"
+            className="local-model-options"
+            aria-label={`${selectedModel?.provider} model options`}
+          >
+            <label className="local-model-option">
+              <span>
+                Temperature <output>{localModelOptions.temperature.toFixed(1)}</output>
+              </span>
+              <input
+                type="range"
+                min="0"
+                max="2"
+                step="0.1"
+                value={localModelOptions.temperature}
+                aria-label="Local model temperature"
+                disabled={isStreaming}
+                onChange={(event) =>
+                  onLocalModelOptionsChange({
+                    ...localModelOptions,
+                    temperature: Number(event.currentTarget.value),
+                  })
+                }
+              />
+            </label>
+
+            <label className="local-model-option">
+              <span>Maximum output tokens (0 = provider default)</span>
+              <input
+                type="number"
+                min="0"
+                max="131072"
+                step="256"
+                value={localModelOptions.maxOutputTokens}
+                aria-label="Maximum output tokens"
+                disabled={isStreaming}
+                onChange={(event) =>
+                  onLocalModelOptionsChange({
+                    ...localModelOptions,
+                    maxOutputTokens: Math.min(
+                      131072,
+                      Math.max(0, Number(event.currentTarget.value) || 0)
+                    ),
+                  })
+                }
+              />
+            </label>
+
+            {isOllamaModel ? (
+              <>
+                <label className="local-model-option">
+                  <span>Context length (0 = model default)</span>
+                  <input
+                    type="number"
+                    min="0"
+                    max="131072"
+                    step="1024"
+                    value={localModelOptions.contextLength}
+                    aria-label="Ollama context length"
+                    disabled={isStreaming}
+                    onChange={(event) =>
+                      onLocalModelOptionsChange({
+                        ...localModelOptions,
+                        contextLength: Math.min(
+                          131072,
+                          Math.max(0, Number(event.currentTarget.value) || 0)
+                        ),
+                      })
+                    }
+                  />
+                </label>
+                <label className="local-model-option">
+                  <span>Keep model loaded</span>
+                  <select
+                    value={localModelOptions.keepAlive}
+                    aria-label="Ollama keep-alive duration"
+                    disabled={isStreaming}
+                    onChange={(event) =>
+                      onLocalModelOptionsChange({
+                        ...localModelOptions,
+                        keepAlive: event.currentTarget
+                          .value as LocalModelOptions["keepAlive"],
+                      })
+                    }
+                  >
+                    <option value="0">Unload after request</option>
+                    <option value="5m">5 minutes</option>
+                    <option value="15m">15 minutes</option>
+                    <option value="1h">1 hour</option>
+                    <option value="24h">24 hours</option>
+                  </select>
+                </label>
+              </>
+            ) : (
+              <p className="local-model-options-note">
+                Colibri context and cache are controlled in Settings → Colibri.
+              </p>
+            )}
+          </div>
+        )}
       </div>
     </div>
   );

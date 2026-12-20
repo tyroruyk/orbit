@@ -183,6 +183,9 @@ impl Provider for OllamaProvider {
             if request.num_ctx > 0 {
                 options.insert("num_ctx".into(), json!(request.num_ctx));
             }
+            if let Some(max_output_tokens) = request.max_output_tokens {
+                options.insert("num_predict".into(), json!(max_output_tokens));
+            }
 
             let mut payload = json!({
                 "model": request.model,

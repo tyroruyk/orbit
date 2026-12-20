@@ -26,6 +26,11 @@ pub fn validate_provider_name(raw: &str) -> Result<String, String> {
     if name == "ollama" {
         return Err("Provider name 'ollama' is reserved for the local Ollama service.".into());
     }
+    if name == crate::colibri::COLIBRI_PROVIDER_ID {
+        return Err(
+            "Provider name 'colibri' is reserved for the managed local Colibri runtime.".into(),
+        );
+    }
     if !name
         .chars()
         .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')

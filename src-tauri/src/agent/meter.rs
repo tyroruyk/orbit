@@ -25,7 +25,9 @@ pub struct MeterSnapshot {
     pub max_rounds: usize,
     /// Estimated prompt tokens currently in the conversation.
     pub estimated_tokens: usize,
-    /// Configured context window limit (`num_ctx`) in tokens.
+    /// Estimated tokens used by the tool schemas attached to the request.
+    pub tool_schema_tokens: usize,
+    /// Reported or explicitly selected context window limit in tokens.
     pub context_limit: usize,
     /// Estimated percentage of the context window currently occupied (0..=100).
     pub context_percent: u8,
@@ -97,8 +99,11 @@ impl TurnMeter {
         round_index: usize,
         conversation: &[Value],
         tool_calls: usize,
+        tool_schemas: &[Value],
     ) -> MeterSnapshot {
-        let estimated_tokens = estimate_conversation_tokens(conversation);
+        let tool_schema_tokens = estimate_conversation_tokens(tool_schemas);
+        let estimated_tokens =
+            estimate_conversation_tokens(conversation).saturating_add(tool_schema_tokens);
         let context_percent = if self.context_limit == 0 {
             0
         } else {
@@ -115,6 +120,7 @@ impl TurnMeter {
             round: round_index.saturating_add(1),
             max_rounds: self.max_rounds,
             estimated_tokens,
+            tool_schema_tokens,
             context_limit: self.context_limit,
             context_percent,
             tool_calls,
@@ -272,11 +278,32 @@ mod tests {
             json!({ "role": "user", "content": "b".repeat(400) }),
         ];
 
-        let snap = meter.snapshot(0, &conversation, 0);
+        let snap = meter.snapshot(0, &conversation, 0, &[]);
         assert_eq!(snap.round, 1);
         assert_eq!(snap.max_rounds, 25);
         assert!(snap.estimated_tokens > 100);
         assert_eq!(snap.context_percent, 100);
+    }
+
+    #[test]
+    fn includes_tool_schemas_in_the_prompt_estimate() {
+        let meter = TurnMeter::new(25, 16_384);
+        let conversation = vec![json!({ "role": "user", "content": "hello" })];
+        let schemas = vec![json!({
+            "type": "function",
+            "function": {
+                "name": "search_workspace",
+                "description": "Search indexed workspace files",
+                "parameters": { "type": "object" }
+            }
+        })];
+
+        let snapshot = meter.snapshot(0, &conversation, 0, &schemas);
+        assert!(snapshot.tool_schema_tokens > 0);
+        assert_eq!(
+            snapshot.estimated_tokens,
+            estimate_conversation_tokens(&conversation) + snapshot.tool_schema_tokens
+        );
     }
 
     #[test]
@@ -285,6 +312,7 @@ mod tests {
             round: 3,
             max_rounds: 25,
             estimated_tokens: 4_200,
+            tool_schema_tokens: 0,
             context_limit: 16_384,
             context_percent: 26,
             tool_calls: 4,
@@ -321,7 +349,12 @@ mod tests {
         let meter = TurnMeter::new(25, 16_384);
 
         // Plenty of context and plenty of rounds left.
-        let roomy = meter.snapshot(0, &[json!({ "role": "system", "content": "short" })], 0);
+        let roomy = meter.snapshot(
+            0,
+            &[json!({ "role": "system", "content": "short" })],
+            0,
+            &[],
+        );
         assert!(!roomy.low_budget);
 
         // The context is nearly full.
@@ -329,11 +362,17 @@ mod tests {
             0,
             &[json!({ "role": "system", "content": "x".repeat(60_000) })],
             0,
+            &[],
         );
         assert!(heavy.low_budget);
 
         // The rounds are nearly spent.
-        let late = meter.snapshot(23, &[json!({ "role": "system", "content": "short" })], 0);
+        let late = meter.snapshot(
+            23,
+            &[json!({ "role": "system", "content": "short" })],
+            0,
+            &[],
+        );
         assert!(late.low_budget);
     }
 
@@ -343,6 +382,7 @@ mod tests {
             round: 1,
             max_rounds: 25,
             estimated_tokens: 100,
+            tool_schema_tokens: 0,
             context_limit: 16_384,
             context_percent: 10,
             tool_calls: 0,

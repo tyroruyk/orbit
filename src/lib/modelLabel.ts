@@ -66,5 +66,7 @@ export function formatReadinessModelLabel(
 
   const separator = trimmed.indexOf("::");
   const provider = separator >= 0 ? trimmed.slice(0, separator).trim() : "";
-  return provider === "ollama" ? `${label} · Local` : label;
+  return provider === "ollama" || provider === "colibri"
+    ? `${label} · Local`
+    : label;
 }

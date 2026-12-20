@@ -38,7 +38,9 @@ use tauri::ipc::Channel;
 use crate::code_graph::CodeGraphData;
 use crate::providers::ollama::OllamaProvider;
 use crate::providers::openai::OpenAiProvider;
-use crate::providers::{CallbackSink, ChatRequest, ModelCapabilities, Provider, StreamChunk};
+use crate::providers::{
+    CallbackSink, ChatRequest, LocalModelOptions, ModelCapabilities, Provider, StreamChunk,
+};
 use permissions::{Decision, PermissionSet};
 use workspace::Workspace as AgentWorkspace;
 
@@ -65,6 +67,10 @@ pub enum HarnessProfile {
 
 impl HarnessProfile {
     /// Resolve `Auto` into a concrete profile based on the active provider.
+    ///
+    /// Small local Ollama models default to `Guided`; large MoE models on
+    /// `colibri` and frontier cloud APIs default to `Hybrid` (lean prompt +
+    /// Code Graph) to keep prefill fast.
     pub fn resolve(self, provider_id: &str) -> Self {
         match self {
             Self::Auto => {
@@ -342,6 +348,8 @@ impl CancelToken {
 pub struct AgentState {
     /// The local Ollama provider.
     pub provider: Arc<OllamaProvider>,
+    /// Managed local Colibri loopback provider `(base_url, provider)`.
+    pub colibri_provider: Arc<Mutex<Option<(String, Arc<OpenAiProvider>)>>>,
     /// External OpenAI-compatible providers, keyed by their lowercase provider name.
     pub external_providers: Arc<Mutex<std::collections::BTreeMap<String, Arc<OpenAiProvider>>>>,
     /// Fingerprint `(provider_id, base_url, api_key)` of the cached external providers
@@ -377,6 +385,7 @@ impl Default for AgentState {
     fn default() -> Self {
         Self {
             provider: Arc::new(OllamaProvider::new()),
+            colibri_provider: Arc::new(Mutex::new(None)),
             external_providers: Arc::new(Mutex::new(std::collections::BTreeMap::new())),
             external_providers_fingerprint: Arc::new(Mutex::new(None)),
             active_chats: Arc::new(Mutex::new(std::collections::HashMap::new())),
@@ -481,12 +490,49 @@ impl AgentState {
         if trimmed.is_empty() || trimmed == "ollama" {
             return Arc::clone(&self.provider) as Arc<dyn Provider>;
         }
+        if trimmed == crate::colibri::COLIBRI_PROVIDER_ID
+            && let Some(colibri) = self.colibri_provider_snapshot()
+        {
+            return colibri as Arc<dyn Provider>;
+        }
         self.external_providers
             .lock()
             .ok()
             .and_then(|guard| guard.get(trimmed).cloned())
             .map(|provider| provider as Arc<dyn Provider>)
             .unwrap_or_else(|| Arc::clone(&self.provider) as Arc<dyn Provider>)
+    }
+
+    /// Update or clear the cached loopback `OpenAiProvider` for Colibri.
+    pub fn set_colibri_base_url(&self, base_url: Option<String>) {
+        let Ok(mut guard) = self.colibri_provider.lock() else {
+            return;
+        };
+        match base_url
+            .map(|u| u.trim().to_string())
+            .filter(|u| !u.is_empty())
+        {
+            None => {
+                *guard = None;
+            }
+            Some(url) => {
+                if guard
+                    .as_ref()
+                    .is_some_and(|(cached_url, _)| cached_url == &url)
+                {
+                    return;
+                }
+                *guard = Some((url.clone(), Arc::new(OpenAiProvider::loopback(&url))));
+            }
+        }
+    }
+
+    /// Return the cached loopback Colibri provider if configured.
+    pub fn colibri_provider_snapshot(&self) -> Option<Arc<OpenAiProvider>> {
+        self.colibri_provider
+            .lock()
+            .ok()
+            .and_then(|guard| guard.as_ref().map(|(_, p)| Arc::clone(p)))
     }
 
     /// Snapshot all configured external providers in alphabetical order.
@@ -792,6 +838,7 @@ pub async fn run_agent_turn(
     request_id: u64,
     session_id: &str,
     chat_mode: Option<ChatModeContext>,
+    local_model_options: Option<LocalModelOptions>,
 ) -> Result<AgentChatResponse, String> {
     let model = model.trim().to_string();
     if model.is_empty() {
@@ -883,29 +930,31 @@ pub async fn run_agent_turn(
         }));
     }
 
+    let last_user_text = messages
+        .iter()
+        .rev()
+        .find(|m| m.role == "user")
+        .map(|m| m.content.as_str())
+        .unwrap_or("");
+    let skip_chat_tools = chat_mode
+        .as_ref()
+        .is_some_and(|ctx| !ctx.web_search && crate::chat_rag::is_pure_chitchat(last_user_text));
+    let effective_enable_tools = enable_tools && !skip_chat_tools;
+
     let (mut tool_definitions, mut allowed_chat_tools) = if let Some(ref chat_ctx) = chat_mode {
-        if enable_tools {
-            let defs = tools::chat_tool_definitions(chat_ctx.has_workspace, chat_ctx.web_search);
-            let mut allowed = vec![
-                "calculate_math".to_string(),
-                "convert_units".to_string(),
-                "get_current_datetime".to_string(),
-                "todo_list".to_string(),
-                "todo_add".to_string(),
-                "todo_update".to_string(),
-            ];
-            if chat_ctx.has_workspace {
-                allowed.push("search_workspace".to_string());
-                allowed.push("read_file".to_string());
-                allowed.push("generate_document".to_string());
-                allowed.push("doc_toc".to_string());
-                allowed.push("doc_search".to_string());
-                allowed.push("doc_read_range".to_string());
-            }
-            if chat_ctx.web_search {
-                allowed.push("web_search".to_string());
-                allowed.push("fetch_url".to_string());
-            }
+        if effective_enable_tools {
+            let defs = filter_chat_tools_for_query(
+                tools::chat_tool_definitions(chat_ctx.has_workspace, chat_ctx.web_search),
+                last_user_text,
+            );
+            let allowed = defs
+                .iter()
+                .filter_map(|def| {
+                    def.pointer("/function/name")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                })
+                .collect();
             (defs, Some(allowed))
         } else {
             (Vec::new(), Some(Vec::new()))
@@ -919,11 +968,14 @@ pub async fn run_agent_turn(
         (Vec::new(), None)
     };
 
-    if enable_tools && let Some(db_pool) = pool {
-        let mcp_defs = state
+    if effective_enable_tools && let Some(db_pool) = pool {
+        let mut mcp_defs = state
             .mcp
             .tool_definitions_for_workspace(db_pool, workspace_root_opt)
             .await;
+        if chat_mode.is_some() {
+            mcp_defs.retain(|definition| mcp_tool_matches_query(definition, last_user_text));
+        }
         if !mcp_defs.is_empty() {
             if let Some(ref mut allowed) = allowed_chat_tools {
                 for def in &mcp_defs {
@@ -962,6 +1014,7 @@ pub async fn run_agent_turn(
         agent_scope: "main".to_string(),
         auto_compact,
         pool,
+        local_model_options: local_model_options.as_ref(),
     };
 
     let round_budget = if command_mode == CommandMode::Autopilot {
@@ -1469,6 +1522,7 @@ struct LoopContext<'a> {
     /// The `search_workspace` tool needs the FTS5 index, which lives in the
     /// same SQLite database as everything else.
     pool: Option<&'a SqlitePool>,
+    local_model_options: Option<&'a LocalModelOptions>,
 }
 
 impl<'a> LoopContext<'a> {
@@ -1516,7 +1570,11 @@ async fn run_loop_inner<'a>(
     // dispatch gate still applies if one turns up anyway.
     let attach_tools = !tool_definitions.is_empty() && capabilities.supports_tools;
 
-    let context_limit = capabilities.context_window.unwrap_or(0);
+    let context_limit = context
+        .local_model_options
+        .and_then(|options| options.context_length.filter(|length| *length > 0))
+        .or(capabilities.context_window)
+        .unwrap_or(0);
     let turn_meter = meter::TurnMeter::new(max_rounds, context_limit);
     let mut context_pins = context::ContextPins::default();
 
@@ -1564,7 +1622,12 @@ async fn run_loop_inner<'a>(
         )
         .await;
 
-        let meter_snapshot = turn_meter.snapshot(round, &conversation, loop_state.tool_calls.len());
+        let meter_snapshot = turn_meter.snapshot(
+            round,
+            &conversation,
+            loop_state.tool_calls.len(),
+            if attach_tools { &tool_definitions } else { &[] },
+        );
         let _ = context.on_event.send(AgentEvent::MeterUpdate {
             meter: meter_snapshot,
         });
@@ -1582,9 +1645,28 @@ async fn run_loop_inner<'a>(
             } else {
                 None
             },
-            num_ctx: context_limit as u64,
-            temperature: 0.2,
-            keep_alive: "15m",
+            num_ctx: context
+                .local_model_options
+                .and_then(|options| options.context_length.filter(|length| *length > 0))
+                .map(|length| length as u64)
+                .unwrap_or_else(|| {
+                    if context.local_model_options.is_some() {
+                        0
+                    } else {
+                        context_limit as u64
+                    }
+                }),
+            temperature: context
+                .local_model_options
+                .and_then(|options| options.temperature)
+                .unwrap_or(0.2),
+            keep_alive: context
+                .local_model_options
+                .map(LocalModelOptions::ollama_keep_alive)
+                .unwrap_or("15m"),
+            max_output_tokens: context
+                .local_model_options
+                .and_then(|options| options.max_output_tokens.filter(|limit| *limit > 0)),
         };
 
         let mut round_content = String::new();
@@ -1981,8 +2063,12 @@ async fn run_loop_inner<'a>(
 
                 let is_last_tool_in_round = index + 1 == round_tool_calls.len();
                 if is_last_tool_in_round {
-                    let post_round_meter =
-                        turn_meter.snapshot(round, &conversation, loop_state.tool_calls.len());
+                    let post_round_meter = turn_meter.snapshot(
+                        round,
+                        &conversation,
+                        loop_state.tool_calls.len(),
+                        if attach_tools { &tool_definitions } else { &[] },
+                    );
                     let _ = context.on_event.send(AgentEvent::MeterUpdate {
                         meter: post_round_meter.clone(),
                     });
@@ -2251,6 +2337,173 @@ fn tool_is_allowed(allowed_tools: Option<&[String]>, name: &str) -> bool {
         None => true,
         Some(allowed) => allowed.iter().any(|tool| tool == name),
     }
+}
+
+fn filter_chat_tools_for_query(tools: Vec<Value>, query: &str) -> Vec<Value> {
+    tools
+        .into_iter()
+        .filter(|definition| {
+            let Some(name) = definition.pointer("/function/name").and_then(Value::as_str) else {
+                return false;
+            };
+            match name {
+                "calculate_math" => query_mentions_math(query),
+                "convert_units" => query_mentions_unit_conversion(query),
+                "get_current_datetime" => query_mentions_datetime(query),
+                "todo_list" | "todo_add" | "todo_update" => query_mentions_planning(query),
+                "generate_document" => query_mentions_document_creation(query),
+                "web_search" => query_mentions_web_search(query),
+                "fetch_url" => query_mentions_url(query),
+                _ => true,
+            }
+        })
+        .collect()
+}
+
+fn query_mentions_math(query: &str) -> bool {
+    let lower = query.to_ascii_lowercase();
+    [
+        "calculate",
+        "math",
+        "sum",
+        "multiply",
+        "divide",
+        "plus",
+        "minus",
+        "square root",
+        "solve",
+    ]
+    .iter()
+    .any(|term| lower.contains(term))
+        || (lower.chars().any(|ch| ch.is_ascii_digit())
+            && lower
+                .chars()
+                .any(|ch| matches!(ch, '+' | '-' | '*' | '/' | '^')))
+}
+
+fn query_mentions_unit_conversion(query: &str) -> bool {
+    let lower = query.to_ascii_lowercase();
+    [
+        "convert",
+        "unit",
+        "miles",
+        "kilometers",
+        "kilometres",
+        "pounds",
+        "ounces",
+        "celsius",
+        "fahrenheit",
+        "gallons",
+        "liters",
+        "litres",
+    ]
+    .iter()
+    .any(|term| lower.contains(term))
+}
+
+fn query_mentions_datetime(query: &str) -> bool {
+    let lower = query.to_ascii_lowercase();
+    ["date", "time", "today", "tomorrow", "current"]
+        .iter()
+        .any(|term| lower.contains(term))
+}
+
+fn query_mentions_planning(query: &str) -> bool {
+    let lower = query.to_ascii_lowercase();
+    [
+        "todo",
+        "to-do",
+        "task",
+        "plan",
+        "checklist",
+        "progress",
+        "track",
+        "milestone",
+        "action item",
+    ]
+    .iter()
+    .any(|term| lower.contains(term))
+}
+
+fn query_mentions_document_creation(query: &str) -> bool {
+    let lower = query.to_ascii_lowercase();
+    let asks_to_create = [
+        "create", "generate", "write", "make", "draft", "export", "build",
+    ]
+    .iter()
+    .any(|verb| lower.contains(verb));
+    asks_to_create
+        && [
+            "document",
+            "report",
+            "presentation",
+            "slides",
+            "spreadsheet",
+            "workbook",
+            "pdf",
+            "docx",
+            "pptx",
+            "xlsx",
+        ]
+        .iter()
+        .any(|term| lower.contains(term))
+}
+
+fn query_mentions_web_search(query: &str) -> bool {
+    let lower = query.to_ascii_lowercase();
+    [
+        "latest",
+        "recent",
+        "news",
+        "current",
+        "online",
+        "web",
+        "search",
+        "documentation",
+    ]
+    .iter()
+    .any(|term| lower.contains(term))
+}
+
+fn query_mentions_url(query: &str) -> bool {
+    query.contains("http://") || query.contains("https://")
+}
+
+fn mcp_tool_matches_query(definition: &Value, query: &str) -> bool {
+    let query_terms = meaningful_query_terms(query);
+    if query_terms.is_empty() {
+        return false;
+    }
+
+    let Some(function) = definition.get("function") else {
+        return false;
+    };
+    let tool_text = format!(
+        "{} {}",
+        function
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or_default(),
+        function
+            .get("description")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+    );
+    let tool_terms = meaningful_query_terms(&tool_text);
+    query_terms.iter().any(|term| tool_terms.contains(term))
+}
+
+fn meaningful_query_terms(text: &str) -> std::collections::HashSet<String> {
+    const STOP_WORDS: &[&str] = &[
+        "about", "after", "also", "and", "are", "can", "could", "does", "for", "from", "have",
+        "help", "how", "into", "make", "more", "need", "please", "that", "the", "this", "what",
+        "when", "where", "which", "will", "with", "would",
+    ];
+    text.split(|ch: char| !ch.is_alphanumeric())
+        .filter(|word| word.len() > 2)
+        .map(str::to_ascii_lowercase)
+        .filter(|word| !STOP_WORDS.contains(&word.as_str()))
+        .collect()
 }
 
 /// The id used for a tool call the model did not name.
@@ -2924,6 +3177,7 @@ async fn run_delegate(
         agent_scope: format!("{}/{}", context.agent_scope, definition.name),
         auto_compact: context.auto_compact,
         pool: context.pool,
+        local_model_options: context.local_model_options,
     };
 
     let loop_res = run_loop(
@@ -3107,6 +3361,7 @@ async fn run_probe_approaches(
                     agent_scope: format!("{}/probe-{}", context.agent_scope, index + 1),
                     auto_compact: context.auto_compact,
                     pool: context.pool,
+                    local_model_options: context.local_model_options,
                 };
 
                 let outcome = run_loop(
@@ -3821,6 +4076,77 @@ mod tests {
                 "Hybrid profile missing expected tool '{required}'"
             );
         }
+    }
+
+    #[test]
+    fn chat_sends_only_matching_utility_todo_and_document_tools() {
+        let general = filter_chat_tools_for_query(
+            tools::chat_tool_definitions(true, true),
+            "Explain how photosynthesis works.",
+        );
+        let general_names: Vec<&str> = general
+            .iter()
+            .filter_map(|tool| tool.pointer("/function/name").and_then(Value::as_str))
+            .collect();
+        assert!(!general_names.contains(&"calculate_math"));
+        assert!(!general_names.contains(&"todo_add"));
+        assert!(!general_names.contains(&"generate_document"));
+        assert!(!general_names.contains(&"web_search"));
+        assert!(general_names.contains(&"read_file"));
+
+        let document_question = filter_chat_tools_for_query(
+            tools::chat_tool_definitions(true, false),
+            "Summarize the attached document.",
+        );
+        assert!(!document_question.iter().any(|tool| {
+            tool.pointer("/function/name").and_then(Value::as_str) == Some("generate_document")
+        }));
+
+        let planning = filter_chat_tools_for_query(
+            tools::chat_tool_definitions(false, false),
+            "Create a checklist and track progress on the plan.",
+        );
+        let planning_names: Vec<&str> = planning
+            .iter()
+            .filter_map(|tool| tool.pointer("/function/name").and_then(Value::as_str))
+            .collect();
+        assert!(planning_names.contains(&"todo_add"));
+
+        let document = filter_chat_tools_for_query(
+            tools::chat_tool_definitions(true, false),
+            "Create a PDF report for the quarterly review.",
+        );
+        assert!(document.iter().any(
+            |tool| tool.pointer("/function/name").and_then(Value::as_str)
+                == Some("generate_document")
+        ));
+    }
+
+    #[test]
+    fn chat_only_offers_mcp_tools_with_matching_query_terms() {
+        let weather = json!({
+            "type": "function",
+            "function": {
+                "name": "get_weather_forecast",
+                "description": "Retrieve the weather forecast for a location."
+            }
+        });
+        let notes = json!({
+            "type": "function",
+            "function": {
+                "name": "search_notes",
+                "description": "Search the user's personal notes."
+            }
+        });
+
+        assert!(mcp_tool_matches_query(
+            &weather,
+            "What's the weather in Paris?"
+        ));
+        assert!(!mcp_tool_matches_query(
+            &notes,
+            "What's the weather in Paris?"
+        ));
     }
 
     #[test]

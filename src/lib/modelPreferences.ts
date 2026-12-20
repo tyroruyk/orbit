@@ -70,7 +70,12 @@ export function groupAndOrderModels(
     if (!group) {
       group = {
         provider: m.provider,
-        providerLabel: m.provider === "ollama" ? "Ollama (Local)" : m.provider,
+        providerLabel:
+          m.provider === "ollama"
+            ? "Ollama (Local)"
+            : m.provider === "colibri"
+              ? "Colibri (Local MoE)"
+              : m.provider,
         models: [],
       };
       byProvider.set(m.provider, group);

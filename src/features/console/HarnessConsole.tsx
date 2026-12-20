@@ -13,6 +13,11 @@ import { isFolderOverviewRequest } from "../../lib/chatIntent";
 import type { AgentModel } from "../../lib/externalProvider";
 import { formatReadinessModelLabel } from "../../lib/modelLabel";
 import {
+  DEFAULT_LOCAL_MODEL_OPTIONS,
+  loadLocalModelOptions,
+  saveLocalModelOptions,
+} from "../../lib/localModelOptions";
+import {
   CHAT_SLASH_COMMANDS,
   SLASH_COMMANDS,
   parseSlashCommand,
@@ -288,12 +293,22 @@ export default function HarnessConsole({
   const [isStreaming, setIsStreaming] = useState(false);
   const [isStopping, setIsStopping] = useState(false);
   const [meter, setMeter] = useState<MeterSnapshot | null>(null);
+  const [localOptionsByModel, setLocalOptionsByModel] = useState(
+    loadLocalModelOptions
+  );
   const [todoNonce, setTodoNonce] = useState(0);
   const [skills, setSkills] = useState<SkillInfo[]>([]);
   const [selectedSkillNames, setSelectedSkillNames] = useState<string[]>([]);
   const [indexingMetadataWorkspace, setIndexingMetadataWorkspace] = useState<
     string | null
   >(null);
+
+  const selectedLocalModelOptions =
+    localOptionsByModel[selectedModelKey] ?? DEFAULT_LOCAL_MODEL_OPTIONS;
+
+  useEffect(() => {
+    saveLocalModelOptions(localOptionsByModel);
+  }, [localOptionsByModel]);
 
   useEffect(() => {
     const unlistenPromise = listen<{
@@ -1326,6 +1341,10 @@ export default function HarnessConsole({
           strictFolder: mode === "chat" ? strictFolder : false,
           webSearch: mode === "chat" ? webSearch : false,
           overviewRequested,
+          localModelOptions:
+            providerId === "ollama" || providerId === "colibri"
+              ? selectedLocalModelOptions
+              : null,
           onEvent: channel,
         });
 
@@ -1555,6 +1574,7 @@ export default function HarnessConsole({
       isStreaming,
       workspace,
       selectedModelKey,
+      selectedLocalModelOptions,
       supportsVision,
       attachments,
       session,
@@ -1804,14 +1824,12 @@ export default function HarnessConsole({
       </div>
 
       <div className="console-dock">
-        {mode === "code" && (
-          <ResourceMeter
-            meter={meter}
-            isStreaming={isStreaming}
-            sessionId={session?.id ?? null}
-            todoRefreshNonce={todoNonce}
-          />
-        )}
+        <ResourceMeter
+          meter={meter}
+          isStreaming={isStreaming}
+          sessionId={session?.id ?? null}
+          todoRefreshNonce={todoNonce}
+        />
         <Composer
           mode={mode}
           value={input}
@@ -1833,6 +1851,13 @@ export default function HarnessConsole({
           onSelectSkillNames={setSelectedSkillNames}
           models={models}
           selectedModelKey={selectedModelKey}
+          localModelOptions={selectedLocalModelOptions}
+          onLocalModelOptionsChange={(options) =>
+            setLocalOptionsByModel((current) => ({
+              ...current,
+              [selectedModelKey]: options,
+            }))
+          }
           supportsVision={supportsVision}
           attachments={attachments}
           attachmentNotice={attachmentNotice}

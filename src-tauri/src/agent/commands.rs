@@ -17,11 +17,54 @@ use crate::agent::subagents::{self, AgentDefinition};
 use crate::agent::workspace::Workspace;
 use crate::agent::{self, AgentEvent, AgentMessage, AgentState, CommandMode};
 use crate::code_graph;
+use crate::providers::LocalModelOptions;
 use crate::providers::openai::OpenAiProvider;
 
 /// Resolve the shared SQLite pool.
 fn pool_for(db: &DbState) -> SqlitePool {
     db.pool.clone()
+}
+
+fn validate_local_model_options(
+    provider: &str,
+    options: Option<LocalModelOptions>,
+) -> Result<Option<LocalModelOptions>, String> {
+    if !matches!(provider, "ollama" | "colibri") {
+        return Ok(None);
+    }
+
+    let options = options.unwrap_or_default();
+    if let Some(temperature) = options.temperature
+        && (!temperature.is_finite() || !(0.0..=2.0).contains(&temperature))
+    {
+        return Err("Local model temperature must be between 0 and 2.".into());
+    }
+    if provider == "ollama"
+        && let Some(context_length) = options.context_length
+        && context_length != 0
+        && !(512..=131_072).contains(&context_length)
+    {
+        return Err("Ollama context length must be 0 (model default) or 512–131072.".into());
+    }
+    if provider == "colibri"
+        && options
+            .context_length
+            .is_some_and(|context_length| context_length > 0)
+    {
+        return Err("Colibri context length is configured in its runtime settings.".into());
+    }
+    if let Some(max_output_tokens) = options.max_output_tokens
+        && max_output_tokens > 131_072
+    {
+        return Err("Maximum output tokens cannot exceed 131072.".into());
+    }
+    if let Some(keep_alive) = options.keep_alive.as_deref()
+        && !matches!(keep_alive, "0" | "5m" | "15m" | "1h" | "24h")
+    {
+        return Err("Unsupported Ollama keep-alive duration.".into());
+    }
+
+    Ok(Some(options))
 }
 
 /// Lightweight workspace graph counts returned to the frontend topbar.
@@ -79,6 +122,7 @@ pub async fn agent_chat(
     strict_folder: Option<bool>,
     web_search: Option<bool>,
     overview_requested: Option<bool>,
+    local_model_options: Option<LocalModelOptions>,
     on_event: Channel<AgentEvent>,
 ) -> Result<agent::AgentChatResponse, String> {
     let pool = pool_for(&db);
@@ -124,6 +168,7 @@ pub async fn agent_chat(
     let command_mode = command_mode.unwrap_or_default();
     let harness_profile = harness_profile.unwrap_or_default();
     let provider = provider.unwrap_or_else(|| "ollama".to_string());
+    let local_model_options = validate_local_model_options(&provider, local_model_options)?;
 
     // Load the project's standing instructions + active playbook lessons.
     let workspace_key = resolved.display_root();
@@ -185,6 +230,7 @@ pub async fn agent_chat(
     let inner_session_id = session_id.clone();
     let inner_auto_compact = auto_compact.clone();
     let inner_pool = pool.clone();
+    let inner_local_model_options = local_model_options;
 
     // The cancellation token is registered under the request id the frontend
     // sent, so `cancel_agent_chat` can immediately wake and abort the turn.
@@ -298,6 +344,7 @@ pub async fn agent_chat(
             request_id,
             &inner_session_id,
             chat_mode_ctx,
+            inner_local_model_options,
         )
         .await
     });
@@ -310,6 +357,7 @@ pub async fn agent_chat(
     if let Ok(mut active) = state.active_chats.lock() {
         active.remove(&request_id);
     }
+
     if let Ok(mut running) = state.active_chat_sessions.lock() {
         running.remove(&request_id);
     }
@@ -625,6 +673,7 @@ pub async fn generate_agent_session_title(
         num_ctx: 2048,
         temperature: 0.3,
         keep_alive: "15m",
+        max_output_tokens: None,
     };
 
     let mut raw = String::new();
@@ -1259,6 +1308,10 @@ pub async fn install_mcpb_bundle(
 /// refreshed before a turn starts. When there is no config the external
 /// provider is cleared, and the agent falls back to Ollama.
 async fn refresh_external_provider(pool: &SqlitePool, state: &AgentState) {
+    if let Ok(colibri_cfg) = crate::colibri::load_settings(pool).await {
+        state.set_colibri_base_url(Some(colibri_cfg.base_url()));
+    }
+
     let configs = providers::list_external_providers(pool)
         .await
         .unwrap_or_default();
@@ -1422,13 +1475,19 @@ pub struct AgentModel {
 /// alphabetical so the list does not shuffle every time the models are
 /// refreshed.
 pub fn sort_agent_models(models: &mut [AgentModel]) {
-    models.sort_by(|left, right| {
-        let left_local = left.provider == "ollama";
-        let right_local = right.provider == "ollama";
+    let provider_tier = |provider: &str| -> u8 {
+        if provider == "ollama" {
+            0
+        } else if provider == crate::colibri::COLIBRI_PROVIDER_ID {
+            1
+        } else {
+            2
+        }
+    };
 
-        left_local
-            .cmp(&right_local)
-            .reverse()
+    models.sort_by(|left, right| {
+        provider_tier(&left.provider)
+            .cmp(&provider_tier(&right.provider))
             .then_with(|| left.provider.cmp(&right.provider))
             .then_with(|| left.label.to_lowercase().cmp(&right.label.to_lowercase()))
     });
@@ -1469,6 +1528,25 @@ pub async fn list_agent_models(
         }
         out
     }));
+
+    if let Some(colibri_provider) = state.colibri_provider_snapshot() {
+        let colibri_timeout = std::time::Duration::from_millis(900);
+        tasks.push(tokio::spawn(async move {
+            let mut out = Vec::new();
+            if let Ok(Ok(local_moe)) =
+                tokio::time::timeout(colibri_timeout, colibri_provider.list_models()).await
+            {
+                for id in local_moe {
+                    out.push(AgentModel {
+                        label: id.clone(),
+                        id,
+                        provider: crate::colibri::COLIBRI_PROVIDER_ID.to_string(),
+                    });
+                }
+            }
+            out
+        }));
+    }
 
     for (provider_id, external) in state.external_providers_snapshot() {
         tasks.push(tokio::spawn(async move {
@@ -1683,6 +1761,33 @@ mod tests {
     use std::sync::mpsc;
 
     #[test]
+    fn validates_local_model_options_and_provider_specific_context() {
+        let valid = LocalModelOptions {
+            temperature: Some(0.7),
+            context_length: Some(16_384),
+            max_output_tokens: Some(2_048),
+            keep_alive: Some("1h".into()),
+        };
+        assert!(validate_local_model_options("ollama", Some(valid.clone())).is_ok());
+        assert!(
+            validate_local_model_options("colibri", Some(valid))
+                .expect_err("Colibri context must remain runtime-managed")
+                .contains("runtime settings")
+        );
+        assert!(
+            validate_local_model_options(
+                "ollama",
+                Some(LocalModelOptions {
+                    temperature: Some(2.1),
+                    ..LocalModelOptions::default()
+                })
+            )
+            .expect_err("out-of-range temperature must be rejected")
+            .contains("temperature")
+        );
+    }
+
+    #[test]
     fn an_unknown_session_mode_falls_back_to_code() {
         assert_eq!(normalize_session_mode("chat"), "chat");
         assert_eq!(normalize_session_mode("CHAT"), "chat");
@@ -1764,6 +1869,7 @@ mod tests {
         // user pulled belongs at the top of the list.
         let mut models = vec![
             model("gpt-4o", "external"),
+            model("glm-5.3", "colibri"),
             model("llama3", "ollama"),
             model("qwen2.5", "external"),
             model("mistral", "ollama"),
@@ -1772,7 +1878,10 @@ mod tests {
         sort_agent_models(&mut models);
 
         let labels: Vec<&str> = models.iter().map(|m| m.label.as_str()).collect();
-        assert_eq!(labels, vec!["llama3", "mistral", "gpt-4o", "qwen2.5"]);
+        assert_eq!(
+            labels,
+            vec!["llama3", "mistral", "glm-5.3", "gpt-4o", "qwen2.5"]
+        );
     }
 
     #[test]

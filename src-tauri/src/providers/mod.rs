@@ -15,6 +15,7 @@ pub mod openai;
 use std::future::Future;
 use std::pin::Pin;
 
+use serde::Deserialize;
 use serde_json::{Value, json};
 
 /// A boxed future, so the trait stays object-safe.
@@ -327,6 +328,9 @@ pub struct ChatRequest {
     pub num_ctx: u64,
     pub temperature: f64,
     pub keep_alive: &'static str,
+    /// Optional output limit, mapped to `num_predict` by Ollama and `max_tokens`
+    /// by OpenAI-compatible providers.
+    pub max_output_tokens: Option<u32>,
 }
 
 impl Default for ChatRequest {
@@ -339,6 +343,30 @@ impl Default for ChatRequest {
             num_ctx: 8192,
             temperature: 0.2,
             keep_alive: "15m",
+            max_output_tokens: None,
+        }
+    }
+}
+
+/// Per-turn controls exposed for local models.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalModelOptions {
+    pub temperature: Option<f64>,
+    /// Ollama-only context override. Colibri context is configured at runtime.
+    pub context_length: Option<usize>,
+    pub max_output_tokens: Option<u32>,
+    pub keep_alive: Option<String>,
+}
+
+impl LocalModelOptions {
+    pub fn ollama_keep_alive(&self) -> &'static str {
+        match self.keep_alive.as_deref() {
+            Some("0") => "0",
+            Some("5m") => "5m",
+            Some("1h") => "1h",
+            Some("24h") => "24h",
+            _ => "15m",
         }
     }
 }

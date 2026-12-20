@@ -3041,13 +3041,16 @@ name = "orbit"
 version = "0.3.4"
 dependencies = [
  "encoding_rs",
+ "flate2",
  "image",
+ "libc",
  "pdf-extract",
  "reqwest",
  "roxmltree",
  "serde",
  "serde_json",
  "sqlx",
+ "tar",
  "tauri",
  "tauri-build",
  "tauri-plugin-dialog",

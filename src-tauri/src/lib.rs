@@ -3,6 +3,7 @@
 pub mod agent;
 pub mod chat_rag;
 pub mod code_graph;
+pub mod colibri;
 pub mod db;
 pub mod docgen;
 pub mod extraction;
@@ -684,6 +685,7 @@ async fn clear_code_graph_cache(db: State<'_, DbState>) -> Result<HarnessStorage
 pub fn run() {
     let app = tauri::Builder::default()
         .manage(agent::AgentState::default())
+        .manage(colibri::ColibriState::new())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_process::init())
@@ -696,7 +698,25 @@ pub fn run() {
                 "[orbit] db::init_for_app completed in {}ms",
                 db_init_started.elapsed().as_millis()
             );
+            let startup_pool = db_state.pool.clone();
             app.manage(db_state);
+
+            // Auto-start managed Colibri server in the background if configured.
+            let app_for_colibri = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                if let Ok(cfg) = colibri::load_settings(&startup_pool).await
+                    && cfg.auto_start
+                    && !cfg.active_model_path.trim().is_empty()
+                    && let (Some(colibri_state), Some(agent_state)) = (
+                        app_for_colibri.try_state::<colibri::ColibriState>(),
+                        app_for_colibri.try_state::<agent::AgentState>(),
+                    )
+                {
+                    let _ =
+                        colibri::start_managed_server(&startup_pool, &colibri_state, &agent_state)
+                            .await;
+                }
+            });
 
             let store = window_state::WindowStateStore::new(app.handle());
             if let Some(window) = app.get_webview_window("main") {
@@ -791,10 +811,16 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
+            let app = window.app_handle();
+            if matches!(event, WindowEvent::CloseRequested { .. })
+                && app.webview_windows().len() <= 1
+                && let Some(colibri_state) = app.try_state::<colibri::ColibriState>()
+            {
+                colibri_state.shutdown_blocking();
+            }
             if window.label() != "main" {
                 return;
             }
-            let app = window.app_handle();
             let Some(store) = app.try_state::<window_state::WindowStateStore>() else {
                 return;
             };
@@ -904,19 +930,29 @@ pub fn run() {
             agent::commands::list_external_provider_models,
             agent::commands::list_agent_models,
             agent::commands::get_model_capabilities,
-            agent::commands::agent_message_to_json
+            agent::commands::agent_message_to_json,
+            colibri::get_colibri_status,
+            colibri::save_colibri_settings,
+            colibri::install_colibri_runtime,
+            colibri::scan_colibri_models,
+            colibri::start_colibri_server,
+            colibri::stop_colibri_server,
+            colibri::run_colibri_doctor
         ])
         .build(tauri::tauri_build_context!())
         .expect("error while building tauri application");
 
     app.run(|app_handle, event| {
-        if matches!(event, RunEvent::ExitRequested { .. } | RunEvent::Exit)
-            && let Some(store) = app_handle.try_state::<window_state::WindowStateStore>()
-        {
-            if let Some(webview) = app_handle.get_webview_window("main") {
-                store.capture_from_window(&webview);
+        if matches!(event, RunEvent::ExitRequested { .. } | RunEvent::Exit) {
+            if let Some(colibri_state) = app_handle.try_state::<colibri::ColibriState>() {
+                colibri_state.shutdown_blocking();
             }
-            store.flush_to_disk();
+            if let Some(store) = app_handle.try_state::<window_state::WindowStateStore>() {
+                if let Some(webview) = app_handle.get_webview_window("main") {
+                    store.capture_from_window(&webview);
+                }
+                store.flush_to_disk();
+            }
         }
     });
 }

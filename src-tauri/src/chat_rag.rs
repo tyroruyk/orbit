@@ -726,6 +726,21 @@ fn is_chitchat_word(word: &str) -> bool {
     )
 }
 
+/// Returns `true` for short casual greetings/acknowledgements like "hi",
+/// "hello there", "thanks", or "ok got it" that do not need tool schemas.
+pub fn is_pure_chitchat(question: &str) -> bool {
+    let trimmed = question.trim();
+    if trimmed.is_empty() || trimmed.contains('@') || trimmed.contains('/') {
+        return false;
+    }
+    let words: Vec<String> = trimmed
+        .split(|ch: char| !ch.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(|w| w.to_lowercase())
+        .collect();
+    !words.is_empty() && words.len() <= 6 && words.iter().all(|w| is_chitchat_word(w))
+}
+
 /// Returns `false` for casual greetings, acknowledgements, pure arithmetic, or
 /// clock/date questions that clearly do not need folder indexing or RAG reads.
 pub fn should_retrieve_folder_context(

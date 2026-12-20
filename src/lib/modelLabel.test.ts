@@ -56,6 +56,10 @@ test("readiness badge strips provider:: delimiter without leaving a leading colo
     formatReadinessModelLabel("ollama::qwen3:8b"),
     "qwen3:8b · Local"
   );
+  assert.equal(
+    formatReadinessModelLabel("colibri::glm-5.3-flash"),
+    "glm-5.3-flash · Local"
+  );
   assert.equal(formatReadinessModelLabel("openai::gpt-5"), "gpt-5");
   assert.equal(
     formatReadinessModelLabel("anthropic::claude-sonnet-4-6"),

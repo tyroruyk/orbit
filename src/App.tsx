@@ -311,6 +311,7 @@ export default function App() {
     ExternalProviderConfig[]
   >([]);
   const [ollamaReady, setOllamaReady] = useState(false);
+  const [colibriReady, setColibriReady] = useState(false);
 
   const [harnessProfile, setHarnessProfile] = useState<HarnessProfile>(() =>
     readStoredString<HarnessProfile>(PROFILE_KEY, "auto")
@@ -442,6 +443,7 @@ export default function App() {
       setModels(agentModels);
       setExternalProviders(providers);
       setOllamaReady(agentModels.some((m) => m.provider === "ollama"));
+      setColibriReady(agentModels.some((m) => m.provider === "colibri"));
       try {
         window.localStorage.setItem(
           CACHED_MODELS_KEY,
@@ -466,6 +468,7 @@ export default function App() {
       });
     } catch {
       setOllamaReady(false);
+      setColibriReady(false);
     }
   }, []);
 
@@ -1151,6 +1154,7 @@ export default function App() {
         runningSessionId={runningSessionId}
         settingsActive={activeView === "settings"}
         ollamaReady={ollamaReady}
+        colibriReady={colibriReady}
         externalProviderCount={externalProviders.length}
         onModeChange={handleModeChange}
         onToggleCollapse={() => setRailCollapsed((v) => !v)}

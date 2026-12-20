@@ -20,6 +20,7 @@ import {
   X,
 } from "lucide-react";
 import { groupSessionsByDate } from "../../lib/agentSessions";
+import { formatLocalRuntimePill } from "../../lib/colibri";
 import { filterSessionsForScope } from "../../lib/modeScope";
 import type { AgentSession, AppMode, WorkspaceEntry } from "../../lib/types";
 
@@ -35,6 +36,7 @@ type WorkspaceRailProps = {
   runningSessionId: string | null;
   settingsActive: boolean;
   ollamaReady: boolean;
+  colibriReady: boolean;
   externalProviderCount: number;
   onModeChange: (mode: AppMode) => void;
   onToggleCollapse: () => void;
@@ -62,6 +64,7 @@ const WorkspaceRail = memo(function WorkspaceRail({
   runningSessionId,
   settingsActive,
   ollamaReady,
+  colibriReady,
   externalProviderCount,
   onModeChange,
   onToggleCollapse,
@@ -852,8 +855,11 @@ const WorkspaceRail = memo(function WorkspaceRail({
         <div className="rail-privacy-pill">
           <ShieldCheck size={13} />
           <span>
-            {ollamaReady ? "Ollama Local" : "Ollama Offline"}
-            {externalProviderCount > 0 ? ` · +${externalProviderCount} API` : ""}
+            {formatLocalRuntimePill(
+              ollamaReady,
+              colibriReady,
+              externalProviderCount
+            )}
           </span>
         </div>
         <button
