@@ -38,7 +38,10 @@ pub struct ValidationError {
 pub fn validate_harness_tree(tree: &HarnessTree) -> Result<(), Vec<ValidationError>> {
     let mut errors = Vec::new();
 
-    let system_prompt = tree.get("systemprompt.md").map(String::as_str).unwrap_or("");
+    let system_prompt = tree
+        .get("systemprompt.md")
+        .map(String::as_str)
+        .unwrap_or("");
     let guardrails = tree.get("guardrails.md").map(String::as_str).unwrap_or("");
 
     // Rule 1: Every skill needs a verbatim trigger line in systemprompt.md or guardrails.md.
@@ -93,7 +96,9 @@ pub fn validate_harness_tree(tree: &HarnessTree) -> Result<(), Vec<ValidationErr
                 errors.push(ValidationError {
                     rule: "missing_script",
                     path: path.clone(),
-                    message: format!("Referenced script `{script_ref}` does not exist in proposal."),
+                    message: format!(
+                        "Referenced script `{script_ref}` does not exist in proposal."
+                    ),
                 });
             }
         }

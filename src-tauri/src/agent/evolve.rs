@@ -223,9 +223,16 @@ pub fn should_trigger_auto_evolve(user_prompt: &str, had_failure: bool) -> bool 
         return true;
     }
     let lower = user_prompt.to_ascii_lowercase();
-    ["optimize", "faster", "speed up", "benchmark", "reduce latency", "improve score"]
-        .iter()
-        .any(|kw| lower.contains(kw))
+    [
+        "optimize",
+        "faster",
+        "speed up",
+        "benchmark",
+        "reduce latency",
+        "improve score",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
 }
 
 #[cfg(test)]
@@ -325,6 +332,9 @@ fn lr() -> f64 { 0.05 }
         assert!(should_trigger_auto_evolve("optimize this parser", false));
         assert!(should_trigger_auto_evolve("fix typo", true));
         assert!(!should_trigger_auto_evolve("explain this file", false));
-        assert_eq!(detect_project_eval_command(Path::new("/nonexistent-orbit-dir")), None);
+        assert_eq!(
+            detect_project_eval_command(Path::new("/nonexistent-orbit-dir")),
+            None
+        );
     }
 }

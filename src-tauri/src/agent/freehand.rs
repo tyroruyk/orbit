@@ -8,7 +8,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 /// Default per-command timeout in seconds when the model omits `timeout_s`.
 pub const DEFAULT_TIMEOUT_S: u64 = 120;
@@ -301,7 +301,10 @@ mod tests {
             shell: "bash",
             tools: vec!["rg", "git", "cargo"],
         };
-        assert_eq!(env.format_summary(), "Env: macOS (bash) | Tools: rg, git, cargo");
+        assert_eq!(
+            env.format_summary(),
+            "Env: macOS (bash) | Tools: rg, git, cargo"
+        );
 
         let empty = HostCliEnv {
             os_name: "Windows",

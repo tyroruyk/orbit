@@ -269,10 +269,12 @@ pub async fn record_reflector_output(
         return Ok(None);
     };
 
-    let has_non_confounded = parsed
-        .edits
-        .iter()
-        .any(|e| matches!(e.verdict, harness2::EditVerdict::Helped | harness2::EditVerdict::Hurt));
+    let has_non_confounded = parsed.edits.iter().any(|e| {
+        matches!(
+            e.verdict,
+            harness2::EditVerdict::Helped | harness2::EditVerdict::Hurt
+        )
+    });
     if !has_non_confounded {
         return Ok(None);
     }

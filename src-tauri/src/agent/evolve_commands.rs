@@ -11,13 +11,13 @@ use tauri::State;
 use crate::db::DbState;
 use crate::providers::{CallbackSink, ChatRequest, StreamChunk};
 
+use super::AgentState;
 use super::evolve::{
     CandidateSummary, apply_search_replace_blocks, extract_evolve_blocks, parse_eval_metrics,
     sample_parent_and_inspirations,
 };
 use super::harness2::{HarnessTree, ValidationError, validate_harness_tree};
 use super::workspace::Workspace;
-use super::AgentState;
 
 const EVAL_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_SNAPSHOT_BYTES: u64 = 2 * 1024 * 1024 * 1024;
@@ -46,7 +46,10 @@ fn new_id(prefix: &str) -> String {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis();
-    format!("{prefix}-{millis}-{}", NEXT_ID.fetch_add(1, Ordering::Relaxed))
+    format!(
+        "{prefix}-{millis}-{}",
+        NEXT_ID.fetch_add(1, Ordering::Relaxed)
+    )
 }
 
 fn parse_model(value: &str) -> Result<(String, String), String> {
@@ -88,7 +91,10 @@ pub async fn start_evolve_run(
         return Err("Enter the primary metric name.".into());
     }
     parse_model(&fast_model)?;
-    if let Some(model) = strong_model.as_deref().filter(|model| !model.trim().is_empty()) {
+    if let Some(model) = strong_model
+        .as_deref()
+        .filter(|model| !model.trim().is_empty())
+    {
         parse_model(model)?;
     }
     if !(1..=500).contains(&max_iterations) {
@@ -96,8 +102,8 @@ pub async fn start_evolve_run(
     }
 
     let id = new_id("evolve");
-    let target_files = serde_json::to_string(&vec![target_file.trim()])
-        .map_err(|error| error.to_string())?;
+    let target_files =
+        serde_json::to_string(&vec![target_file.trim()]).map_err(|error| error.to_string())?;
     let eval_stages = serde_json::to_string(&vec![json!({"command": eval_command.trim()})])
         .map_err(|error| error.to_string())?;
     sqlx::query(
@@ -179,8 +185,9 @@ pub async fn run_evolve_iteration(
         .first()
         .ok_or_else(|| "Evolution run has no target file.".to_string())?;
     let target_path = resolved.resolve_readable(target_file)?;
-    let eval_stages: Vec<Value> = serde_json::from_str(&row.get::<String, _>("eval_stages_json"))
-        .map_err(|error| format!("Invalid evaluation configuration: {error}"))?;
+    let eval_stages: Vec<Value> =
+        serde_json::from_str(&row.get::<String, _>("eval_stages_json"))
+            .map_err(|error| format!("Invalid evaluation configuration: {error}"))?;
     let eval_command = eval_stages
         .first()
         .and_then(|stage| stage.get("command"))
@@ -192,13 +199,11 @@ pub async fn run_evolve_iteration(
     let strong_model: Option<String> = row.get("strong_model");
     let max_iterations = row.get::<i64, _>("max_iterations") as usize;
 
-    let count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM evolve_candidates WHERE run_id = ?",
-    )
-    .bind(run_id.trim())
-    .fetch_one(&pool)
-    .await
-    .map_err(|error| error.to_string())?;
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM evolve_candidates WHERE run_id = ?")
+        .bind(run_id.trim())
+        .fetch_one(&pool)
+        .await
+        .map_err(|error| error.to_string())?;
     let generation = count as usize + 1;
     if generation > max_iterations {
         sqlx::query("UPDATE evolve_runs SET status = 'completed', updated_at = CURRENT_TIMESTAMP WHERE id = ?")
@@ -323,19 +328,20 @@ pub async fn run_evolve_iteration(
                 }
             }
         };
-    let primary_score = scores.as_ref().and_then(|scores| scores.get(&metric).copied());
+    let primary_score = scores
+        .as_ref()
+        .and_then(|scores| scores.get(&metric).copied());
     let scores_json = scores
         .as_ref()
         .map(serde_json::to_string)
         .transpose()
         .map_err(|error| error.to_string())?;
     let island_id = generation % 3;
-    let current_status: String =
-        sqlx::query_scalar("SELECT status FROM evolve_runs WHERE id = ?")
-            .bind(run_id.trim())
-            .fetch_one(&pool)
-            .await
-            .map_err(|error| error.to_string())?;
+    let current_status: String = sqlx::query_scalar("SELECT status FROM evolve_runs WHERE id = ?")
+        .bind(run_id.trim())
+        .fetch_one(&pool)
+        .await
+        .map_err(|error| error.to_string())?;
     if current_status != "running" {
         return Err("Evolution run was stopped before the candidate could be saved.".into());
     }
@@ -406,24 +412,29 @@ pub async fn promote_evolve_candidate(
     .map_err(|error| error.to_string())?
     .ok_or_else(|| "Evolution run was not found in this workspace.".to_string())?;
     let target: Vec<String> = serde_json::from_str(&target).map_err(|error| error.to_string())?;
-    let target = target.first().ok_or_else(|| "Evolution run has no target file.".to_string())?;
-    let candidate = sqlx::query(
-        "SELECT code_snapshot FROM evolve_candidates WHERE id = ? AND run_id = ?",
-    )
-    .bind(candidate_id.trim())
-    .bind(run_id.trim())
-    .fetch_optional(&db.pool)
-    .await
-    .map_err(|error| error.to_string())?
-    .ok_or_else(|| "Candidate was not found.".to_string())?;
+    let target = target
+        .first()
+        .ok_or_else(|| "Evolution run has no target file.".to_string())?;
+    let candidate =
+        sqlx::query("SELECT code_snapshot FROM evolve_candidates WHERE id = ? AND run_id = ?")
+            .bind(candidate_id.trim())
+            .bind(run_id.trim())
+            .fetch_optional(&db.pool)
+            .await
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| "Candidate was not found.".to_string())?;
     let path = root.resolve_writable(target)?;
     fs::write(path, candidate.get::<String, _>("code_snapshot"))
         .map_err(|error| format!("Could not promote candidate: {error}"))
 }
 
 fn create_snapshot(workspace: &Path) -> Result<tempfile::TempDir, String> {
-    let snapshot = tempfile::tempdir().map_err(|error| format!("Could not create snapshot: {error}"))?;
-    let mut budget = SnapshotBudget { bytes: 0, entries: 0 };
+    let snapshot =
+        tempfile::tempdir().map_err(|error| format!("Could not create snapshot: {error}"))?;
+    let mut budget = SnapshotBudget {
+        bytes: 0,
+        entries: 0,
+    };
     copy_snapshot_entry(workspace, snapshot.path(), &mut budget)?;
     Ok(snapshot)
 }
@@ -433,15 +444,34 @@ struct SnapshotBudget {
     entries: usize,
 }
 
-fn copy_snapshot_entry(source: &Path, destination: &Path, budget: &mut SnapshotBudget) -> Result<(), String> {
-    const SKIP: &[&str] = &[".git", "node_modules", "target", "dist", "build", ".venv", "venv", "__pycache__", ".cache", "coverage"];
-    let entries = fs::read_dir(source).map_err(|error| format!("Could not read workspace for snapshot: {error}"))?;
+fn copy_snapshot_entry(
+    source: &Path,
+    destination: &Path,
+    budget: &mut SnapshotBudget,
+) -> Result<(), String> {
+    const SKIP: &[&str] = &[
+        ".git",
+        "node_modules",
+        "target",
+        "dist",
+        "build",
+        ".venv",
+        "venv",
+        "__pycache__",
+        ".cache",
+        "coverage",
+    ];
+    let entries = fs::read_dir(source)
+        .map_err(|error| format!("Could not read workspace for snapshot: {error}"))?;
     for entry in entries {
         let entry = entry.map_err(|error| error.to_string())?;
         let kind = entry.file_type().map_err(|error| error.to_string())?;
         let name = entry.file_name();
         if kind.is_symlink() {
-            return Err(format!("Workspace snapshot cannot include symbolic links: {}", entry.path().display()));
+            return Err(format!(
+                "Workspace snapshot cannot include symbolic links: {}",
+                entry.path().display()
+            ));
         }
         if kind.is_dir() {
             if SKIP.contains(&name.to_string_lossy().as_ref()) {
@@ -452,7 +482,9 @@ fn copy_snapshot_entry(source: &Path, destination: &Path, budget: &mut SnapshotB
             copy_snapshot_entry(&entry.path(), &target, budget)?;
         } else if kind.is_file() {
             budget.entries += 1;
-            budget.bytes = budget.bytes.saturating_add(entry.metadata().map_err(|error| error.to_string())?.len());
+            budget.bytes = budget
+                .bytes
+                .saturating_add(entry.metadata().map_err(|error| error.to_string())?.len());
             if budget.entries > MAX_SNAPSHOT_ENTRIES || budget.bytes > MAX_SNAPSHOT_BYTES {
                 return Err("Workspace snapshot exceeds the 2 GB / 100,000-file limit.".into());
             }

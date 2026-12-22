@@ -1011,10 +1011,7 @@ pub async fn run_agent_turn(
         .iter()
         .any(|kw| lower_query.contains(kw));
         definitions.retain(|definition| {
-            let Some(name) = definition
-                .pointer("/function/name")
-                .and_then(Value::as_str)
-            else {
+            let Some(name) = definition.pointer("/function/name").and_then(Value::as_str) else {
                 return true;
             };
             if name == "read_skill" && !has_skills {
@@ -1040,10 +1037,7 @@ pub async fn run_agent_turn(
         });
         if resolved_profile == HarnessProfile::FreeHand {
             definitions.retain(|definition| {
-                definition
-                    .pointer("/function/name")
-                    .and_then(Value::as_str)
-                    != Some("run_command")
+                definition.pointer("/function/name").and_then(Value::as_str) != Some("run_command")
             });
             let mut bash = freehand::bash_tool_schema();
             if let Some(function) = bash.get_mut("function").and_then(Value::as_object_mut) {
