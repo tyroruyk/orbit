@@ -293,6 +293,33 @@ export default function HarnessConsole({
   const [isStreaming, setIsStreaming] = useState(false);
   const [isStopping, setIsStopping] = useState(false);
   const [meter, setMeter] = useState<MeterSnapshot | null>(null);
+
+  const activeSessionId = session?.id ?? null;
+
+  useEffect(() => {
+    if (!activeSessionId) {
+      setMeter(null);
+      return;
+    }
+    try {
+      const raw = localStorage.getItem(`orbit.meter.${activeSessionId}`);
+      setMeter(raw ? (JSON.parse(raw) as MeterSnapshot) : null);
+    } catch {
+      setMeter(null);
+    }
+  }, [activeSessionId]);
+
+  useEffect(() => {
+    if (!activeSessionId || !meter) return;
+    try {
+      localStorage.setItem(
+        `orbit.meter.${activeSessionId}`,
+        JSON.stringify(meter)
+      );
+    } catch {
+      // Ignore quota / storage errors
+    }
+  }, [activeSessionId, meter]);
   const [localOptionsByModel, setLocalOptionsByModel] = useState(
     loadLocalModelOptions
   );

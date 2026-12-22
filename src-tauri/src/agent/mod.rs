@@ -12,6 +12,10 @@ pub mod autocompact;
 pub mod commands;
 pub mod context;
 pub mod diff;
+pub mod evolve;
+pub mod evolve_commands;
+pub mod freehand;
+pub mod harness2;
 pub mod mcp;
 pub mod memory;
 pub mod meter;
@@ -84,6 +88,38 @@ impl HarnessProfile {
         }
     }
 
+    /// Resolve `Auto` using both provider and model name so frontier models
+    /// automatically use `FreeHand` (minimal ~0.4k schema overhead), while
+    /// small local Ollama models keep `Guided` guardrails.
+    pub fn resolve_for_model(self, provider_id: &str, model_name: &str) -> Self {
+        match self {
+            Self::Auto => {
+                if provider_id == "ollama" {
+                    return Self::Guided;
+                }
+                let lower = model_name.to_ascii_lowercase();
+                let is_frontier = [
+                    "opus",
+                    "gpt-5",
+                    "gpt-6",
+                    "o3",
+                    "o4",
+                    "gemini-2.5-pro",
+                    "gemini-3",
+                    "deepseek-r1",
+                ]
+                .iter()
+                .any(|kw| lower.contains(kw));
+                if is_frontier {
+                    Self::FreeHand
+                } else {
+                    Self::Hybrid
+                }
+            }
+            concrete => concrete,
+        }
+    }
+
     /// Filter the registered tool definitions for this concrete profile.
     pub fn filter_tools(self, tools: Vec<Value>) -> Vec<Value> {
         let allowed: Option<&[&str]> = match self {
@@ -102,21 +138,11 @@ impl HarnessProfile {
                 "generate_document",
                 "list_dir",
                 "search_code",
-                "search_workspace",
                 "run_command",
                 "manage_context",
                 "read_skill",
                 "find_symbol",
-                "query_graph",
-                "explain_symbol",
-                "get_callers",
-                "get_callees",
-                "find_path",
                 "delegate",
-                "probe_approaches",
-                "todo_list",
-                "todo_add",
-                "todo_update",
             ]),
             Self::Auto | Self::Guided => None,
         };
@@ -867,7 +893,7 @@ pub async fn run_agent_turn(
         None => std::collections::HashSet::new(),
     };
     let loaded_skills = skills::load_skills(workspace_root_opt, &disabled_skills);
-    let resolved_profile = harness_profile.resolve(provider_id);
+    let resolved_profile = harness_profile.resolve_for_model(provider_id, &model);
 
     let system_prompt = if let Some(ref chat_ctx) = chat_mode {
         chat_ctx.system_prompt.clone()
@@ -880,6 +906,9 @@ pub async fn run_agent_turn(
             &agents,
         );
         p.push_str(&skills::roster_prompt(&loaded_skills));
+        let cli_env = freehand::probe_host_cli_env();
+        p.push_str("\n\n");
+        p.push_str(&cli_env.format_summary());
         p
     } else {
         "You are ORBIT, a helpful, concise, private AI assistant. \
@@ -960,10 +989,69 @@ pub async fn run_agent_turn(
             (Vec::new(), Some(Vec::new()))
         }
     } else if enable_tools {
-        (
-            resolved_profile.filter_tools(tools::tool_definitions()),
-            None,
-        )
+        let mut definitions = resolved_profile.filter_tools(tools::tool_definitions());
+        let has_skills = !loaded_skills.is_empty();
+        let has_graph = graph.is_some();
+        let lower_query = last_user_text.to_ascii_lowercase();
+        let wants_doc_gen = [
+            "pdf",
+            "docx",
+            "word",
+            "pptx",
+            "powerpoint",
+            "slides",
+            "xlsx",
+            "excel",
+            "spreadsheet",
+            "presentation",
+            "report",
+            "deck",
+            "document",
+        ]
+        .iter()
+        .any(|kw| lower_query.contains(kw));
+        definitions.retain(|definition| {
+            let Some(name) = definition
+                .pointer("/function/name")
+                .and_then(Value::as_str)
+            else {
+                return true;
+            };
+            if name == "read_skill" && !has_skills {
+                return false;
+            }
+            if !has_graph
+                && matches!(
+                    name,
+                    "find_symbol"
+                        | "get_callers"
+                        | "get_callees"
+                        | "explain_symbol"
+                        | "query_graph"
+                        | "find_path"
+                )
+            {
+                return false;
+            }
+            if name == "generate_document" && !wants_doc_gen {
+                return false;
+            }
+            true
+        });
+        if resolved_profile == HarnessProfile::FreeHand {
+            definitions.retain(|definition| {
+                definition
+                    .pointer("/function/name")
+                    .and_then(Value::as_str)
+                    != Some("run_command")
+            });
+            let mut bash = freehand::bash_tool_schema();
+            if let Some(function) = bash.get_mut("function").and_then(Value::as_object_mut) {
+                function.insert("name".into(), Value::String("run_command".into()));
+            }
+            definitions.push(bash);
+        }
+        (definitions, None)
     } else {
         (Vec::new(), None)
     };
@@ -973,9 +1061,8 @@ pub async fn run_agent_turn(
             .mcp
             .tool_definitions_for_workspace(db_pool, workspace_root_opt)
             .await;
-        if chat_mode.is_some() {
-            mcp_defs.retain(|definition| mcp_tool_matches_query(definition, last_user_text));
-        }
+        mcp_defs.retain(|definition| mcp_tool_matches_query(definition, last_user_text));
+        mcp_defs.truncate(4);
         if !mcp_defs.is_empty() {
             if let Some(ref mut allowed) = allowed_chat_tools {
                 for def in &mcp_defs {

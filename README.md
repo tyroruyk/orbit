@@ -8,7 +8,7 @@
 </p>
 
 <p align="center">
-  <a href="RELEASES.md"><img alt="Version" src="https://img.shields.io/badge/version-v0.3.4-8B7CF6?style=for-the-badge&labelColor=0B0B0C"></a>
+  <a href="RELEASES.md"><img alt="Version" src="https://img.shields.io/badge/version-v0.4.0-8B7CF6?style=for-the-badge&labelColor=0B0B0C"></a>
   <a href="https://github.com/tyroruyk/orbit"><img alt="Tauri + Rust" src="https://img.shields.io/badge/Tauri_2-Rust_+_React-FF8A2A?style=for-the-badge&labelColor=0B0B0C"></a>
   <a href="https://ollama.com"><img alt="Local Ollama" src="https://img.shields.io/badge/Ollama-Local_First-0E9FD8?style=for-the-badge&labelColor=0B0B0C"></a>
   <a href="LICENSE"><img alt="License: Apache 2.0" src="https://img.shields.io/badge/license-Apache_2.0-3A78FF?style=for-the-badge&labelColor=0B0B0C"></a>
@@ -68,10 +68,11 @@ Most AI tools force a choice between a cloud coding agent and a local chat app. 
 | Layer | What ORBIT does |
 |---|---|
 | **Sustained Autopilot** | Up to 500 tool rounds per turn, exponential-backoff retries on rate limits, stuck-loop detection, and crash-safe draft recovery. |
+| **CLI-First Cross-Platform Core (Freehand)** | Auto-probes host OS, shell (`bash`/`powershell`), and fast CLI tools (`rg`, `fd`, `git`, `pdftotext`, `cargo`, `node`, `python`) on startup, exposing a factual resource meter, model-set timeouts, and editable `transcript.json`. |
 | **Persistent Todos** | Agent-managed SQLite task list integrated into the live round meter bar — survives context auto-compaction and app restarts. |
-| **Large-Doc Small-Model RAG** | Metadata-first indexing with live progress, hybrid FTS5 + embedding search, and `doc_toc` / `doc_search` / `doc_read_range` tools so even 3B–4B models can read huge PDFs & docs. |
-| **Tree-Sitter Code Graph** | Incremental AST symbol & call graph for **Rust, TypeScript/TSX, JavaScript, Python, Java, C, C++, and C#**. |
-| **Evolving Playbook** | Automatically extracts verified build/test lessons into per-workspace memory (`CLAUDE.md` / Harness playbook). |
+| **Large-Doc Small-Model RAG** | Metadata-first indexing with `pdftotext`-first safe PDF extraction (32 MiB in-process cap + panic guard), hybrid FTS5 + embedding search, and `doc_toc` / `doc_search` / `doc_read_range` tools so even 3B–4B models can read huge PDFs & docs without crashing. |
+| **Tree-Sitter Code Graph** | Incremental AST symbol & call graph for **Rust, TypeScript/TSX, JavaScript, Python, Java, C, C++, and C#** (up to 8 MiB per handwritten source file with automatic minified/generated sniffing). |
+| **Evolving Playbook & Auto-Evolution** | Combines **Harness²** (8-component tree validator + Experience Reflector filtering non-confounded lessons into SQLite) with **AlphaEvolve** core primitives (`evolve_runs` / `evolve_candidates` / `evolve_meta_prompts`, `SEARCH/REPLACE` diffs, island sampling, auto-detected `cargo test` / `npm test` / `pytest` / `go test`). |
 
 ---
 
@@ -117,6 +118,7 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for the full system design and [RELEASES.
 - **Claude Code** — slash commands, permission rules, diff-first editing, `CLAUDE.md`, and session ergonomics.
 - **FreeHand** — minimalist model-driven execution, live resource metering, and self-managed context.
 - **Harness²** — recursive self-improvement via propose–probe–compose and evolving workspace playbooks.
+- **AlphaEvolve** — `EVOLVE-BLOCK` evolutionary code discovery, `SEARCH/REPLACE` diffs, island sampling, and automatic evaluator detection.
 - **Tree-sitter & Ollama** — deterministic local AST code graphs and private offline inference.
 
 ---

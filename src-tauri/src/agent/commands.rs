@@ -1307,7 +1307,7 @@ pub async fn install_mcpb_bundle(
 /// The settings may have changed since the app launched, so the provider is
 /// refreshed before a turn starts. When there is no config the external
 /// provider is cleared, and the agent falls back to Ollama.
-async fn refresh_external_provider(pool: &SqlitePool, state: &AgentState) {
+pub(super) async fn refresh_external_provider(pool: &SqlitePool, state: &AgentState) {
     if let Ok(colibri_cfg) = crate::colibri::load_settings(pool).await {
         state.set_colibri_base_url(Some(colibri_cfg.base_url()));
     }

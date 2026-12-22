@@ -135,6 +135,32 @@ pub fn score_request(request: &ThinkingRequest<'_>) -> ThinkingScore {
     let lowered = prompt.to_lowercase();
     let words = prompt.split_whitespace().count();
 
+    // Fast path for trivial confirmations / acks ("go", "ok", "yes", "continue").
+    if words <= 2 {
+        let stripped = lowered.trim_matches(|c: char| !c.is_alphanumeric() && c != ' ');
+        if matches!(
+            stripped.trim(),
+            "go" | "ok"
+                | "okay"
+                | "yes"
+                | "yep"
+                | "yup"
+                | "sure"
+                | "continue"
+                | "proceed"
+                | "thanks"
+                | "thank you"
+                | "next"
+                | "do"
+                | "done"
+        ) {
+            return ThinkingScore {
+                score: 0,
+                explicit: false,
+            };
+        }
+    }
+
     let mut score = 0;
     let mut explicit = false;
 
@@ -170,7 +196,7 @@ pub fn score_request(request: &ThinkingRequest<'_>) -> ThinkingScore {
             || lowered.contains("@")
             || lowered.contains("```"))
     {
-        score += 2;
+        score += 1;
     }
 
     // Length as a weak signal. A long prompt is usually a specification.

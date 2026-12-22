@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::{Row, SqlitePool};
 
 use crate::agent::ToolExecutionTrace;
+use crate::agent::harness2;
 
 /// Maximum number of active playbook entries injected into a system prompt.
 pub const MAX_ACTIVE_PLAYBOOK_ENTRIES: usize = 20;
@@ -253,6 +254,33 @@ pub fn extract_verified_lessons(
     }
 
     lessons
+}
+
+/// Parse a Harness² Experience Reflector response and propose at most one
+/// transferable lesson into the workspace playbook when backed by non-confounded
+/// edit evidence.
+pub async fn record_reflector_output(
+    pool: &SqlitePool,
+    workspace: &str,
+    raw_output: &str,
+) -> Result<Option<String>, String> {
+    let parsed = harness2::parse_reflector_output(raw_output);
+    let Some(exp) = parsed.experience else {
+        return Ok(None);
+    };
+
+    let has_non_confounded = parsed
+        .edits
+        .iter()
+        .any(|e| matches!(e.verdict, harness2::EditVerdict::Helped | harness2::EditVerdict::Hurt));
+    if !has_non_confounded {
+        return Ok(None);
+    }
+
+    let lesson = format!("When {}: {}", exp.cue, exp.lesson);
+    let evidence = format!("{} (confidence: {})", exp.evidence, exp.confidence);
+    propose_entry(pool, workspace, "harness2", &lesson, &evidence).await?;
+    Ok(Some(lesson))
 }
 
 #[cfg(test)]

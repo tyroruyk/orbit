@@ -14,6 +14,8 @@ const MAX_WORKBOOK_CELLS: usize = 250_000;
 const MAX_OCR_IMAGE_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_OCR_IMAGES_PER_DOCUMENT: usize = 50;
 const MAX_OCR_PDF_PAGES: usize = 100;
+/// Cap in-process `pdf_extract` parsing to avoid OOM/stack-overflow crashes on huge PDFs.
+const MAX_IN_PROCESS_PDF_BYTES: u64 = 32 * 1024 * 1024;
 
 #[derive(Debug)]
 pub struct ExtractedText {
@@ -207,8 +209,68 @@ fn read_document_bytes(path: &Path) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
+fn extract_pdf_with_pdftotext(path: &Path) -> Result<String, String> {
+    let output = Command::new("pdftotext")
+        .args(["-enc", "UTF-8", "-layout"])
+        .arg(path)
+        .arg("-")
+        .output()
+        .map_err(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                "pdftotext not installed".into()
+            } else {
+                format!("Could not start pdftotext: {error}")
+            }
+        })?;
+
+    if !output.status.success() {
+        return Err(format!(
+            "pdftotext failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+                .chars()
+                .take(400)
+                .collect::<String>()
+        ));
+    }
+
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
 fn extract_pdf(path: &Path) -> Result<ExtractedText, String> {
-    let text_result = pdf_extract::extract_text(path);
+    let file_size = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+
+    // Prefer external `pdftotext` when available: it runs out-of-process,
+    // handles large PDFs with much lower memory, and cannot crash ORBIT.
+    if let Ok(text) = extract_pdf_with_pdftotext(path) {
+        if !text.trim().is_empty() {
+            return Ok(ExtractedText {
+                text,
+                truncated: false,
+                warnings: Vec::new(),
+            });
+        }
+    }
+
+    // Fallback to in-process `pdf_extract` only below the safe size limit,
+    // wrapped in `catch_unwind` so malformed/huge PDFs return an error instead
+    // of panicking the app.
+    let text_result: Result<String, String> = if file_size <= MAX_IN_PROCESS_PDF_BYTES {
+        let path_owned = path.to_path_buf();
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            pdf_extract::extract_text(&path_owned)
+        })) {
+            Ok(Ok(text)) => Ok(text),
+            Ok(Err(error)) => Err(error.to_string()),
+            Err(_) => Err("pdf_extract panicked while parsing this PDF".into()),
+        }
+    } else {
+        Err(format!(
+            "PDF is {} MiB (exceeds {} MiB in-process parser limit); install Poppler (`pdftotext`) to extract large PDFs safely",
+            file_size / (1024 * 1024),
+            MAX_IN_PROCESS_PDF_BYTES / (1024 * 1024)
+        ))
+    };
+
     if let Ok(text) = &text_result {
         if !text.trim().is_empty() {
             return Ok(ExtractedText {

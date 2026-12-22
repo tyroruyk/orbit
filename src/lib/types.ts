@@ -292,7 +292,12 @@ export type HarnessStorageStats = {
   codeEdgeCount: number;
 };
 
-export type InspectorTab = "changes" | "files" | "harness" | "summary" | "search";
+export type InspectorTab =
+  | "changes"
+  | "files"
+  | "harness"
+  | "summary"
+  | "search";
 
 /** The kind of an indexed file, used to badge search results. */
 export type IndexedFileKind =

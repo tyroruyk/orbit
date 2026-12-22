@@ -207,6 +207,49 @@ pub async fn ensure_schema(pool: &SqlitePool) -> Result<(), String> {
             extra_args TEXT NOT NULL DEFAULT '',
             updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
         )",
+        "CREATE TABLE IF NOT EXISTS evolve_runs (
+            id TEXT PRIMARY KEY,
+            workspace_id TEXT NOT NULL,
+            title TEXT NOT NULL,
+            target_files_json TEXT NOT NULL,
+            eval_stages_json TEXT NOT NULL,
+            primary_metric TEXT NOT NULL,
+            fast_model TEXT NOT NULL,
+            strong_model TEXT,
+            strong_ratio REAL NOT NULL DEFAULT 0.15,
+            num_islands INTEGER NOT NULL DEFAULT 3,
+            max_iterations INTEGER NOT NULL DEFAULT 50,
+            status TEXT NOT NULL DEFAULT 'idle',
+            best_candidate_id TEXT,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )",
+        "CREATE TABLE IF NOT EXISTS evolve_candidates (
+            id TEXT PRIMARY KEY,
+            run_id TEXT NOT NULL REFERENCES evolve_runs(id) ON DELETE CASCADE,
+            parent_id TEXT,
+            island_id INTEGER NOT NULL DEFAULT 0,
+            map_elites_cell TEXT,
+            generation INTEGER NOT NULL DEFAULT 0,
+            model_used TEXT NOT NULL,
+            diff_text TEXT NOT NULL,
+            code_snapshot TEXT NOT NULL,
+            scores_json TEXT,
+            primary_score REAL,
+            eval_stage_reached INTEGER NOT NULL DEFAULT 0,
+            eval_stdout TEXT,
+            eval_stderr TEXT,
+            status TEXT NOT NULL,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )",
+        "CREATE TABLE IF NOT EXISTS evolve_meta_prompts (
+            id TEXT PRIMARY KEY,
+            run_id TEXT NOT NULL REFERENCES evolve_runs(id) ON DELETE CASCADE,
+            prompt_text TEXT NOT NULL,
+            avg_delta REAL NOT NULL DEFAULT 0.0,
+            uses INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )",
     ];
 
     for sql in tables {

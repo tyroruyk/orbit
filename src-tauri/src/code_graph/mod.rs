@@ -29,8 +29,10 @@ use symbols::{FileSymbols, Language, Relation};
 
 /// Maximum number of files parsed in a single graph build.
 pub const MAX_GRAPH_FILES: usize = 5_000;
-/// Maximum bytes read from a single file.
-pub const MAX_GRAPH_FILE_BYTES: u64 = 2 * 1024 * 1024;
+/// Maximum bytes read from a single normal source file.
+pub const MAX_GRAPH_FILE_BYTES: u64 = 8 * 1024 * 1024;
+/// Threshold above which a file is sniffed for minified/generated patterns before parsing.
+const LARGE_FILE_SNIFF_THRESHOLD_BYTES: u64 = 2 * 1024 * 1024;
 /// Maximum total symbols retained for a workspace.
 pub const MAX_GRAPH_SYMBOLS: usize = 20_000;
 /// Maximum total edges retained for a workspace.
@@ -273,10 +275,46 @@ pub fn collect_source_files(workspace: &Path) -> Vec<PathBuf> {
     files
 }
 
-/// Parse a single source file into symbols, returning `None` if unreadable or oversized.
+/// Heuristic check on the first 4 KiB of a large file to skip minified bundles
+/// and generated code without dropping important large handwritten source files.
+fn is_likely_minified_or_generated(path: &Path) -> bool {
+    if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+        let lower = name.to_ascii_lowercase();
+        if lower.ends_with(".min.js")
+            || lower.ends_with(".min.mjs")
+            || lower.ends_with(".min.cjs")
+            || lower.ends_with(".bundle.js")
+        {
+            return true;
+        }
+    }
+
+    use std::io::Read;
+    let Ok(mut file) = fs::File::open(path) else {
+        return false;
+    };
+    let mut buf = [0u8; 4096];
+    let Ok(n) = file.read(&mut buf) else {
+        return false;
+    };
+    if n == 0 {
+        return false;
+    }
+    let sample = String::from_utf8_lossy(&buf[..n]);
+    if sample.contains("@generated") || sample.contains("DO NOT EDIT") {
+        return true;
+    }
+    let lines = sample.lines().count().max(1);
+    (n / lines) > 500
+}
+
+/// Parse a single source file into symbols, returning `None` if unreadable, minified/generated, or oversized.
 fn parse_single_file(workspace: &Path, path: &Path) -> Option<(String, FileSymbols)> {
     let metadata = fs::metadata(path).ok()?;
     if metadata.len() > MAX_GRAPH_FILE_BYTES {
+        return None;
+    }
+    if metadata.len() > LARGE_FILE_SNIFF_THRESHOLD_BYTES && is_likely_minified_or_generated(path) {
         return None;
     }
     let extension = path.extension().and_then(|ext| ext.to_str())?;
