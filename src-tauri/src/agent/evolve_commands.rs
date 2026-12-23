@@ -503,6 +503,7 @@ async fn run_evaluator(command: &str, cwd: &Path) -> Result<(String, String), St
     child.args(["/C", command]);
     #[cfg(not(windows))]
     child.args(["-lc", command]);
+    crate::tokio_command_no_window(&mut child);
     let output = tokio::time::timeout(
         EVAL_TIMEOUT,
         child.current_dir(cwd).kill_on_drop(true).output(),

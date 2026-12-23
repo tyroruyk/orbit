@@ -1585,6 +1585,7 @@ fn search_code_with_ripgrep(
     max_results: usize,
 ) -> Option<Result<Vec<Value>, String>> {
     let mut cmd = std::process::Command::new("rg");
+    crate::command_no_window(&mut cmd);
     cmd.args([
         "--line-number",
         "--no-heading",
@@ -2184,6 +2185,7 @@ pub fn run_command_cancellable(
     let mut cmd = {
         let mut c = std::process::Command::new("cmd");
         c.args(["/C", command]);
+        crate::command_no_window(&mut c);
         c
     };
     #[cfg(not(target_os = "windows"))]

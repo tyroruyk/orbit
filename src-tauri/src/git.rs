@@ -40,9 +40,10 @@ pub struct GitCommitEntry {
 }
 
 fn run_git(workspace: &Path, args: &[&str]) -> Result<String, String> {
-    let output = Command::new("git")
-        .args(args)
-        .current_dir(workspace)
+    let mut cmd = Command::new("git");
+    cmd.args(args).current_dir(workspace);
+    crate::command_no_window(&mut cmd);
+    let output = cmd
         .output()
         .map_err(|e| format!("Failed to run git: {e}"))?;
 

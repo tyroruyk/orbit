@@ -13,6 +13,29 @@ pub mod providers;
 pub mod search;
 mod window_state;
 
+/// Hide console window popups when spawning subprocesses on Windows (`CREATE_NO_WINDOW`).
+pub(crate) fn command_no_window(cmd: &mut std::process::Command) -> &mut std::process::Command {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
+/// Hide console window popups when spawning async subprocesses on Windows (`CREATE_NO_WINDOW`).
+pub(crate) fn tokio_command_no_window(
+    cmd: &mut tokio::process::Command,
+) -> &mut tokio::process::Command {
+    #[cfg(target_os = "windows")]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -102,13 +125,13 @@ fn read_system_memory() -> Option<SystemMemoryInfo> {
     use std::process::Command;
 
     // Prefer discrete GPU VRAM via nvidia-smi when available
-    if let Ok(out) = Command::new("nvidia-smi")
-        .args([
-            "--query-gpu=memory.total,memory.free,memory.used",
-            "--format=csv,noheader,nounits",
-        ])
-        .output()
-    {
+    let mut cmd = Command::new("nvidia-smi");
+    cmd.args([
+        "--query-gpu=memory.total,memory.free,memory.used",
+        "--format=csv,noheader,nounits",
+    ]);
+    crate::command_no_window(&mut cmd);
+    if let Ok(out) = cmd.output() {
         if out.status.success() {
             let text = String::from_utf8_lossy(&out.stdout);
             if let Some(first_line) = text.lines().next() {

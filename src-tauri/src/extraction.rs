@@ -210,18 +210,16 @@ fn read_document_bytes(path: &Path) -> Result<Vec<u8>, String> {
 }
 
 fn extract_pdf_with_pdftotext(path: &Path) -> Result<String, String> {
-    let output = Command::new("pdftotext")
-        .args(["-enc", "UTF-8", "-layout"])
-        .arg(path)
-        .arg("-")
-        .output()
-        .map_err(|error| {
-            if error.kind() == std::io::ErrorKind::NotFound {
-                "pdftotext not installed".into()
-            } else {
-                format!("Could not start pdftotext: {error}")
-            }
-        })?;
+    let mut cmd = Command::new("pdftotext");
+    cmd.args(["-enc", "UTF-8", "-layout"]).arg(path).arg("-");
+    crate::command_no_window(&mut cmd);
+    let output = cmd.output().map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            "pdftotext not installed".into()
+        } else {
+            format!("Could not start pdftotext: {error}")
+        }
+    })?;
 
     if !output.status.success() {
         return Err(format!(
@@ -298,14 +296,14 @@ fn ocr_pdf(path: &Path) -> Result<ExtractedText, String> {
     let temporary_directory = tempfile::tempdir()
         .map_err(|error| format!("Could not prepare temporary PDF pages for OCR: {error}"))?;
     let output_prefix = temporary_directory.path().join("page");
-    let rendered = Command::new("pdftoppm")
-        .args(["-f", "1", "-l"])
+    let mut cmd = Command::new("pdftoppm");
+    cmd.args(["-f", "1", "-l"])
         .arg((MAX_OCR_PDF_PAGES + 1).to_string())
         .args(["-r", "120", "-scale-to", "1800", "-png"])
         .arg(path)
-        .arg(&output_prefix)
-        .output()
-        .map_err(|error| {
+        .arg(&output_prefix);
+    crate::command_no_window(&mut cmd);
+    let rendered = cmd.output().map_err(|error| {
             if error.kind() == std::io::ErrorKind::NotFound {
                 "Poppler's pdftoppm is not installed or not on PATH; install Poppler to OCR scanned PDFs".into()
             } else {
@@ -372,23 +370,23 @@ fn ocr_pdf(path: &Path) -> Result<ExtractedText, String> {
 }
 
 fn ocr_image_path(path: &Path) -> Result<String, String> {
-    let output = Command::new("tesseract")
-        .arg(path)
+    let mut cmd = Command::new("tesseract");
+    cmd.arg(path)
         .arg("stdout")
-        .args(["-l", "eng", "--dpi", "150"])
-        .output()
-        .map_err(tesseract_start_error)?;
+        .args(["-l", "eng", "--dpi", "150"]);
+    crate::command_no_window(&mut cmd);
+    let output = cmd.output().map_err(tesseract_start_error)?;
     finish_tesseract_output(output)
 }
 
 fn ocr_image_bytes(bytes: &[u8]) -> Result<String, String> {
-    let mut child = Command::new("tesseract")
-        .args(["stdin", "stdout", "-l", "eng", "--dpi", "150"])
+    let mut cmd = Command::new("tesseract");
+    cmd.args(["stdin", "stdout", "-l", "eng", "--dpi", "150"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(tesseract_start_error)?;
+        .stderr(Stdio::piped());
+    crate::command_no_window(&mut cmd);
+    let mut child = cmd.spawn().map_err(tesseract_start_error)?;
 
     let Some(mut stdin) = child.stdin.take() else {
         let _ = child.kill();

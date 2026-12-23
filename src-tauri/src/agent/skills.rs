@@ -793,9 +793,11 @@ pub fn install_from_git(
         .unwrap_or(0);
     let temp_dir = std::env::temp_dir().join(format!("orbit-skill-install-{stamp}"));
 
-    let output = Command::new("git")
-        .args(["clone", "--depth", "1", &clone_url])
-        .arg(&temp_dir)
+    let mut cmd = Command::new("git");
+    cmd.args(["clone", "--depth", "1", &clone_url])
+        .arg(&temp_dir);
+    crate::command_no_window(&mut cmd);
+    let output = cmd
         .output()
         .map_err(|e| format!("Failed to run git: {e}"))?;
 

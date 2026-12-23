@@ -1366,19 +1366,22 @@ fn needs_round_separator(existing: &str, incoming: &str) -> bool {
 fn capture_git_diff_by_file(
     workspace_root: &std::path::Path,
 ) -> std::collections::BTreeMap<String, String> {
-    let output = std::process::Command::new("git")
+    let mut diff_head = std::process::Command::new("git");
+    diff_head
         .args(["diff", "HEAD", "--unified=0", "--no-color"])
-        .current_dir(workspace_root)
+        .current_dir(workspace_root);
+    crate::command_no_window(&mut diff_head);
+    let output = diff_head
         .output()
         .ok()
         .filter(|out| out.status.success())
         .or_else(|| {
-            std::process::Command::new("git")
+            let mut diff_wt = std::process::Command::new("git");
+            diff_wt
                 .args(["diff", "--unified=0", "--no-color"])
-                .current_dir(workspace_root)
-                .output()
-                .ok()
-                .filter(|out| out.status.success())
+                .current_dir(workspace_root);
+            crate::command_no_window(&mut diff_wt);
+            diff_wt.output().ok().filter(|out| out.status.success())
         });
 
     let mut by_file = std::collections::BTreeMap::new();
@@ -1408,10 +1411,12 @@ fn capture_git_diff_by_file(
     }
 
     // Include newly created untracked text files (up to 256 KB).
-    if let Ok(untracked) = std::process::Command::new("git")
+    let mut ls_files = std::process::Command::new("git");
+    ls_files
         .args(["ls-files", "--others", "--exclude-standard"])
-        .current_dir(workspace_root)
-        .output()
+        .current_dir(workspace_root);
+    crate::command_no_window(&mut ls_files);
+    if let Ok(untracked) = ls_files.output()
         && untracked.status.success()
     {
         let list = String::from_utf8_lossy(&untracked.stdout);

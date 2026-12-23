@@ -437,6 +437,7 @@ async fn read_login_shell_path() -> Option<OsString> {
         });
 
     let mut cmd = Command::new(&shell);
+    crate::tokio_command_no_window(&mut cmd);
     cmd.args(["-lc", r#"printf "%s" "$PATH""#])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -665,6 +666,7 @@ impl StdioConnection {
         let resolved_command = resolve_command_path(command, &effective_path);
 
         let mut cmd = Command::new(&resolved_command);
+        crate::tokio_command_no_window(&mut cmd);
         cmd.args(&entry.args)
             .envs(&entry.env)
             .env("PATH", &effective_path)

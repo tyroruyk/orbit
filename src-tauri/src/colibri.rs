@@ -466,6 +466,7 @@ pub fn detect_python3() -> Option<(String, String)> {
     for bin in candidates {
         let mut cmd = Command::new(bin);
         cmd.env("PATH", &path_env).arg("--version");
+        crate::command_no_window(&mut cmd);
         if let Ok(out) = cmd.output()
             && out.status.success()
         {
@@ -1228,13 +1229,10 @@ fn schedule_warmup(agent_state: &AgentState, colibri: &ColibriState, models: Vec
 }
 
 fn has_nvidia_gpu() -> bool {
-    Command::new("nvidia-smi")
-        .arg("-L")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+    let mut cmd = Command::new("nvidia-smi");
+    cmd.arg("-L").stdout(Stdio::null()).stderr(Stdio::null());
+    crate::command_no_window(&mut cmd);
+    cmd.status().map(|s| s.success()).unwrap_or(false)
 }
 
 fn detect_libomp_available() -> bool {
@@ -1707,6 +1705,7 @@ pub async fn run_colibri_doctor(db: tauri::State<'_, DbState>) -> Result<String,
         cmd.arg("doctor")
             .env("PATH", augmented_path_env())
             .current_dir(coli_path.parent().unwrap_or_else(|| Path::new(".")));
+        crate::command_no_window(&mut cmd);
         if !active_model.is_empty() {
             cmd.env("COLI_MODEL", &active_model);
         }
