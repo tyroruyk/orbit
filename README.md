@@ -47,7 +47,7 @@ npm run tauri build    # build native desktop app
 
 > **macOS unsigned builds:** if macOS blocks the preview app, clear the quarantine flag once:
 > ```bash
-> xattr -cr /Applications/ORBIT.app
+> xattr -cr /Applications/orbit.app
 > ```
 
 ---
