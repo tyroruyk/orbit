@@ -302,6 +302,176 @@ const CODE_INTENT: &[&str] = &[
     "wire up",
 ];
 
+/// Phrases indicating system-wide, multi-module, or full-stack architectural scope.
+const BROAD_SCOPE_SIGNALS: &[&str] = &[
+    "across the codebase",
+    "across the entire",
+    "across multiple",
+    "across all",
+    "entire codebase",
+    "whole codebase",
+    "whole project",
+    "entire project",
+    "entire repo",
+    "whole repo",
+    "end-to-end",
+    "end to end",
+    "full-stack",
+    "full stack",
+    "from scratch",
+    "re-architect",
+    "rearchitect",
+    "overhaul",
+    "system-wide",
+    "monorepo",
+    "multi-tenant",
+    "distributed",
+    "migration",
+    "migrate the",
+    "port the",
+];
+
+/// Deep systems, concurrency, compiler, or benchmark tasks where autonomous CLI shines.
+const DEEP_SYSTEMS_SIGNALS: &[&str] = &[
+    "race condition",
+    "deadlock",
+    "memory leak",
+    "performance bottleneck",
+    "benchmark",
+    "state machine",
+    "consensus",
+    "fuzz",
+    "bisect",
+    "security audit",
+    "concurrency bug",
+];
+
+/// Decide whether a user request is a genuinely **complex and big engineering task**
+/// suited for `FreeHand` execution on a frontier model (as opposed to routine page,
+/// component, or single-feature edits that benefit from `Hybrid` IDE + Code Graph tools).
+///
+/// Short follow-up confirmations (`"continue"`, `"go ahead"`, `"lets go"`) inherit
+/// complexity from the most recent substantive user prompt in `prior_user_prompts`
+/// so multi-turn complex work stays on a consistent profile.
+pub fn is_complex_big_task(prompt: &str, prior_user_prompts: &[&str]) -> bool {
+    let trimmed = prompt.trim();
+    let word_count = trimmed.split_whitespace().count();
+
+    if word_count <= 5 && is_continuation_ack(trimmed) {
+        if let Some(prev) = prior_user_prompts
+            .iter()
+            .rev()
+            .map(|p| p.trim())
+            .find(|p| p.split_whitespace().count() > 5 && !is_continuation_ack(p))
+        {
+            return score_complex_big_prompt(prev);
+        }
+        return false;
+    }
+
+    score_complex_big_prompt(trimmed)
+}
+
+fn is_continuation_ack(text: &str) -> bool {
+    let lower: String = text
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == ' ')
+        .collect();
+    matches!(
+        lower
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .as_str(),
+        "continue"
+            | "proceed"
+            | "go"
+            | "go ahead"
+            | "lets go"
+            | "let us go"
+            | "do it"
+            | "yes"
+            | "yes please"
+            | "yes do it"
+            | "ok"
+            | "okay"
+            | "resume"
+            | "keep going"
+            | "finish it"
+    )
+}
+
+fn score_complex_big_prompt(prompt: &str) -> bool {
+    let lower = prompt.to_ascii_lowercase();
+    let words = prompt.split_whitespace().count();
+    if words < 8 {
+        return false;
+    }
+
+    let has_action_intent = CODE_INTENT.iter().any(|kw| lower.contains(kw))
+        || BROAD_SCOPE_SIGNALS.iter().any(|kw| lower.contains(kw))
+        || DEEP_SYSTEMS_SIGNALS.iter().any(|kw| lower.contains(kw));
+    if !has_action_intent {
+        return false;
+    }
+
+    let mut points = 0i32;
+
+    if BROAD_SCOPE_SIGNALS.iter().any(|kw| lower.contains(kw)) {
+        points += 3;
+    }
+
+    let deep_hits = DEEP_SYSTEMS_SIGNALS
+        .iter()
+        .filter(|kw| lower.contains(**kw))
+        .count();
+    if deep_hits >= 2 {
+        points += 3;
+    } else if deep_hits == 1 {
+        points += 2;
+    }
+
+    let bullet_lines = prompt
+        .lines()
+        .map(str::trim_start)
+        .filter(|line| {
+            line.starts_with("- ")
+                || line.starts_with("* ")
+                || (line.len() >= 3
+                    && line.as_bytes()[0].is_ascii_digit()
+                    && (line.as_bytes()[1] == b'.' || line.as_bytes()[1] == b')'))
+        })
+        .count();
+    if bullet_lines >= 4 {
+        points += 2;
+    } else if bullet_lines >= 2 {
+        points += 1;
+    }
+
+    let stage_markers = lower.matches(" and then ").count()
+        + lower.matches("after that").count()
+        + lower.matches("finally").count()
+        + lower.matches("first,").count()
+        + lower.matches("second,").count()
+        + lower.matches("third,").count();
+    if stage_markers >= 2 {
+        points += 2;
+    } else if stage_markers == 1 {
+        points += 1;
+    }
+
+    if words >= 120 {
+        points += 3;
+    } else if words >= 70 {
+        points += 2;
+    } else if words >= 40 {
+        points += 1;
+    }
+
+    points >= 3
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -503,5 +673,46 @@ mod tests {
         .expect("fixed policy");
         assert_eq!(fixed["kind"], "fixed");
         assert_eq!(fixed["level"], "medium");
+    }
+
+    #[test]
+    fn complex_big_task_distinguishes_routine_edits_from_large_tasks() {
+        // Routine page / component / button edits stay false (Hybrid)
+        assert!(!is_complex_big_task(
+            "change the pricing page header text in this nextjs system",
+            &[]
+        ));
+        assert!(!is_complex_big_task(
+            "on the external providers section, put a refresh button for model and overall refresh",
+            &[]
+        ));
+        assert!(!is_complex_big_task(
+            "fix the null check bug in VersionPanel.tsx",
+            &[]
+        ));
+
+        // System-wide migrations, deep concurrency investigations, and multi-stage specs return true (FreeHand on frontier)
+        assert!(is_complex_big_task(
+            "migrate the entire codebase from Pages Router to App Router across all routes and run the full test suite",
+            &[]
+        ));
+        assert!(is_complex_big_task(
+            "investigate the intermittent race condition and memory leak in the streaming worker, write a reproduction test, and fix it",
+            &[]
+        ));
+        assert!(is_complex_big_task(
+            "Implement the new billing subsystem:\n- Add SQLite schema migration\n- Build webhook ingestion handler\n- Wire Tauri IPC commands\n- Add React settings panel and unit tests",
+            &[]
+        ));
+
+        // Continuation prompts inherit complexity from the prior substantive user prompt
+        assert!(is_complex_big_task(
+            "continue",
+            &["re-architect the entire plugin subsystem from scratch across backend and frontend"]
+        ));
+        assert!(!is_complex_big_task(
+            "continue",
+            &["add a tooltip to the commit button"]
+        ));
     }
 }

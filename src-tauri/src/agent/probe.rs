@@ -19,6 +19,7 @@ pub const PROBE_MAX_ROUNDS: usize = 6;
 pub const PROBE_ALLOWED_TOOLS: &[&str] = &[
     "read_file",
     "list_dir",
+    "find_files",
     "search_code",
     "find_symbol",
     "get_callers",

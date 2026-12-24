@@ -157,26 +157,63 @@ impl OpenAiProvider {
         Ok(parse_model_ids(&parsed))
     }
 
-    /// Best-effort lookup of the model's context window from `/models`.
-    /// Query `/models` for the model's context window and vision modality metadata.
+    /// Query `/models` for the model's context window, vision, and reasoning metadata.
     ///
     /// Many OpenAI-compatible servers (OpenRouter, vLLM, LiteLLM, LM Studio,
-    /// Together, etc.) attach `context_length` and `architecture.input_modalities`
-    /// to each model entry.
-    async fn fetch_model_metadata(&self, model: &str) -> (Option<usize>, Option<bool>) {
+    /// Together, etc.) attach `context_length`, `architecture.input_modalities`,
+    /// and `supported_parameters` to each model entry.
+    async fn fetch_model_metadata(
+        &self,
+        model: &str,
+    ) -> (Option<usize>, Option<bool>, Option<bool>) {
         let response = match self.request(reqwest::Method::GET, "/models").send().await {
             Ok(resp) if resp.status().is_success() => resp,
-            _ => return (None, None),
+            _ => return (None, None, None),
         };
         let payload: Value = match response.json().await {
             Ok(v) => v,
-            Err(_) => return (None, None),
+            Err(_) => return (None, None, None),
         };
         (
             extract_openai_context_window(&payload, model),
             extract_openai_supports_vision(&payload, model),
+            extract_openai_supports_thinking(&payload, model),
         )
     }
+}
+
+/// Extract whether a model supports reasoning/thinking from a `/v1/models` payload.
+fn extract_openai_supports_thinking(payload: &Value, model: &str) -> Option<bool> {
+    let entries = payload.get("data").and_then(Value::as_array)?;
+    let entry = entries
+        .iter()
+        .find(|item| item.get("id").and_then(Value::as_str) == Some(model))?;
+
+    for key in ["supported_parameters", "supported_generation_methods"] {
+        if let Some(params) = entry.get(key).and_then(Value::as_array) {
+            let has_reasoning = params.iter().filter_map(Value::as_str).any(|p| {
+                matches!(
+                    p.to_ascii_lowercase().as_str(),
+                    "reasoning" | "reasoning_effort" | "include_reasoning" | "thinking"
+                )
+            });
+            if has_reasoning {
+                return Some(true);
+            }
+        }
+    }
+
+    if let Some(flag) = entry
+        .get("capabilities")
+        .and_then(|c| c.get("reasoning").or_else(|| c.get("thinking")))
+        .and_then(Value::as_bool)
+        .or_else(|| entry.get("supports_reasoning").and_then(Value::as_bool))
+        .or_else(|| entry.get("thinking").and_then(Value::as_bool))
+    {
+        return Some(flag);
+    }
+
+    None
 }
 
 /// Extract whether a model supports image input from a `/v1/models` payload,
@@ -463,70 +500,103 @@ impl Provider for OpenAiProvider {
             // assumed rather than probed: the model is given the tools, and if it
             // does not support them the agent's own dispatch gate still applies.
             let lower = model.to_lowercase();
-            let heuristic_vision = [
-                "gpt-4o",
-                "gpt-4.1",
-                "gpt-4.5",
-                "gpt-5",
-                "o1",
-                "o3",
-                "o4",
-                "claude-3",
-                "claude-4",
-                "claude-sonnet",
-                "claude-opus",
-                "claude-haiku",
-                "gemini",
-                "deepseek-v4",
-                "deepseek-4",
-                "llama-4",
-                "kimi",
-                "glm-4v",
-                "glm-4.5v",
-                "glm-4.6v",
-                "internvl",
-                "molmo",
-                "vision",
-                "-vl",
-                "vl-",
-                "llava",
-                "pixtral",
-                "gemma-3",
-                "gemma3",
-                "grok-2",
-                "grok-3",
-                "grok-4",
-                "minicpm-v",
-            ]
-            .iter()
-            .any(|needle| lower.contains(needle));
-
-            // Reasoning-capable models are recognised by name. On local Colibri
-            // (`openai_server.py`), `enable_thinking` is accepted on every family
-            // and must be controlled explicitly so Jinja templates (like
-            // `qwen3_coder`, `glm53`, `kimi`) do not default to burning
-            // thousands of `<think>` tokens on trivial queries.
-            let supports_thinking = self.is_local_colibri
+            let bare = lower.rsplit('/').next().unwrap_or(&lower);
+            let is_o_series =
+                bare.starts_with('o') && bare.as_bytes().get(1).is_some_and(|b| b.is_ascii_digit());
+            let heuristic_vision = is_o_series
                 || [
-                    "o1",
-                    "o3",
-                    "o4",
+                    "gpt-4o",
+                    "gpt-4.",
                     "gpt-5",
-                    "deepseek-r1",
-                    "deepseek-r",
-                    "qwq",
-                    "qwen3",
-                    "glm-5",
-                    "kimi-k",
-                    "magistral",
-                    "phi-4-reasoning",
-                    "reasoner",
+                    "gpt-6",
+                    "gpt-7",
+                    "gpt-8",
+                    "claude-3",
+                    "claude-4",
+                    "claude-5",
+                    "claude-6",
+                    "claude-sonnet",
+                    "claude-opus",
+                    "claude-haiku",
+                    "gemini",
+                    "deepseek-v4",
+                    "deepseek-v5",
+                    "deepseek-4",
+                    "llama-4",
+                    "llama-5",
+                    "kimi",
+                    "glm-4v",
+                    "glm-4.5v",
+                    "glm-4.6v",
+                    "glm-5v",
+                    "internvl",
+                    "molmo",
+                    "vision",
+                    "-vl",
+                    "vl-",
+                    "llava",
+                    "pixtral",
+                    "gemma-3",
+                    "gemma3",
+                    "gemma-4",
+                    "grok-2",
+                    "grok-3",
+                    "grok-4",
+                    "grok-5",
+                    "minicpm-v",
                 ]
                 .iter()
                 .any(|needle| lower.contains(needle));
 
-            let (context_window, api_vision) = self.fetch_model_metadata(model).await;
+            // Reasoning-capable models are recognised by family/generation or
+            // live `/models` metadata. On local Colibri (`openai_server.py`),
+            // `enable_thinking` is accepted on every family and controlled explicitly.
+            let heuristic_thinking = self.is_local_colibri
+                || is_o_series
+                || [
+                    "gpt-5",
+                    "gpt-6",
+                    "gpt-7",
+                    "gpt-8",
+                    "codex",
+                    "claude-3-7",
+                    "claude-3.7",
+                    "claude-4",
+                    "claude-5",
+                    "claude-6",
+                    "claude-opus",
+                    "claude-sonnet-4",
+                    "claude-sonnet-5",
+                    "claude-sonnet-6",
+                    "gemini-2.5",
+                    "gemini-3",
+                    "gemini-4",
+                    "gemini-5",
+                    "grok-3",
+                    "grok-4",
+                    "grok-5",
+                    "deepseek-r",
+                    "deepseek-v3.2",
+                    "deepseek-v4",
+                    "deepseek-v5",
+                    "qwq",
+                    "qwen3",
+                    "qwen4",
+                    "glm-4.7",
+                    "glm-5",
+                    "glm-6",
+                    "kimi-k",
+                    "magistral",
+                    "phi-4-reasoning",
+                    "reasoner",
+                    "thinking",
+                ]
+                .iter()
+                .any(|needle| lower.contains(needle));
+
+            let (context_window, api_vision, api_thinking) = self.fetch_model_metadata(model).await;
             let supports_vision = api_vision.unwrap_or(heuristic_vision);
+            let supports_thinking = api_thinking.unwrap_or(heuristic_thinking);
 
             let capabilities = ModelCapabilities {
                 supports_thinking,

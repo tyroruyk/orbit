@@ -113,6 +113,22 @@ pub fn tool_definitions() -> Vec<Value> {
         json!({
             "type": "function",
             "function": {
+                "name": "find_files",
+                "description": "Find files in the workspace by filename, route slug, or glob-like pattern (like Cmd+P in an IDE). Respects .gitignore and skips node_modules/build outputs. Use this first when looking for a page, component, route, or config file by name.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "query": { "type": "string", "description": "Substring, path fragment, or glob (e.g. 'dashboard', 'app/**/page.tsx', '*.config.*'). Omit to list source files." },
+                        "path": { "type": "string", "description": "Optional subfolder relative to the workspace root to scope the search." },
+                        "max_results": { "type": "integer", "description": "Maximum number of files to return. Defaults to 40, maximum 200." }
+                    },
+                    "required": []
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
                 "name": "search_code",
                 "description": "Search the workspace for text or a regex pattern. Uses ripgrep (respecting .gitignore) when available, returning matching file paths, line numbers, and lines.",
                 "parameters": {
@@ -639,38 +655,49 @@ pub fn chat_tool_definitions(has_workspace: bool, web_search: bool) -> Vec<Value
     defs.extend(todo_tool_definitions());
 
     if web_search {
-        defs.push(json!({
+        defs.extend(web_tool_definitions());
+    }
+
+    defs
+}
+
+/// Web lookup tools (`web_search` and `fetch_url`) shared by Chat and Code modes.
+pub fn web_tool_definitions() -> Vec<Value> {
+    vec![
+        json!({
             "type": "function",
             "function": {
                 "name": "web_search",
-                "description": "Search the public web for up-to-date information, news, documentation, or facts. Returns titles, URLs, and snippets.",
+                "description": "Search the public web for up-to-date information, news, documentation, or package releases. Returns titles, URLs, snippets, and optional page excerpts.",
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "query": { "type": "string", "description": "The search query." },
-                        "max_results": { "type": "integer", "description": "Maximum number of results to return (1-8, default 5)." }
+                        "recency": { "type": "string", "enum": ["day", "week", "month", "year"], "description": "Optional time filter for recent news or releases." },
+                        "domains": { "type": "array", "items": { "type": "string" }, "description": "Optional domain allowlist to scope results (e.g. [\"nextjs.org\", \"react.dev\"])." },
+                        "include_excerpts": { "type": "boolean", "description": "Pre-fetch top 2 results concurrently and include Markdown excerpts (defaults to true)." },
+                        "max_results": { "type": "integer", "description": "Maximum number of results to return (1-10, default 6)." }
                     },
                     "required": ["query"]
                 }
             }
-        }));
-        defs.push(json!({
+        }),
+        json!({
             "type": "function",
             "function": {
                 "name": "fetch_url",
-                "description": "Fetch and read the text content of a public http:// or https:// web page.",
+                "description": "Fetch and read a public http:// or https:// web page as clean Markdown (preserving headings, lists, and fenced code blocks). Supports offset pagination for long pages.",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "url": { "type": "string", "description": "The full http:// or https:// URL to fetch." }
+                        "url": { "type": "string", "description": "The full http:// or https:// URL to fetch." },
+                        "offset": { "type": "integer", "description": "Character offset to start reading from (for paging long docs). Defaults to 0." }
                     },
                     "required": ["url"]
                 }
             }
-        }));
-    }
-
-    defs
+        }),
+    ]
 }
 
 /// The names of every tool, used to validate model-proposed calls.
@@ -680,6 +707,7 @@ pub fn is_registered_tool(name: &str) -> bool {
         "read_file"
             | "read_skill"
             | "list_dir"
+            | "find_files"
             | "search_code"
             | "search_workspace"
             | "find_symbol"
@@ -717,6 +745,7 @@ pub fn canonical_tool_name(name: &str) -> &str {
         "write" => "write_file",
         "edit" | "multiedit" | "notebookedit" => "edit_file",
         "bash" => "run_command",
+        "glob" | "file_search" | "find_file" => "find_files",
         "create_document" | "export_document" => "generate_document",
         _ => name,
     }
@@ -728,7 +757,15 @@ pub fn summarize_tool_call(name: &str, arguments: &Value) -> String {
         arguments
             .get(key)
             .and_then(|value| value.as_str())
-            .map(|value| value.trim().chars().take(80).collect::<String>())
+            .map(|value| {
+                value
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .chars()
+                    .take(240)
+                    .collect::<String>()
+            })
             .unwrap_or_default()
     };
     match canonical_tool_name(name) {
@@ -752,6 +789,14 @@ pub fn summarize_tool_call(name: &str, arguments: &Value) -> String {
                 "List workspace root".into()
             } else {
                 format!("List {path}")
+            }
+        }
+        "find_files" => {
+            let query = text("query");
+            if query.is_empty() {
+                "Find workspace files".into()
+            } else {
+                format!("Find files matching \"{query}\"")
             }
         }
         "search_code" => format!("Search for \"{}\"", text("pattern")),
@@ -1174,6 +1219,7 @@ pub fn execute_tool(
     match name {
         "read_file" => read_file(workspace, arguments),
         "list_dir" => list_dir(workspace, arguments),
+        "find_files" => find_files(workspace, arguments),
         "search_code" => search_code(workspace, arguments),
         "find_symbol" => find_symbol(graph, arguments),
         "get_callers" => get_callers(graph, arguments),
@@ -1574,6 +1620,236 @@ fn collect_entries(
             collect_entries(workspace, &path, depth, level + 1, entries, body);
         }
     }
+}
+
+/// Simple glob matcher supporting `*`, `**`, and `?` (case-insensitive).
+fn glob_match(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.to_ascii_lowercase().chars().collect();
+    let t: Vec<char> = text.to_ascii_lowercase().chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_idx: Option<usize> = None;
+    let mut match_idx = 0usize;
+
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            while pi + 1 < p.len() && p[pi + 1] == '*' {
+                pi += 1;
+            }
+            star_idx = Some(pi);
+            match_idx = ti;
+            pi += 1;
+        } else if let Some(s) = star_idx {
+            pi = s + 1;
+            match_idx += 1;
+            ti = match_idx;
+        } else {
+            return false;
+        }
+    }
+
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+/// Score a relative path against a query (higher = better IDE-style match).
+fn score_file_match(relative: &str, query: &str) -> Option<i32> {
+    if query.is_empty() {
+        return Some(1);
+    }
+    let rel_lower = relative.to_ascii_lowercase();
+    let q_lower = query.to_ascii_lowercase();
+    let file_name = Path::new(relative)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(relative)
+        .to_ascii_lowercase();
+
+    if q_lower.contains('*') || q_lower.contains('?') {
+        if glob_match(&q_lower, &rel_lower) || glob_match(&q_lower, &file_name) {
+            return Some(80 - (rel_lower.len().min(40) as i32));
+        }
+        return None;
+    }
+
+    if file_name == q_lower {
+        return Some(100);
+    }
+    if file_name.starts_with(&q_lower) {
+        return Some(90);
+    }
+    let stem = Path::new(&file_name)
+        .file_stem()
+        .and_then(|n| n.to_str())
+        .unwrap_or(&file_name);
+    if stem == q_lower {
+        return Some(95);
+    }
+    if rel_lower.split('/').any(|seg| seg == q_lower) {
+        // Strong match for route folders like `src/app/dashboard/page.tsx`
+        let route_bonus = if matches!(
+            file_name.as_str(),
+            "page.tsx"
+                | "page.ts"
+                | "page.jsx"
+                | "page.js"
+                | "route.ts"
+                | "layout.tsx"
+                | "+page.svelte"
+        ) {
+            8
+        } else {
+            0
+        };
+        return Some(80 + route_bonus);
+    }
+    if file_name.contains(&q_lower) {
+        return Some(70);
+    }
+    if rel_lower.contains(&q_lower) {
+        return Some(50 - (rel_lower.matches('/').count().min(10) as i32));
+    }
+    None
+}
+
+fn find_files(workspace: &Workspace, arguments: &Value) -> Result<ToolOutcome, String> {
+    let query = arguments
+        .get("query")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let max_results = arguments
+        .get("max_results")
+        .and_then(Value::as_u64)
+        .map(|v| (v as usize).clamp(1, MAX_SEARCH_RESULTS))
+        .unwrap_or(40);
+    let root = match arguments
+        .get("path")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(p) => workspace.resolve(p)?,
+        None => workspace.root().to_path_buf(),
+    };
+    if !root.is_dir() {
+        return Err("That path is not a folder.".into());
+    }
+
+    let mut rel_paths: Vec<String> = Vec::new();
+    let mut engine = "builtin";
+
+    let mut rg_cmd = std::process::Command::new("rg");
+    crate::command_no_window(&mut rg_cmd);
+    rg_cmd.arg("--files").arg(&root);
+    if let Ok(output) = rg_cmd.output()
+        && output.status.success()
+    {
+        engine = "ripgrep";
+        for line in String::from_utf8_lossy(&output.stdout).lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let rel = workspace.display_path(Path::new(trimmed));
+            rel_paths.push(rel);
+            if rel_paths.len() >= MAX_SEARCH_FILES {
+                break;
+            }
+        }
+    } else {
+        let mut stack = vec![root];
+        let mut seen = 0usize;
+        while let Some(dir) = stack.pop() {
+            if seen >= MAX_SEARCH_FILES {
+                break;
+            }
+            let Ok(read_dir) = fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in read_dir.flatten() {
+                if seen >= MAX_SEARCH_FILES {
+                    break;
+                }
+                let path = entry.path();
+                let Ok(meta) = fs::symlink_metadata(&path) else {
+                    continue;
+                };
+                if meta.file_type().is_symlink() {
+                    continue;
+                }
+                let name = entry.file_name();
+                let name_str = name.to_string_lossy();
+                if meta.is_dir() {
+                    if name_str.starts_with('.')
+                        || matches!(
+                            name_str.as_ref(),
+                            "node_modules"
+                                | "target"
+                                | "dist"
+                                | "build"
+                                | ".next"
+                                | "venv"
+                                | "__pycache__"
+                        )
+                    {
+                        continue;
+                    }
+                    stack.push(path);
+                } else if meta.is_file() {
+                    seen += 1;
+                    rel_paths.push(workspace.display_path(&path));
+                }
+            }
+        }
+    }
+
+    let mut scored: Vec<(i32, String)> = rel_paths
+        .into_iter()
+        .filter_map(|rel| score_file_match(&rel, query).map(|score| (score, rel)))
+        .collect();
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let files: Vec<String> = scored
+        .into_iter()
+        .take(max_results)
+        .map(|(_, rel)| rel)
+        .collect();
+
+    let model_content = json!({
+        "query": query,
+        "engine": engine,
+        "matchCount": files.len(),
+        "files": files,
+    })
+    .to_string();
+
+    Ok(ToolOutcome {
+        ui_result: format!("{} files", files.len()),
+        content_for_model: model_content,
+    })
+}
+
+/// Detect commands that write or execute throwaway probe scripts in `/tmp` or `$TMPDIR`.
+pub fn detect_throwaway_tmp_probe(command: &str) -> Option<&'static str> {
+    let lower = command.to_ascii_lowercase();
+    let mentions_tmp =
+        lower.contains("/tmp/") || lower.contains("$tmpdir/") || lower.contains("${tmpdir}/");
+    if !mentions_tmp {
+        return None;
+    }
+    let has_script_ext = [".js", ".mjs", ".cjs", ".ts", ".py", ".sh", ".rb"]
+        .iter()
+        .any(|ext| lower.contains(ext));
+    if !has_script_ext {
+        return None;
+    }
+    Some(
+        "Creating throwaway probe scripts in /tmp is disabled in structured workspace mode. Use find_files, list_dir, search_code, read_file, or query_graph to inspect the codebase directly, and edit_file/write_file to modify files.",
+    )
 }
 
 fn search_code_with_ripgrep(

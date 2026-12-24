@@ -308,9 +308,14 @@ pub async fn agent_chat(
             strict_folder && has_workspace,
         );
         if web_search {
-            system_prompt.push_str(
-                "\n\nInternet access is enabled for this turn. You may call `web_search` to look up current information and `fetch_url` to read specific web pages, and cite the source URLs in your answer.",
-            );
+            let today = agent::web::current_utc_date();
+            system_prompt.push_str(&format!(
+                "\n\nCurrent date: {today}. Internet access is enabled for this turn (`web_search`, `fetch_url`). \
+                 Proactively search the web whenever the user asks about current events, recent releases, prices, \
+                 people, live facts, or anything that may have changed after your training cutoff. Include the \
+                 current year when searching for recent topics, read primary sources with `fetch_url` when snippets \
+                 are brief, and cite source URLs as `[Title](URL)`."
+            ));
         }
         Some(agent::ChatModeContext {
             system_prompt,
@@ -344,6 +349,7 @@ pub async fn agent_chat(
             request_id,
             &inner_session_id,
             chat_mode_ctx,
+            web_search,
             inner_local_model_options,
         )
         .await

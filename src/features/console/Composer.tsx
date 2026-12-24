@@ -73,6 +73,9 @@ type ComposerProps = {
   onAddAttachments: (files: FileList | File[]) => void;
   onPickFiles: () => void;
   onRemoveAttachment: (id: string) => void;
+  queuedMessages?: string[];
+  onRemoveQueuedMessage?: (index: number) => void;
+  onSendQueuedNow?: () => void;
   onChange: (value: string) => void;
   onSubmit: (text: string) => void;
   onStop: () => void;
@@ -143,6 +146,9 @@ const Composer = memo(function Composer({
   onAddAttachments,
   onPickFiles,
   onRemoveAttachment,
+  queuedMessages = [],
+  onRemoveQueuedMessage,
+  onSendQueuedNow,
   onChange,
   onSubmit,
   onStop,
@@ -313,11 +319,15 @@ const Composer = memo(function Composer({
   }
 
   function submit() {
-    if (disabled || isStreaming) return;
+    if (disabled) return;
     const text = composedText();
-    // An attachment on its own is enough to send, with no words typed.
-    if (!text.trim() && attachments.length === 0) return;
+    // When already streaming, allow queuing text follow-ups; otherwise an
+    // attachment on its own is enough to send.
+    if (!text.trim() && (isStreaming || attachments.length === 0)) return;
     onSubmit(text);
+    if (isStreaming) {
+      setSelectedSkillNames([]);
+    }
   }
 
   // A turn starting is the signal that the message was accepted. The paths
@@ -521,6 +531,84 @@ const Composer = memo(function Composer({
           </div>
         )}
 
+        {queuedMessages.length > 0 && (
+          <div
+            style={{
+              display: "flex",
+              flexDirection: "column",
+              gap: 4,
+              padding: "6px 10px",
+              borderBottom: "1px solid var(--border-subtle, rgba(255,255,255,0.08))",
+              fontSize: 11,
+            }}
+          >
+            <div
+              style={{
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 8,
+              }}
+            >
+              <span style={{ color: "var(--text-2)", fontWeight: 500 }}>
+                Queued ({queuedMessages.length}) —{" "}
+                {isStreaming
+                  ? "sends one by one as each reply finishes"
+                  : "saved in queue"}
+              </span>
+              {!isStreaming && onSendQueuedNow && (
+                <button
+                  type="button"
+                  className="secondary-button"
+                  onClick={onSendQueuedNow}
+                  style={{ padding: "2px 8px", fontSize: 11 }}
+                  title="Send next queued message now"
+                >
+                  Send next
+                </button>
+              )}
+            </div>
+            {queuedMessages.map((msg, idx) => (
+              <div
+                key={`${idx}-${msg.slice(0, 24)}`}
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 8,
+                  padding: "3px 7px",
+                  borderRadius: 6,
+                  background: "var(--surface-2, rgba(255,255,255,0.04))",
+                }}
+              >
+                <span
+                  style={{
+                    overflow: "hidden",
+                    textOverflow: "ellipsis",
+                    whiteSpace: "nowrap",
+                    flex: 1,
+                    color: "var(--text-1)",
+                  }}
+                  title={msg}
+                >
+                  {idx + 1}. {msg}
+                </span>
+                {onRemoveQueuedMessage && (
+                  <button
+                    type="button"
+                    className="composer-attachment-remove"
+                    onClick={() => onRemoveQueuedMessage(idx)}
+                    aria-label="Remove queued message"
+                    title="Remove from queue"
+                  >
+                    <X size={11} />
+                  </button>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
+
         <textarea
           ref={textareaRef}
           rows={1}
@@ -678,7 +766,7 @@ const Composer = memo(function Composer({
               </>
             )}
 
-            {mode === "chat" && onToggleWebSearch && (
+            {onToggleWebSearch && (
               <button
                 type="button"
                 className={`composer-mode-btn ${webSearch ? "is-active" : ""}`}
@@ -736,7 +824,19 @@ const Composer = memo(function Composer({
             />
           </div>
 
-          <div className="composer-submit-group">
+          <div className="composer-submit-group" style={{ display: "flex", alignItems: "center", gap: 6 }}>
+            {isStreaming && (value.trim() || selectedSkills.length > 0) && (
+              <button
+                type="button"
+                className="composer-send-btn"
+                disabled={disabled}
+                onClick={submit}
+                title="Queue message (Enter)"
+                aria-label="Queue message"
+              >
+                <ArrowUp size={15} />
+              </button>
+            )}
             {isStreaming ? (
               <button
                 type="button"

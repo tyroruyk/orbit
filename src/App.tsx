@@ -764,11 +764,24 @@ export default function App() {
         }
         if (event.payload.type === "drop") {
           setIsDraggingFolder(false);
-          const droppedPath = event.payload.paths[0];
-          if (!droppedPath) return;
-          void openWorkspacePath(droppedPath).catch(() => {
-            // Ignore non-folder drops (e.g. files or images).
-          });
+          const droppedPaths = event.payload.paths;
+          if (!droppedPaths || droppedPaths.length === 0) return;
+          if (droppedPaths.length === 1) {
+            void openWorkspacePath(droppedPaths[0]).catch(() => {
+              // Not a folder — attach as a chat file instead.
+              window.dispatchEvent(
+                new CustomEvent("orbit:attach-dropped-files", {
+                  detail: droppedPaths,
+                })
+              );
+            });
+          } else {
+            window.dispatchEvent(
+              new CustomEvent("orbit:attach-dropped-files", {
+                detail: droppedPaths,
+              })
+            );
+          }
         }
       })
       .then((fn) => {

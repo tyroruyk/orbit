@@ -1,7 +1,15 @@
 import { useCallback, useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
-import { PackagePlus, Plug, Plus, RefreshCw, Trash2 } from "lucide-react";
+import {
+  ChevronDown,
+  ChevronRight,
+  PackagePlus,
+  Plug,
+  Plus,
+  RefreshCw,
+  Trash2,
+} from "lucide-react";
 import {
   parseArgsString,
   parseKeyValueLines,
@@ -22,6 +30,7 @@ export default function McpSection({ workspacePath }: McpSectionProps) {
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
+  const [serversExpanded, setServersExpanded] = useState(false);
   const [showAdd, setShowAdd] = useState(false);
   const [scope, setScope] = useState<McpScope>("global");
   const [transport, setTransport] = useState<McpTransport>("stdio");
@@ -360,8 +369,29 @@ export default function McpSection({ workspacePath }: McpSectionProps) {
       )}
 
       {servers.length > 0 && (
-        <div style={{ display: "flex", flexDirection: "column", gap: 8, marginTop: 10 }}>
-          {servers.map((server) => (
+        <div style={{ marginTop: 10 }}>
+          <button
+            type="button"
+            className="secondary-button"
+            onClick={() => setServersExpanded((v) => !v)}
+            aria-expanded={serversExpanded}
+            style={{
+              display: "inline-flex",
+              alignItems: "center",
+              gap: 6,
+              fontSize: 12,
+              padding: "4px 10px",
+            }}
+          >
+            {serversExpanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+            <span>
+              {serversExpanded ? "Hide" : "Show"} added servers ({servers.length})
+            </span>
+          </button>
+
+          {serversExpanded && (
+            <div style={{ display: "flex", flexDirection: "column", gap: 8, marginTop: 8 }}>
+              {servers.map((server) => (
             <div key={server.key} className="settings-row">
               <div className="settings-row-label">
                 <strong style={{ display: "flex", alignItems: "center", gap: 8 }}>
@@ -423,7 +453,9 @@ export default function McpSection({ workspacePath }: McpSectionProps) {
                 )}
               </div>
             </div>
-          ))}
+              ))}
+            </div>
+          )}
         </div>
       )}
     </section>

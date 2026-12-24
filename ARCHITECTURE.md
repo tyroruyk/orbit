@@ -47,7 +47,7 @@ flowchart LR
     Harness --> Meter["TurnMeter + Freehand CLI Env Probe + manage_context"]
     Harness --> Playbook["Harness² (Validator + Reflector + Playbook)"]
     Harness --> Evolve["AlphaEvolve Core (evolve.rs + auto eval)"]
-    Harness --> Policy["Auto Think (thinking.rs) + Profile Router (resolve_for_model)"]
+    Harness --> Policy["Auto Think (thinking.rs) + Profile Router (resolve_auto) + Orientation (orientation.rs)"]
     Harness -->|shared SqlitePool| DB[("orbit.db")]
     Harness -->|Workspace-confined tools| FS["User-selected workspace & folders"]
     Harness -->|HTTP over loopback| Ollama["Ollama at 127.0.0.1:11434"]
@@ -145,7 +145,9 @@ src-tauri/
     playbook.rs                 Evolving workspace playbook
     context.rs                  Self-managed context (pins, compaction)
     autocompact.rs              Harness-side compaction: policy, storage, pairing-safe split
-    thinking.rs                 Thinking policy: classifier and per-turn level decision
+    thinking.rs                 Thinking policy: classifier, complex-task detection, and per-turn level decision
+    orientation.rs              Zero-LLM Turn-1 workspace mental map (stack, depth-2 layout, routes/entrypoints)
+    web.rs                      Zero-config web search (DDG HTML/Lite, recency, domains, parallel excerpts) & Markdown URL reader
     meter.rs                    Turn resource meter
     probe.rs                    Propose–probe–compose subagent probes
     subagents.rs                Subagent definitions and frontmatter parsing
@@ -535,7 +537,8 @@ canonicalized and checked for containment instead.
 
 | Family | Tools |
 |---|---|
-| Filesystem | `read_file`, `list_dir`, `search_code` |
+| Filesystem | `read_file`, `list_dir`, `find_files`, `search_code` |
+| Web | `web_search`, `fetch_url` (`src-tauri/src/agent/web.rs`) |
 | Document search | `search_workspace` |
 | Graph-backed | `find_symbol`, `get_callers`, `get_callees`, `explain_symbol`, `query_graph`, `find_path` |
 | Shell | `run_command` |
@@ -961,19 +964,31 @@ self-improvement (inspired by Google Research's Harness²):
   round emits `AgentEvent::MeterUpdate` to the UI bar aligned above the composer
   and appends a compact `[METER]` tag (with `HIGH_CONTEXT` / `LOW_ROUNDS` /
   `LOW_BUDGET` warnings) to the last tool result so the model can self-regulate.
+- **Zero-LLM Turn-1 Orientation (`src-tauri/src/agent/orientation.rs`).**
+  Before the first tool round of any workspace-attached turn,
+  `build_workspace_snapshot` builds a compact (~1 KB) mental map: detected
+  stack and routing conventions (Next.js App/Pages Router, SvelteKit, Nuxt,
+  Astro, Vite, Tauri, Cargo, Python, Go), package manager & scripts, a depth-2
+  directory layout, and up to 30 key routes/entrypoints. Paired with the
+  `find_files` (`Cmd+P`-style fuzzy/glob path search) tool, agents orient by
+  convention instead of blindly reading files or writing `/tmp` probe scripts.
 - **Harness Profiles (`HarnessProfile` in `src-tauri/src/agent/mod.rs`).**
   Selectable per turn (`Auto`, `Hybrid`, `FreeHand`, `Guided`):
-  - `Auto` resolves to `Guided` for local Ollama models and `Hybrid` for
-    external OpenAI-compatible models.
-  - `FreeHand` uses a lean prompt and restricts tools to `run_command` and
-    `manage_context`.
-  - `Hybrid` pairs the lean prompt with dedicated file/search tools
-    (`read_file`, `edit_file`, `write_file`, `list_dir`, `search_code`,
-    `search_workspace`), ORBIT's deterministic Code Knowledge Graph tools
-    (`find_symbol`, `query_graph`, `explain_symbol`, `get_callers`,
-    `get_callees`, `find_path`), `run_command`, `delegate`, and
-    `probe_approaches` — preserving diff-first editing and undo for external
-    models.
+  - `Auto` (`resolve_auto`) routes dynamically in three tiers: `Guided` for
+    local Ollama models, `Hybrid` for everyday/routine edits on external and
+    Colibri models, and `FreeHand` only for complex, large-scope engineering
+    tasks (`thinking::is_complex_big_task`) running on a detected frontier
+    model (`is_frontier_model`, combining version-agnostic family matching with
+    live `/v1/models` reasoning & context-window metadata).
+  - `FreeHand` uses a lean prompt and restricts tools to `run_command`,
+    `manage_context`, `read_skill`, and todos.
+  - `Hybrid` pairs the lean prompt with dedicated IDE-style file/search tools
+    (`read_file`, `edit_file`, `write_file`, `generate_document`, `list_dir`,
+    `find_files`, `search_code`), ORBIT's deterministic Code Knowledge Graph
+    tools (`find_symbol`, `query_graph`, `explain_symbol`, `get_callers`,
+    `get_callees`, `find_path`), `run_command`, `delegate`, and todos —
+    preserving diff-first editing, undo, and a soft guardrail rejecting
+    throwaway `/tmp` probe scripts in structured modes (`Guided`/`Hybrid`).
 - **Self-Managed Context (`src-tauri/src/agent/context.rs`).** The
   `manage_context` tool mutates the live `conversation` buffer directly inside
   `run_loop_inner` (`drop_tool_output`, `compact_history`, `pin_note`,

@@ -6,6 +6,21 @@ All notable changes and features in **ORBIT** are documented in this file.
 
 ---
 
+## v0.4.1
+
+### Highlights
+- **Human-Like Codebase Orientation (`orientation.rs`)**: Added a zero-LLM Turn-1 **Workspace Mental Map** injected into the system prompt before the first tool call — detecting stack & routing conventions (Next.js App/Pages Router, SvelteKit, Nuxt, Astro, Vite, Tauri, Cargo, Python, Go), package manager & scripts, a compact depth-2 layout, and key routes/entrypoints.
+- **`Cmd+P`-Style File Finder & `/tmp` Probe Guardrail (`tools.rs`)**: Added `find_files` (with aliases `glob`, `file_search`, `find_file`) using `rg --files` with a pure-Rust fallback and IDE-style ranking that prioritizes route folders (`app/<route>/page.tsx`), plus a soft guardrail in structured modes (`Guided`/`Hybrid`) that blocks throwaway `/tmp` probe scripts and redirects to structured file/graph tools.
+- **Future-Proof Frontier Auto-Detection & 3-Tier `Auto` Profile Routing (`mod.rs`, `thinking.rs`, `openai.rs`)**: Upgraded `HarnessProfile::Auto` (`resolve_auto`) so local Ollama models use `Guided`, everyday page/feature edits use `Hybrid` (with the full IDE + Code Graph toolset), and `FreeHand` activates automatically only for complex, large-scope tasks (`is_complex_big_task`) on detected frontier models (`is_frontier_model`, combining version-agnostic family matching with live `/v1/models` reasoning & context-window metadata).
+- **Inline Commit Message Generator (`VersionPanel.tsx`)**: Added a compact `Sparkles` button tucked inside the right edge of the commit message input to generate conventional commit messages from staged (or working tree) changes.
+- **External Provider Refresh Controls (`ExternalApiSettings.tsx`)**: Added an aligned **Refresh all** button in the provider header bar and per-provider model refresh buttons in each provider row.
+- **Per-Session Message Queue & Concurrent Sessions (`HarnessConsole.tsx`, `Composer.tsx`)**: Queue follow-up messages while a session is still generating (with a live queue list and one-click removal above the composer, auto-sending once the current reply finishes), and send messages freely on other sessions with isolated per-session streaming buffers so concurrent sessions never interrupt or leak into each other.
+- **Code Mode Web Search (Default On) (`Composer.tsx`, `HarnessConsole.tsx`, `tools.rs`, `mod.rs`)**: Added the Web toggle (`web_search` + `fetch_url`) to Code mode, enabled by default in Code mode and independent of Chat mode's toggle.
+- **Upgraded Web Search & Markdown URL Reader (`web.rs`, `mod.rs`, `commands.rs`)**: Replaced the single DuckDuckGo scraper with a shared connection-pooled client, redirect-safe SSRF validation, DuckDuckGo HTML → Lite fallback, `recency` (`day | week | month | year`) and `domains` (`site:`) filters, parallel top-2 excerpt pre-fetching (`include_excerpts`), live UTC date injection (`YYYY-MM-DD`), and structure-preserving HTML-to-Markdown extraction (headings, lists, fenced `<pre><code>` blocks, JSON pretty-printing, and `offset` pagination). Fixed Chat mode so both `web_search` and `fetch_url` stay enabled whenever the Web toggle is ON.
+- **Settings & Chat UX Polish (`McpSection.tsx`, `HarnessConsole.tsx`, `mod.rs`)**: Collapsed the added MCP servers list by default behind a `Show/Hide added servers` toggle, fixed auto-scrolling to the bottom of the transcript on Enter when scrolled up, and tightened Chat-mode MCP tool matching to stop unrelated MCP servers from firing on casual chat messages.
+
+---
+
 ## v0.4.0
 
 ### Highlights

@@ -11,6 +11,7 @@ import {
   Plus,
   RefreshCw,
   RotateCcw,
+  Sparkles,
   X,
 } from "lucide-react";
 
@@ -154,9 +155,51 @@ export default function VersionPanel({
     }
   }
 
+  function handleGenerateCommitMessage() {
+    if (!status) return;
+    const pool =
+      status.staged.length > 0
+        ? status.staged
+        : [...status.unstaged, ...status.untracked];
+    if (pool.length === 0) return;
+
+    const baseName = (p: string) => p.split("/").pop() || p;
+    const allAdded = pool.every((f) => f.status === "A" || f.status === "?");
+    const allDeleted = pool.every((f) => f.status === "D");
+    const prefix = allAdded ? "feat" : allDeleted ? "chore" : "chore";
+
+    let generated: string;
+    if (pool.length === 1) {
+      const f = pool[0];
+      const name = baseName(f.path);
+      if (f.status === "A" || f.status === "?") {
+        generated = `feat: add ${name}`;
+      } else if (f.status === "D") {
+        generated = `chore: remove ${name}`;
+      } else {
+        generated = `chore: update ${name}`;
+      }
+    } else if (pool.length <= 3) {
+      const names = pool.map((f) => baseName(f.path)).join(", ");
+      const verb = allAdded ? "add" : allDeleted ? "remove" : "update";
+      generated = `${prefix}: ${verb} ${names}`;
+    } else {
+      const firstTwo = pool
+        .slice(0, 2)
+        .map((f) => baseName(f.path))
+        .join(", ");
+      const verb = allAdded ? "add" : allDeleted ? "remove" : "update";
+      generated = `${prefix}: ${verb} ${firstTwo} and ${pool.length - 2} more`;
+    }
+
+    setCommitMsg(generated);
+    setNotice("Generated commit message.");
+  }
+
   const workingChangesCount =
     (status?.unstaged.length ?? 0) + (status?.untracked.length ?? 0);
   const stagedCount = status?.staged.length ?? 0;
+  const totalChangesCount = stagedCount + workingChangesCount;
 
   return (
     <div
@@ -454,35 +497,71 @@ export default function VersionPanel({
 
             {/* Commit box */}
             <div style={{ display: "flex", gap: 6 }}>
-              <input
-                type="text"
-                className="skills-input"
-                style={{ flex: 1, fontSize: 12, padding: "5px 8px" }}
-                placeholder="Commit message…"
-                value={commitMsg}
-                onChange={(e) => setCommitMsg(e.target.value)}
-                onKeyDown={(e) => {
-                  if (
-                    e.key === "Enter" &&
-                    commitMsg.trim() &&
-                    stagedCount > 0 &&
-                    busy === null
-                  ) {
-                    void runAction(
-                      "commit",
-                      async () => {
-                        await invoke("git_commit", {
-                          workspace,
-                          message: commitMsg,
-                        });
-                        setCommitMsg("");
-                        setDiffPreview(null);
-                      },
-                      "Committed staged changes."
-                    );
+              <div style={{ position: "relative", flex: 1, minWidth: 0 }}>
+                <input
+                  type="text"
+                  className="skills-input"
+                  style={{ width: "100%", fontSize: 12, padding: "5px 28px 5px 8px" }}
+                  placeholder="Commit message…"
+                  value={commitMsg}
+                  onChange={(e) => setCommitMsg(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (
+                      e.key === "Enter" &&
+                      commitMsg.trim() &&
+                      stagedCount > 0 &&
+                      busy === null
+                    ) {
+                      void runAction(
+                        "commit",
+                        async () => {
+                          await invoke("git_commit", {
+                            workspace,
+                            message: commitMsg,
+                          });
+                          setCommitMsg("");
+                          setDiffPreview(null);
+                        },
+                        "Committed staged changes."
+                      );
+                    }
+                  }}
+                />
+                <button
+                  type="button"
+                  disabled={busy !== null || totalChangesCount === 0}
+                  title={
+                    totalChangesCount === 0
+                      ? "No changes to summarize"
+                      : "Generate commit message"
                   }
-                }}
-              />
+                  aria-label="Generate commit message"
+                  onClick={handleGenerateCommitMessage}
+                  style={{
+                    position: "absolute",
+                    right: 4,
+                    top: "50%",
+                    transform: "translateY(-50%)",
+                    display: "inline-flex",
+                    alignItems: "center",
+                    justifyContent: "center",
+                    width: 20,
+                    height: 20,
+                    padding: 0,
+                    border: "none",
+                    borderRadius: 4,
+                    background: "transparent",
+                    color: "inherit",
+                    opacity: busy !== null || totalChangesCount === 0 ? 0.3 : 0.7,
+                    cursor:
+                      busy !== null || totalChangesCount === 0
+                        ? "not-allowed"
+                        : "pointer",
+                  }}
+                >
+                  <Sparkles size={12} />
+                </button>
+              </div>
               <button
                 type="button"
                 className="primary-button"

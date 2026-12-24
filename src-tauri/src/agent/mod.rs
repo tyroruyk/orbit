@@ -19,6 +19,7 @@ pub mod harness2;
 pub mod mcp;
 pub mod memory;
 pub mod meter;
+pub mod orientation;
 pub mod permissions;
 pub mod playbook;
 pub mod probe;
@@ -28,6 +29,7 @@ pub mod skills;
 pub mod subagents;
 pub mod thinking;
 pub mod tools;
+pub mod web;
 pub mod workspace;
 
 use std::path::PathBuf;
@@ -73,8 +75,7 @@ impl HarnessProfile {
     /// Resolve `Auto` into a concrete profile based on the active provider.
     ///
     /// Small local Ollama models default to `Guided`; large MoE models on
-    /// `colibri` and frontier cloud APIs default to `Hybrid` (lean prompt +
-    /// Code Graph) to keep prefill fast.
+    /// `colibri` and cloud APIs default to `Hybrid` (lean prompt + Code Graph).
     pub fn resolve(self, provider_id: &str) -> Self {
         match self {
             Self::Auto => {
@@ -88,29 +89,29 @@ impl HarnessProfile {
         }
     }
 
-    /// Resolve `Auto` using both provider and model name so frontier models
-    /// automatically use `FreeHand` (minimal ~0.4k schema overhead), while
-    /// small local Ollama models keep `Guided` guardrails.
+    /// Resolve `Auto` for a model on a routine task (`Guided` for Ollama, `Hybrid` otherwise).
     pub fn resolve_for_model(self, provider_id: &str, model_name: &str) -> Self {
+        self.resolve_auto(provider_id, model_name, None, false)
+    }
+
+    /// Resolve `Auto` dynamically from provider, frontier model detection, and task complexity:
+    /// - Local `ollama` -> `Guided`
+    /// - Routine / single-feature / page tasks -> `Hybrid` (IDE tools + `find_files` + Code Graph)
+    /// - Complex & big engineering tasks on a **frontier model** -> `FreeHand` (minimal schema + full CLI autonomy)
+    pub fn resolve_auto(
+        self,
+        provider_id: &str,
+        model_name: &str,
+        capabilities: Option<ModelCapabilities>,
+        is_complex_task: bool,
+    ) -> Self {
         match self {
             Self::Auto => {
                 if provider_id == "ollama" {
-                    return Self::Guided;
-                }
-                let lower = model_name.to_ascii_lowercase();
-                let is_frontier = [
-                    "opus",
-                    "gpt-5",
-                    "gpt-6",
-                    "o3",
-                    "o4",
-                    "gemini-2.5-pro",
-                    "gemini-3",
-                    "deepseek-r1",
-                ]
-                .iter()
-                .any(|kw| lower.contains(kw));
-                if is_frontier {
+                    Self::Guided
+                } else if is_complex_task
+                    && is_frontier_model(provider_id, model_name, capabilities)
+                {
                     Self::FreeHand
                 } else {
                     Self::Hybrid
@@ -137,12 +138,21 @@ impl HarnessProfile {
                 "write_file",
                 "generate_document",
                 "list_dir",
+                "find_files",
                 "search_code",
                 "run_command",
                 "manage_context",
                 "read_skill",
                 "find_symbol",
+                "get_callers",
+                "get_callees",
+                "explain_symbol",
+                "query_graph",
+                "find_path",
                 "delegate",
+                "todo_list",
+                "todo_add",
+                "todo_update",
             ]),
             Self::Auto | Self::Guided => None,
         };
@@ -182,6 +192,220 @@ pub enum CommandMode {
     /// The rules are consulted for every tool call, not just shell commands,
     /// so this mode is also the one that governs file writes.
     Rules,
+}
+
+/// Parse `(major, minor)` version numbers immediately following `prefix` in `text`.
+///
+/// Accepts both dot (`gpt-5.4`, `gemini-3.1`) and hyphen (`claude-sonnet-4-6`)
+/// separators so future generations (`gpt-6`, `claude-opus-5`, `gemini-4-pro`,
+/// `grok-5`, `deepseek-v4`) match automatically without hardcoded version lists.
+fn parse_version_after(text: &str, prefix: &str) -> Option<(u32, u32)> {
+    let idx = text.find(prefix)?;
+    let rest = &text[idx + prefix.len()..];
+    let major_str: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if major_str.is_empty() {
+        return None;
+    }
+    let major: u32 = major_str.parse().ok()?;
+    let after_major = &rest[major_str.len()..];
+    let minor = if let Some(after_sep) = after_major
+        .strip_prefix('.')
+        .or_else(|| after_major.strip_prefix('-'))
+    {
+        let minor_digits: String = after_sep
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        // Avoid treating 8-digit release dates (e.g. `-20250514`) as a minor version.
+        if !minor_digits.is_empty() && minor_digits.len() <= 2 {
+            minor_digits.parse().unwrap_or(0)
+        } else {
+            0
+        }
+    } else {
+        0
+    };
+    Some((major, minor))
+}
+
+/// Future-proof frontier coding model detector combining family+generation
+/// parsing with live `/v1/models` capability metadata.
+///
+/// Automatically recognizes upgraded generations (`gpt-5.x`/`6`+, `o3`/`o4`/`o5`+,
+/// `claude-opus-4`+, `claude-sonnet-4.5`/`5`+, `gemini-2.5`/`3`/`4-pro`, `grok-3`/`4`/`5`+,
+/// `deepseek-r1`/`r2`+ & `deepseek-v3.2`/`v4`+, `qwen3`/`4-max`/`235b`+, `kimi-k2`/`k3`+,
+/// `glm-5`+) as well as brand-new unknown frontier models reporting reasoning +
+/// `>= 200k` context window, while excluding lightweight (`mini`, `nano`, `lite`,
+/// `flash`, `haiku`, `<= 35B`) tiers and local runtimes (`ollama`, `colibri`).
+pub fn is_frontier_model(
+    provider_id: &str,
+    model_name: &str,
+    capabilities: Option<ModelCapabilities>,
+) -> bool {
+    let provider = provider_id.trim();
+    if provider.is_empty()
+        || provider == "ollama"
+        || provider == crate::colibri::COLIBRI_PROVIDER_ID
+    {
+        return false;
+    }
+
+    let lower = model_name.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    let bare = lower.rsplit('/').next().unwrap_or(&lower);
+
+    let tokens: Vec<&str> = bare
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    // 1. Exclude lightweight, fast-flash, free, and small-parameter (<= 35B) models:
+    //    they perform much more reliably with `Hybrid` structured file/graph tools.
+    if tokens.iter().any(|t| {
+        matches!(
+            *t,
+            "mini"
+                | "nano"
+                | "micro"
+                | "lite"
+                | "flash"
+                | "haiku"
+                | "instant"
+                | "small"
+                | "tiny"
+                | "free"
+                | "distill"
+        )
+    }) {
+        return false;
+    }
+
+    let mut has_ultra_large_param_tag = false;
+    for tok in &tokens {
+        if let Some(num_str) = tok.strip_suffix('b')
+            && !num_str.is_empty()
+            && num_str.chars().all(|c| c.is_ascii_digit())
+            && let Ok(billions) = num_str.parse::<u32>()
+        {
+            if billions <= 35 {
+                return false;
+            }
+            if billions >= 200 {
+                has_ultra_large_param_tag = true;
+            }
+        }
+        if let Some(num_str) = tok.strip_suffix('t')
+            && !num_str.is_empty()
+            && num_str.chars().all(|c| c.is_ascii_digit())
+            && num_str.parse::<u32>().is_ok_and(|trillions| trillions >= 1)
+        {
+            has_ultra_large_param_tag = true;
+        }
+    }
+
+    if has_ultra_large_param_tag {
+        return true;
+    }
+
+    // 2. Anthropic Claude: Opus (4+ or unversioned alias), Sonnet (4.5+ / 5+), or Claude 5+
+    if bare.contains("claude") {
+        if tokens.contains(&"opus") {
+            let ver =
+                parse_version_after(bare, "opus-").or_else(|| parse_version_after(bare, "claude-"));
+            return ver.is_none_or(|v| v >= (4, 0));
+        }
+        if tokens.contains(&"sonnet") {
+            let ver = parse_version_after(bare, "sonnet-")
+                .or_else(|| parse_version_after(bare, "claude-"));
+            return ver.is_some_and(|v| v >= (4, 5));
+        }
+        if let Some(ver) = parse_version_after(bare, "claude-") {
+            return ver >= (5, 0);
+        }
+    }
+
+    // 3. OpenAI: GPT-5+, Codex, and o3/o4/o5+ reasoning series
+    if tokens.contains(&"codex") {
+        return true;
+    }
+    if let Some(ver) = parse_version_after(bare, "gpt-")
+        && ver >= (5, 0)
+    {
+        return true;
+    }
+    if tokens.iter().any(|t| {
+        t.strip_prefix('o')
+            .filter(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()))
+            .and_then(|rest| rest.parse::<u32>().ok())
+            .is_some_and(|generation| generation >= 3)
+    }) {
+        return true;
+    }
+
+    // 4. Google Gemini: 2.5+ Pro / Ultra (Flash excluded above)
+    if bare.contains("gemini")
+        && (tokens.contains(&"pro") || tokens.contains(&"ultra"))
+        && parse_version_after(bare, "gemini-").is_none_or(|v| v >= (2, 5))
+    {
+        return true;
+    }
+
+    // 5. DeepSeek: R1/R2+ reasoners and V3.2 / V4+ flagships
+    if bare.contains("deepseek") {
+        if tokens.contains(&"reasoner") {
+            return true;
+        }
+        if parse_version_after(bare, "deepseek-r").is_some_and(|v| v >= (1, 0)) {
+            return true;
+        }
+        if parse_version_after(bare, "deepseek-v")
+            .or_else(|| parse_version_after(bare, "deepseek-"))
+            .is_some_and(|v| v >= (3, 2))
+        {
+            return true;
+        }
+    }
+
+    // 6. xAI Grok: Grok 3 / 4 / 5+
+    if parse_version_after(bare, "grok-").is_some_and(|v| v >= (3, 0)) {
+        return true;
+    }
+
+    // 7. Moonshot Kimi (k2+), Alibaba Qwen (3+ Max/Plus/Coder/QwQ), Zhipu GLM (4.7+/5+), Mistral Large
+    if parse_version_after(bare, "kimi-k").is_some_and(|v| v >= (2, 0)) {
+        return true;
+    }
+    if tokens.contains(&"qwq") {
+        return true;
+    }
+    if bare.contains("qwen")
+        && (tokens.contains(&"max") || tokens.contains(&"plus") || tokens.contains(&"coder"))
+        && parse_version_after(bare, "qwen")
+            .or_else(|| parse_version_after(bare, "qwen-"))
+            .is_none_or(|v| v >= (3, 0))
+    {
+        return true;
+    }
+    if parse_version_after(bare, "glm-").is_some_and(|v| v >= (4, 7)) {
+        return true;
+    }
+    if bare.contains("mistral-large") {
+        return true;
+    }
+
+    // 8. Zero-day capability auto-detection for brand-new frontier models from any lab:
+    //    if `/v1/models` reports native reasoning + >= 200k context window (and not a
+    //    lightweight tier), treat it as frontier-capable automatically.
+    if let Some(caps) = capabilities
+        && caps.supports_thinking
+        && caps.context_window.is_some_and(|ctx| ctx >= 200_000)
+    {
+        return true;
+    }
+
+    false
 }
 
 /// Trace of a single tool invocation executed during an agent turn.
@@ -658,23 +882,29 @@ pub fn build_system_prompt_for_profile(
             "You are ORBIT's Coding Agent running locally inside the user's workspace.\n\
              You have `run_command` to inspect, edit, build, and test code, and `manage_context` \
              to prune bulky outputs, compact history, or pin notes when `[METER]` shows high context.\n\n\
-             Work autonomously: choose your own commands and workflow, verify changes directly, \
-             and cite exact file paths and line numbers. Respect user command approvals/rejections \
-             and stay within the workspace.",
+             Work autonomously: orient from the Workspace mental map below, prefer fast native CLI \
+             tools (`rg`, `fd`, `git`) directly in the workspace over throwaway `/tmp` probe scripts, \
+             verify changes directly, and cite exact file paths and line numbers. Respect user \
+             command approvals/rejections and stay within the workspace.",
         ),
         HarnessProfile::Hybrid => String::from(
             "You are ORBIT's Coding Agent running locally inside the user's workspace.\n\
-             You have dedicated file tools (`read_file`, `edit_file`, `write_file`, `generate_document`, \
-             `list_dir`, `search_code`), deterministic Code Knowledge Graph tools (`find_symbol`, `query_graph`, \
-             `explain_symbol`, `get_callers`, `get_callees`, `find_path`), `run_command` for builds, \
-             tests, and git, and `manage_context` to control your context window when `[METER]` \
-             shows high usage.\n\n\
-             Work autonomously and efficiently:\n\
-             - Prefer `read_file` (supports code, text, images, PDF, DOCX, PPTX, XLSX, RTF), `edit_file`, \
-             `write_file`, `generate_document` (creates native PDF, DOCX, PPTX, XLSX), and `search_code` \
-             over shell commands for inspecting and editing files (they are faster, safer, and preserve diff/undo history).\n\
-             - Batch independent read/search/graph tool calls in the same round — ORBIT executes \
-             read-only calls in parallel.\n\
+             You have dedicated IDE-style file tools (`read_file`, `edit_file`, `write_file`, \
+             `generate_document`, `list_dir`, `find_files`, `search_code`), deterministic Code \
+             Knowledge Graph tools (`find_symbol`, `query_graph`, `explain_symbol`, `get_callers`, \
+             `get_callees`, `find_path`), `run_command` for builds, tests, and git, and \
+             `manage_context` to control your context window when `[METER]` shows high usage.\n\n\
+             Navigate like a senior engineer:\n\
+             - Orient from the **Workspace mental map** below first. On file-routed frameworks \
+             (e.g., Next.js `app/<route>/page.tsx` or `pages/`, SvelteKit `src/routes/`), infer \
+             likely paths from the route or feature name before searching.\n\
+             - Use `find_files` (like Cmd+P) to jump by filename/route/glob, `search_code` for UI \
+             copy or string literals, and `find_symbol` / `explain_symbol` / `get_callers` for \
+             symbols and impact. Batch independent reads/searches in parallel.\n\
+             - Never write throwaway `.js`/`.ts`/`.py`/`.sh` probe scripts in `/tmp` or the repo \
+             just to search, parse, or edit files. Use `find_files`, `search_code`, `read_file`, \
+             and `edit_file` directly; reserve `run_command` for builds, tests, typecheck, lint, \
+             and git.\n\
              - Verify changes directly (tests/build), cite exact file paths and line numbers, and \
              respect user approvals/rejections.",
         ),
@@ -682,6 +912,7 @@ pub fn build_system_prompt_for_profile(
             "You are ORBIT's Coding Agent, running locally on the user's machine.\n\
              You are exploring and working in a real codebase.\n\n\
              You have read-only inspection tools (`read_file` also reads PDF, DOCX, PPTX, XLSX, RTF, and images), \
+             `find_files` (Cmd+P-style filename/route/glob search), `list_dir`, `search_code`, \
              `run_command` to execute shell commands inside \
              the workspace (for example to run tests, builds, linters, or git commands), \
              `write_file` / `edit_file` to change files, `generate_document` to create native PDF, DOCX, PPTX, or XLSX files, \
@@ -690,23 +921,23 @@ pub fn build_system_prompt_for_profile(
              commands and file changes either run automatically (autopilot) or wait for the user \
              to approve or reject them. When a file change needs approval, the user sees the diff \
              before anything is written.\n\n\
-             How to work:\n\
-             - Start with explain_symbol or query_graph to locate the relevant code, rather than \
-             reading many files blindly.\n\
-             - Use find_symbol to jump straight to a definition; use get_callers and get_callees to \
-             understand what a symbol affects.\n\
-             - Use read_file only when you need the actual text of a file, and cite paths and line \
-             numbers.\n\
-             - Use run_command when running a shell command helps answer the question, verify a \
-             build/test, or perform a requested CLI task. If the user rejects a command, respect \
-             their decision and do not retry the same command without asking.\n\
-             - Use edit_file for a change inside an existing file, and write_file for a new file or \
-             a whole-file rewrite. Read the file first so your old_string matches exactly and is \
-             unique.\n\
-             - If the user rejects a file change, respect their decision and do not retry the same \
-             change without asking.\n\
-             - Prefer the code knowledge graph over grepping: it already knows the definitions, \
-             imports, and call relationships in this project.\n\n\
+             How to work (navigate like a human developer):\n\
+             - Check the **Workspace mental map** below first to see the stack, folder layout, \
+             and key routes/entrypoints.\n\
+             - On file-routed frameworks (Next.js `app/<route>/page.tsx` or `pages/`, SvelteKit, \
+             Astro), guess the likely file path from the route/feature name and jump straight \
+             there with `find_files` or `read_file`.\n\
+             - Use `search_code` when you know a visible UI label, API path, or error string; use \
+             `find_symbol` / `explain_symbol` / `query_graph` when tracing a specific function, \
+             class, or call relationship; use `get_callers` and `get_callees` to check impact.\n\
+             - Never write throwaway `.js`/`.ts`/`.py`/`.sh` probe scripts in `/tmp` or the repo \
+             to inspect, search, or edit files. Use `find_files`, `list_dir`, `search_code`, \
+             `read_file`, and `edit_file` directly; reserve `run_command` for builds, tests, \
+             linters, and git.\n\
+             - Use `read_file` before `edit_file` so your `old_string` matches exactly and is \
+             unique, and use `write_file` for new files or whole-file rewrites.\n\
+             - If the user rejects a file change or command, respect their decision and do not \
+             retry the same action without asking.\n\n\
              Always ground your answer in this codebase. Cite file paths (and line numbers when you \
              have them) so the user can verify your claims. If the code does not answer the question, \
              say so plainly instead of guessing.",
@@ -864,6 +1095,7 @@ pub async fn run_agent_turn(
     request_id: u64,
     session_id: &str,
     chat_mode: Option<ChatModeContext>,
+    web_search: bool,
     local_model_options: Option<LocalModelOptions>,
 ) -> Result<AgentChatResponse, String> {
     let model = model.trim().to_string();
@@ -893,7 +1125,32 @@ pub async fn run_agent_turn(
         None => std::collections::HashSet::new(),
     };
     let loaded_skills = skills::load_skills(workspace_root_opt, &disabled_skills);
-    let resolved_profile = harness_profile.resolve_for_model(provider_id, &model);
+
+    let user_prompts: Vec<&str> = messages
+        .iter()
+        .filter(|m| m.role == "user")
+        .map(|m| m.content.as_str())
+        .collect();
+    let latest_prompt = user_prompts.last().copied().unwrap_or("");
+    let prior_prompts = if user_prompts.len() > 1 {
+        &user_prompts[..user_prompts.len() - 1]
+    } else {
+        &[]
+    };
+    let is_complex_task = enable_tools
+        && chat_mode.is_none()
+        && thinking::is_complex_big_task(latest_prompt, prior_prompts);
+    let preflight_caps = if harness_profile == HarnessProfile::Auto
+        && is_complex_task
+        && provider_id != "ollama"
+        && provider_id != crate::colibri::COLIBRI_PROVIDER_ID
+    {
+        Some(provider.capabilities(&model).await)
+    } else {
+        None
+    };
+    let resolved_profile =
+        harness_profile.resolve_auto(provider_id, &model, preflight_caps, is_complex_task);
 
     let system_prompt = if let Some(ref chat_ctx) = chat_mode {
         chat_ctx.system_prompt.clone()
@@ -905,7 +1162,24 @@ pub async fn run_agent_turn(
             project_memory,
             &agents,
         );
+        if has_attached_workspace {
+            let snapshot = orientation::build_workspace_snapshot(workspace.root());
+            let map = snapshot.format_for_prompt();
+            if !map.is_empty() {
+                p.push_str("\n\n");
+                p.push_str(&map);
+            }
+        }
         p.push_str(&skills::roster_prompt(&loaded_skills));
+        if web_search {
+            let today = web::current_utc_date();
+            p.push_str(&format!(
+                "\n\nCurrent date: {today}. Web access is enabled (`web_search`, `fetch_url`). \
+                 Before guessing unfamiliar or fast-moving framework APIs, breaking config changes, \
+                 latest package versions, or obscure errors, search official docs (`domains` or \
+                 `recency` filters) rather than relying on potentially outdated training memory."
+            ));
+        }
         let cli_env = freehand::probe_host_cli_env();
         p.push_str("\n\n");
         p.push_str(&cli_env.format_summary());
@@ -972,10 +1246,22 @@ pub async fn run_agent_turn(
 
     let (mut tool_definitions, mut allowed_chat_tools) = if let Some(ref chat_ctx) = chat_mode {
         if effective_enable_tools {
-            let defs = filter_chat_tools_for_query(
-                tools::chat_tool_definitions(chat_ctx.has_workspace, chat_ctx.web_search),
-                last_user_text,
-            );
+            let defs = if chat_ctx.web_search {
+                // When the user explicitly toggled Web ON, always keep both
+                // `web_search` and `fetch_url` available (so the model can
+                // search AND read the returned URLs in the next round).
+                filter_chat_tools_for_query(
+                    tools::chat_tool_definitions(chat_ctx.has_workspace, true),
+                    last_user_text,
+                    true,
+                )
+            } else {
+                filter_chat_tools_for_query(
+                    tools::chat_tool_definitions(chat_ctx.has_workspace, false),
+                    last_user_text,
+                    false,
+                )
+            };
             let allowed = defs
                 .iter()
                 .filter_map(|def| {
@@ -1045,6 +1331,9 @@ pub async fn run_agent_turn(
             }
             definitions.push(bash);
         }
+        if web_search {
+            definitions.extend(tools::web_tool_definitions());
+        }
         (definitions, None)
     } else {
         (Vec::new(), None)
@@ -1081,6 +1370,7 @@ pub async fn run_agent_turn(
         graph,
         model: &model,
         provider,
+        resolved_profile,
         thinking_policy,
         command_mode,
         permissions,
@@ -1557,6 +1847,7 @@ struct LoopContext<'a> {
     /// provider cannot change mid-turn — a subagent, which inherits this, would
     /// otherwise be talking to a different backend than its parent.
     provider: Arc<dyn Provider>,
+    resolved_profile: HarnessProfile,
     command_mode: CommandMode,
     permissions: &'a PermissionSet,
     agents: &'a [subagents::AgentDefinition],
@@ -2277,6 +2568,7 @@ fn is_parallel_safe_tool(name: &str) -> bool {
         tools::canonical_tool_name(name),
         "read_file"
             | "list_dir"
+            | "find_files"
             | "search_code"
             | "search_workspace"
             | "find_symbol"
@@ -2425,7 +2717,7 @@ fn tool_is_allowed(allowed_tools: Option<&[String]>, name: &str) -> bool {
     }
 }
 
-fn filter_chat_tools_for_query(tools: Vec<Value>, query: &str) -> Vec<Value> {
+fn filter_chat_tools_for_query(tools: Vec<Value>, query: &str, force_web: bool) -> Vec<Value> {
     tools
         .into_iter()
         .filter(|definition| {
@@ -2438,8 +2730,8 @@ fn filter_chat_tools_for_query(tools: Vec<Value>, query: &str) -> Vec<Value> {
                 "get_current_datetime" => query_mentions_datetime(query),
                 "todo_list" | "todo_add" | "todo_update" => query_mentions_planning(query),
                 "generate_document" => query_mentions_document_creation(query),
-                "web_search" => query_mentions_web_search(query),
-                "fetch_url" => query_mentions_url(query),
+                "web_search" => force_web || query_mentions_web_search(query),
+                "fetch_url" => force_web || query_mentions_url(query),
                 _ => true,
             }
         })
@@ -2564,29 +2856,43 @@ fn mcp_tool_matches_query(definition: &Value, query: &str) -> bool {
     let Some(function) = definition.get("function") else {
         return false;
     };
-    let tool_text = format!(
-        "{} {}",
-        function
-            .get("name")
-            .and_then(Value::as_str)
-            .unwrap_or_default(),
-        function
-            .get("description")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-    );
-    let tool_terms = meaningful_query_terms(&tool_text);
-    query_terms.iter().any(|term| tool_terms.contains(term))
+    let name = function
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let description = function
+        .get("description")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+
+    // Match if a specific (non-generic) term appears directly in the tool's name,
+    // or if at least 2 distinct specific terms appear in the tool's description.
+    let name_terms = meaningful_query_terms(name);
+    if query_terms.iter().any(|term| name_terms.contains(term)) {
+        return true;
+    }
+
+    let desc_terms = meaningful_query_terms(description);
+    let desc_hits = query_terms
+        .iter()
+        .filter(|term| desc_terms.contains(*term))
+        .count();
+    desc_hits >= 2
 }
 
 fn meaningful_query_terms(text: &str) -> std::collections::HashSet<String> {
     const STOP_WORDS: &[&str] = &[
-        "about", "after", "also", "and", "are", "can", "could", "does", "for", "from", "have",
-        "help", "how", "into", "make", "more", "need", "please", "that", "the", "this", "what",
-        "when", "where", "which", "will", "with", "would",
+        "about", "add", "after", "all", "also", "and", "any", "are", "but", "can", "check",
+        "could", "create", "current", "data", "delete", "does", "edit", "file", "files", "find",
+        "for", "from", "get", "give", "has", "have", "help", "here", "how", "info", "into", "item",
+        "items", "just", "like", "list", "make", "more", "need", "new", "not", "now", "one",
+        "only", "out", "please", "read", "remove", "return", "returns", "run", "search", "set",
+        "show", "some", "text", "that", "the", "them", "then", "there", "these", "they", "this",
+        "tool", "update", "use", "user", "using", "want", "was", "what", "when", "where", "which",
+        "who", "why", "will", "with", "would", "write", "you", "your",
     ];
     text.split(|ch: char| !ch.is_alphanumeric())
-        .filter(|word| word.len() > 2)
+        .filter(|word| word.len() >= 4)
         .map(str::to_ascii_lowercase)
         .filter(|word| !STOP_WORDS.contains(&word.as_str()))
         .collect()
@@ -2663,6 +2969,14 @@ async fn run_tool_call(
                 None
             }
         },
+        "run_command" if context.resolved_profile != HarnessProfile::FreeHand => {
+            if let Some(cmd) = call.arguments.get("command").and_then(Value::as_str)
+                && let Some(msg) = tools::detect_throwaway_tmp_probe(cmd)
+            {
+                refusal = Some(msg.to_string());
+            }
+            None
+        }
         _ => None,
     };
 
@@ -2868,9 +3182,9 @@ async fn run_tool_call(
         } else if matches!(canonical_name, "doc_toc" | "doc_search" | "doc_read_range") {
             run_doc_tool(context, canonical_name, &call.arguments).await
         } else if canonical_name == "web_search" {
-            tools::web_search(&call.arguments).await
+            web::web_search(&call.arguments).await
         } else if canonical_name == "fetch_url" {
-            tools::fetch_url(&call.arguments).await
+            web::fetch_url(&call.arguments).await
         } else if matches!(
             canonical_name,
             "read_file"
@@ -3249,6 +3563,7 @@ async fn run_delegate(
         graph: context.graph,
         model: context.model,
         provider: Arc::clone(&context.provider),
+        resolved_profile: context.resolved_profile,
         thinking_policy: context.thinking_policy,
         command_mode: context.command_mode,
         permissions: context.permissions,
@@ -3431,6 +3746,7 @@ async fn run_probe_approaches(
                     graph: context.graph,
                     model: context.model,
                     provider: Arc::clone(&context.provider),
+                    resolved_profile: context.resolved_profile,
                     command_mode: context.command_mode,
                     permissions: context.permissions,
                     agents: context.agents,
@@ -4169,6 +4485,7 @@ mod tests {
         let general = filter_chat_tools_for_query(
             tools::chat_tool_definitions(true, true),
             "Explain how photosynthesis works.",
+            false,
         );
         let general_names: Vec<&str> = general
             .iter()
@@ -4180,9 +4497,22 @@ mod tests {
         assert!(!general_names.contains(&"web_search"));
         assert!(general_names.contains(&"read_file"));
 
+        let web_on = filter_chat_tools_for_query(
+            tools::chat_tool_definitions(true, true),
+            "Who is the CEO of Intel?",
+            true,
+        );
+        let web_on_names: Vec<&str> = web_on
+            .iter()
+            .filter_map(|tool| tool.pointer("/function/name").and_then(Value::as_str))
+            .collect();
+        assert!(web_on_names.contains(&"web_search"));
+        assert!(web_on_names.contains(&"fetch_url"));
+
         let document_question = filter_chat_tools_for_query(
             tools::chat_tool_definitions(true, false),
             "Summarize the attached document.",
+            false,
         );
         assert!(!document_question.iter().any(|tool| {
             tool.pointer("/function/name").and_then(Value::as_str) == Some("generate_document")
@@ -4191,6 +4521,7 @@ mod tests {
         let planning = filter_chat_tools_for_query(
             tools::chat_tool_definitions(false, false),
             "Create a checklist and track progress on the plan.",
+            false,
         );
         let planning_names: Vec<&str> = planning
             .iter()
@@ -4201,6 +4532,7 @@ mod tests {
         let document = filter_chat_tools_for_query(
             tools::chat_tool_definitions(true, false),
             "Create a PDF report for the quarterly review.",
+            false,
         );
         assert!(document.iter().any(
             |tool| tool.pointer("/function/name").and_then(Value::as_str)
@@ -4341,5 +4673,119 @@ mod tests {
         assert_eq!(messages[0]["role"], "assistant");
         assert_eq!(messages[0]["tool_calls"][0]["id"], "c2");
         assert_eq!(messages[1]["tool_call_id"], "c2");
+    }
+
+    #[test]
+    fn frontier_detection_auto_handles_upgraded_generations_and_capabilities() {
+        // Current & future frontier models across major labs
+        for model in [
+            "anthropic/claude-opus-4-6",
+            "claude-opus-5",
+            "claude-sonnet-4-6",
+            "claude-sonnet-5",
+            "claude-6",
+            "openai/gpt-5",
+            "gpt-5.4",
+            "gpt-6",
+            "gpt-7",
+            "gpt-5.3-codex",
+            "o3",
+            "o4-pro",
+            "o5",
+            "google/gemini-2.5-pro",
+            "gemini-3-pro-preview",
+            "gemini-3.1-pro",
+            "gemini-4-pro",
+            "deepseek/deepseek-r1",
+            "deepseek-r2",
+            "deepseek-v3.2",
+            "deepseek-v4",
+            "x-ai/grok-3",
+            "grok-4.1",
+            "grok-5",
+            "qwen/qwen3-max",
+            "qwen3-coder-480b-a35b",
+            "qwen4-max",
+            "moonshotai/kimi-k2.5",
+            "kimi-k3",
+            "z-ai/glm-5",
+            "glm-6",
+        ] {
+            assert!(
+                is_frontier_model("openrouter", model, None),
+                "expected '{model}' to be detected as frontier"
+            );
+        }
+
+        // Brand-new unknown lab model auto-detected via /v1/models capabilities (reasoning + >=200k ctx)
+        let future_caps = ModelCapabilities {
+            supports_thinking: true,
+            supports_tools: true,
+            supports_vision: true,
+            context_window: Some(256_000),
+        };
+        assert!(is_frontier_model(
+            "openrouter",
+            "newlab/nova-flagship-v1",
+            Some(future_caps)
+        ));
+
+        // Lightweight / flash / mini / small-distill / local models stay off FreeHand
+        for non_frontier in [
+            "gpt-5-mini",
+            "gpt-5-nano",
+            "gpt-4o",
+            "o3-mini",
+            "o4-mini",
+            "claude-haiku-4-5",
+            "gemini-2.5-flash",
+            "gemini-3-flash",
+            "deepseek-r1-distill-qwen-14b",
+            "qwen3-8b",
+            "grok-3-mini",
+        ] {
+            let caps = if non_frontier == "gpt-4o" {
+                None
+            } else {
+                Some(future_caps)
+            };
+            assert!(
+                !is_frontier_model("openrouter", non_frontier, caps),
+                "expected '{non_frontier}' NOT to trigger frontier FreeHand"
+            );
+        }
+        assert!(!is_frontier_model(
+            "ollama",
+            "claude-opus-5",
+            Some(future_caps)
+        ));
+    }
+
+    #[test]
+    fn auto_profile_uses_hybrid_for_routine_tasks_and_freehand_for_complex_frontier_tasks() {
+        // Routine task on frontier model -> Hybrid (fast IDE + Code Graph tools, no /tmp probes)
+        assert_eq!(
+            HarnessProfile::Auto.resolve_auto("openrouter", "claude-opus-4-6", None, false),
+            HarnessProfile::Hybrid
+        );
+        // Complex big task on frontier model -> FreeHand
+        assert_eq!(
+            HarnessProfile::Auto.resolve_auto("openrouter", "claude-opus-4-6", None, true),
+            HarnessProfile::FreeHand
+        );
+        assert_eq!(
+            HarnessProfile::Auto.resolve_auto("openai", "gpt-6", None, true),
+            HarnessProfile::FreeHand
+        );
+        // Complex big task on mini/flash model -> Hybrid
+        assert_eq!(
+            HarnessProfile::Auto.resolve_auto("openai", "gpt-5-mini", None, true),
+            HarnessProfile::Hybrid
+        );
+        // Local Ollama -> Guided regardless of task size
+        assert_eq!(
+            HarnessProfile::Auto.resolve_auto("ollama", "qwen3:32b", None, true),
+            HarnessProfile::Guided
+        );
     }
 }

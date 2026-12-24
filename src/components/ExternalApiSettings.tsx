@@ -11,6 +11,7 @@ import {
   Plug,
   PlugZap,
   Plus,
+  RefreshCw,
   Trash2,
   X,
 } from "lucide-react";
@@ -79,6 +80,10 @@ export default function ExternalApiSettings({
   const [isLoading, setIsLoading] = useState(() => initialProviders === undefined);
   const [isSaving, setIsSaving] = useState(false);
   const [isTesting, setIsTesting] = useState(false);
+  const [isRefreshingAll, setIsRefreshingAll] = useState(false);
+  const [refreshingProviderId, setRefreshingProviderId] = useState<string | null>(
+    null
+  );
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
@@ -218,6 +223,55 @@ export default function ExternalApiSettings({
     [editingId, loadProviders, onChanged, resetForm]
   );
 
+  const handleRefreshAll = useCallback(async () => {
+    setError(null);
+    setNotice(null);
+    setIsRefreshingAll(true);
+    try {
+      const loaded = await loadProviders();
+      onChanged?.(loaded);
+      setNotice("Refreshed providers and models.");
+    } catch (refreshError) {
+      setError(
+        refreshError instanceof Error
+          ? refreshError.message
+          : String(refreshError)
+      );
+    } finally {
+      setIsRefreshingAll(false);
+    }
+  }, [loadProviders, onChanged]);
+
+  const handleRefreshProvider = useCallback(
+    async (provider: ExternalProviderConfig) => {
+      setError(null);
+      setNotice(null);
+      setRefreshingProviderId(provider.providerId);
+      try {
+        const models = await testExternalProvider({
+          providerId: provider.providerId,
+          baseUrl: null,
+          apiKey: null,
+        });
+        onChanged?.(providers);
+        setNotice(
+          `Refreshed "${provider.providerId}": ${models.length} model${
+            models.length === 1 ? "" : "s"
+          } available.`
+        );
+      } catch (refreshError) {
+        setError(
+          refreshError instanceof Error
+            ? refreshError.message
+            : String(refreshError)
+        );
+      } finally {
+        setRefreshingProviderId(null);
+      }
+    },
+    [onChanged, providers]
+  );
+
   const disabled = isLoading || isSaving;
   const canSave =
     !disabled &&
@@ -226,11 +280,46 @@ export default function ExternalApiSettings({
 
   return (
     <div className="external-api">
-      <p>
-        Add one or more servers that speak the OpenAI chat-completions API —
-        OpenAI, OpenRouter, LM Studio, vLLM, Groq, Together, and others.
-        Providers added here are only available for the coding agent.
-      </p>
+      <div
+        style={{
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "space-between",
+          gap: 12,
+        }}
+      >
+        <span
+          style={{
+            fontSize: 12,
+            fontWeight: 500,
+            color: "var(--text-2)",
+          }}
+        >
+          Configured providers ({providers.length})
+        </span>
+        <button
+          type="button"
+          className="secondary-button"
+          style={{
+            display: "inline-flex",
+            alignItems: "center",
+            gap: 5,
+            padding: "4px 10px",
+            fontSize: 11,
+          }}
+          onClick={() => void handleRefreshAll()}
+          disabled={disabled || isRefreshingAll}
+          title="Refresh all providers and models"
+          aria-label="Refresh all providers and models"
+        >
+          {isRefreshingAll ? (
+            <Loader2 size={12} className="spin" />
+          ) : (
+            <RefreshCw size={12} />
+          )}
+          <span>Refresh all</span>
+        </button>
+      </div>
 
       {(() => {
         const prefs: ModelPreferences = modelPrefs ?? {
@@ -460,6 +549,24 @@ export default function ExternalApiSettings({
                       )}
                       {ext && (
                         <>
+                          <button
+                            type="button"
+                            className="external-api-item-btn"
+                            onClick={() => void handleRefreshProvider(ext)}
+                            disabled={
+                              disabled ||
+                              isRefreshingAll ||
+                              refreshingProviderId === ext.providerId
+                            }
+                            title={`Refresh models for ${ext.providerId}`}
+                            aria-label={`Refresh models for ${ext.providerId}`}
+                          >
+                            {refreshingProviderId === ext.providerId ? (
+                              <Loader2 size={12} className="spin" />
+                            ) : (
+                              <RefreshCw size={12} />
+                            )}
+                          </button>
                           <button
                             type="button"
                             className="external-api-item-btn"

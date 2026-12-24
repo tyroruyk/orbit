@@ -7,6 +7,7 @@ import remarkMath from "remark-math";
 import "katex/dist/katex.min.css";
 import {
   AlertCircle,
+  BookOpen,
   Brain,
   Check,
   ChevronDown,
@@ -36,8 +37,10 @@ import {
   type FileEditSummary,
 } from "../../lib/diff";
 import { formatModelLabel, formatModelTitle } from "../../lib/modelLabel";
+import { parseSkillInvocations } from "../../lib/skills";
 import type {
   ChatMessage,
+  SkillInfo,
   SubagentLane,
   ToolExecutionTrace,
 } from "../../lib/types";
@@ -490,6 +493,7 @@ const SourcesBlock = memo(function SourcesBlock({
 
 type MessageItemProps = {
   message: ChatMessage;
+  skills?: SkillInfo[];
   isStreaming?: boolean;
   canUndo?: boolean;
   onRequestUndo?: (message: ChatMessage) => void;
@@ -702,6 +706,7 @@ function formatWorkingDuration(totalSeconds: number): string {
 
 const MessageItem = memo(function MessageItem({
   message,
+  skills = [],
   isStreaming = false,
   canUndo = false,
   onRequestUndo,
@@ -802,9 +807,13 @@ const MessageItem = memo(function MessageItem({
   }
 
   if (message.role === "user") {
-    const { prompt: userPrompt, files: attachedFiles } = parseUserAttachments(
+    const { prompt: rawPrompt, files: attachedFiles } = parseUserAttachments(
       message.content
     );
+    const { skillNames: attachedSkills, task: userPrompt } =
+      skills.length > 0
+        ? parseSkillInvocations(rawPrompt, skills)
+        : { skillNames: [] as string[], task: rawPrompt };
     // Fallback chips for any legacy image message persisted before `<attached_image>` tags.
     const displayFiles =
       attachedFiles.length > 0
@@ -815,12 +824,27 @@ const MessageItem = memo(function MessageItem({
             ext: ".png",
             truncated: false,
           }));
+    const hasHeaderChips = attachedSkills.length > 0 || displayFiles.length > 0;
     return (
       <div className={`msg-item-wrap msg-row-user ${animate ? "msg-animate" : ""}`}>
         <div className="msg-user-col">
           <div className="msg-user-bubble">
-            {displayFiles.length > 0 && (
+            {hasHeaderChips && (
               <div className="msg-user-attachments">
+                {attachedSkills.map((skillName) => {
+                  const skillDesc = skills.find((s) => s.name === skillName)?.description;
+                  return (
+                    <span
+                      key={`skill-${skillName}`}
+                      className="msg-user-skill-chip"
+                      title={skillDesc || `/${skillName}`}
+                    >
+                      <BookOpen size={11} className="msg-user-skill-chip-icon" />
+                      <span className="msg-user-skill-chip-name">/{skillName}</span>
+                      <span className="msg-user-skill-chip-label">Skill</span>
+                    </span>
+                  );
+                })}
                 {displayFiles.map((file, idx) => (
                   <span
                     key={`file-${idx}`}

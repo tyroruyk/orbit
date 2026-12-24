@@ -32,7 +32,6 @@ import type { ThinkingPolicy } from "../../lib/thinking";
 import {
   mergeTranscript,
   splitStreamingTail,
-  streamingReplyBelongsTo,
 } from "../../lib/transcript";
 import type {
   AgentChatResponse,
@@ -57,7 +56,6 @@ import Composer from "./Composer";
 import ConsoleTopbar from "./ConsoleTopbar";
 import MessageItem, { parseUserAttachments } from "./MessageItem";
 import ResourceMeter from "./ResourceMeter";
-import { useAgentStream } from "./useAgentStream";
 
 type HarnessConsoleProps = {
   mode: AppMode;
@@ -111,6 +109,45 @@ type FileRestoreEntry = {
 let nextRequestId = 1;
 
 const INFLIGHT_DRAFT_KEY = "orbit.inflightDrafts.v1";
+const MESSAGE_QUEUES_KEY = "orbit.messageQueues.v1";
+
+function readStoredMessageQueues(): Record<string, string[]> {
+  try {
+    const raw = window.localStorage.getItem(MESSAGE_QUEUES_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object") return {};
+    const out: Record<string, string[]> = {};
+    for (const [sid, list] of Object.entries(parsed)) {
+      if (Array.isArray(list)) {
+        const clean = list
+          .filter((item): item is string => typeof item === "string")
+          .map((item) => item.trim())
+          .filter(Boolean);
+        if (clean.length > 0) out[sid] = clean;
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function writeStoredMessageQueues(queues: Record<string, string[]>): void {
+  try {
+    const clean: Record<string, string[]> = {};
+    for (const [sid, list] of Object.entries(queues)) {
+      if (Array.isArray(list) && list.length > 0) {
+        clean[sid] = list;
+      }
+    }
+    if (Object.keys(clean).length === 0) {
+      window.localStorage.removeItem(MESSAGE_QUEUES_KEY);
+    } else {
+      window.localStorage.setItem(MESSAGE_QUEUES_KEY, JSON.stringify(clean));
+    }
+  } catch {}
+}
 
 type InflightDraft = {
   sessionId: string;
@@ -289,8 +326,31 @@ export default function HarnessConsole({
   const [attachments, setAttachments] = useState<ChatAttachment[]>([]);
   const [attachmentNotice, setAttachmentNotice] = useState<string | null>(null);
   const [strictFolder, setStrictFolder] = useState(false);
-  const [webSearch, setWebSearch] = useState(false);
-  const [isStreaming, setIsStreaming] = useState(false);
+  const [chatWebSearch, setChatWebSearch] = useState(false);
+  const [codeWebSearch, setCodeWebSearch] = useState(true);
+  const webSearch = mode === "code" ? codeWebSearch : chatWebSearch;
+  const [runningRequests, setRunningRequests] = useState<Record<string, number>>({});
+  const runningRequestsRef = useRef<Record<string, number>>({});
+  const [streamingTails, setStreamingTails] = useState<Record<string, ChatMessage>>({});
+  const [messageQueues, setMessageQueues] = useState<Record<string, string[]>>(() =>
+    readStoredMessageQueues()
+  );
+  const messageQueuesRef = useRef<Record<string, string[]>>(messageQueues);
+  const drainingSessionsRef = useRef<Set<string>>(new Set());
+  const stoppedSessionsRef = useRef<Set<string>>(new Set());
+
+  const commitMessageQueues = useCallback(
+    (next: Record<string, string[]>) => {
+      messageQueuesRef.current = next;
+      setMessageQueues(next);
+      writeStoredMessageQueues(next);
+    },
+    []
+  );
+  const isCurrentSessionStreaming = Boolean(
+    session?.id && runningRequests[session.id] !== undefined
+  );
+  const isStreaming = isCurrentSessionStreaming;
   const [isStopping, setIsStopping] = useState(false);
   const [meter, setMeter] = useState<MeterSnapshot | null>(null);
 
@@ -462,79 +522,40 @@ export default function HarnessConsole({
   const sessionDurationsRef = useRef<Map<number, number>>(new Map());
   const sessionErrorsRef = useRef<Map<string, ChatMessage>>(new Map());
 
-  // The streaming reply lives in its own hook so the console only re-renders
-  // the tail while a turn is generating.
-  const {
-    streamingMsg,
-    beginTurn,
-    appendContent,
-    appendThinking,
-    upsertTool,
-    upsertSubagentLane,
-    setSources,
-    contentRef: streamContentRef,
-    thinkingRef: streamThinkingRef,
-    toolsRef: streamToolsRef,
-    sourcesRef: streamSourcesRef,
-    startedAtRef: streamStartedAtRef,
-    endTurn,
-    restoreTail,
-  } = useAgentStream({
-    onTail: useCallback((tail: ChatMessage) => {
-      // Keep the live reply in the in-flight list so a transcript reload that
-      // lands mid-generation can merge it back in.
-      const sessionId = streamingSessionIdRef.current;
-      if (!sessionId) return;
-      inFlightMessagesRef.current = [
-        ...inFlightMessagesRef.current.filter(
-          (entry) => entry.message.id !== "streaming_tail"
-        ),
-        { sessionId, message: tail },
-      ];
-    }, []),
-  });
+  // Checkpoint in-flight streaming output for all active sessions to localStorage
+  // every 10s and on window close/unload so closing the app mid-generation never loses work.
+  const streamingTailsRef = useRef<Record<string, ChatMessage>>({});
+  streamingTailsRef.current = streamingTails;
+  const hasAnyRunningSession = Object.keys(runningRequests).length > 0;
 
-  // Checkpoint in-flight streaming output to localStorage every 2s and on
-  // window close/unload so closing the app mid-generation never loses work.
   useEffect(() => {
-    if (!isStreaming) return;
-    const persistDraft = () => {
-      const sid = streamingSessionIdRef.current;
-      if (!sid) return;
-      const content = streamContentRef.current;
-      const thinking = streamThinkingRef.current;
-      const tools = streamToolsRef.current;
-      if (!content && !thinking && tools.length === 0) return;
-      writeInflightDraft({
-        sessionId: sid,
-        content,
-        thinking,
-        toolCalls: [...tools],
-        sources:
-          streamSourcesRef.current.length > 0
-            ? [...streamSourcesRef.current]
-            : undefined,
-        model: streamingModelRef.current ?? selectedModelKey,
-        startedAt: streamStartedAtRef.current,
-      });
+    if (!hasAnyRunningSession) return;
+    const persistDrafts = () => {
+      for (const [sid, tail] of Object.entries(streamingTailsRef.current)) {
+        const content = tail.content ?? "";
+        const thinking = tail.thinking ?? "";
+        const tools = tail.toolCalls ?? [];
+        if (!content && !thinking && tools.length === 0) continue;
+        writeInflightDraft({
+          sessionId: sid,
+          content,
+          thinking,
+          toolCalls: [...tools],
+          sources: tail.sources ? [...tail.sources] : undefined,
+          model: tail.model ?? selectedModelKey,
+          startedAt: tail.startedAt ?? Date.now(),
+        });
+      }
     };
-    const timer = window.setInterval(persistDraft, 10000);
-    window.addEventListener("beforeunload", persistDraft);
-    window.addEventListener("pagehide", persistDraft);
+    const timer = window.setInterval(persistDrafts, 10000);
+    window.addEventListener("beforeunload", persistDrafts);
+    window.addEventListener("pagehide", persistDrafts);
     return () => {
       window.clearInterval(timer);
-      window.removeEventListener("beforeunload", persistDraft);
-      window.removeEventListener("pagehide", persistDraft);
+      window.removeEventListener("beforeunload", persistDrafts);
+      window.removeEventListener("pagehide", persistDrafts);
     };
-  }, [
-    isStreaming,
-    selectedModelKey,
-    streamContentRef,
-    streamThinkingRef,
-    streamToolsRef,
-    streamSourcesRef,
-    streamStartedAtRef,
-  ]);
+  }, [hasAnyRunningSession, selectedModelKey]);
 
   /**
    * The live reply, but only when it belongs to the chat on screen.
@@ -546,16 +567,9 @@ export default function HarnessConsole({
    * again where it left off.
    */
   const visibleStreamingMsg = useMemo(() => {
-    if (!streamingMsg) return null;
-    if (!streamingReplyBelongsTo(streamingSessionIdRef.current, session?.id)) {
-      return null;
-    }
-    const activeModel = streamingModelRef.current;
-    if (activeModel && !streamingMsg.model) {
-      return { ...streamingMsg, model: activeModel };
-    }
-    return streamingMsg;
-  }, [streamingMsg, session?.id]);
+    if (!session?.id) return null;
+    return streamingTails[session.id] ?? null;
+  }, [streamingTails, session?.id]);
 
   // Append external file-mention inserts from the Inspector Files tab.
   useEffect(() => {
@@ -623,6 +637,9 @@ export default function HarnessConsole({
         // The streaming reply renders on its own, below the transcript, so it
         // is kept out of the message list and restored as the tail instead.
         const { settled, tail } = splitStreamingTail(inFlight);
+        const isSessionActivelyRunning =
+          runningRequestsRef.current[session.id] !== undefined ||
+          Boolean(streamingTailsRef.current[session.id]);
         const cachedError = sessionErrorsRef.current.get(session.id);
         let merged = mergeTranscript(
           storedListToChat(rows, sessionDurationsRef.current),
@@ -630,7 +647,11 @@ export default function HarnessConsole({
         );
 
         // Recover any interrupted draft saved before an unexpected app close.
-        const savedDraft = !tail ? readInflightDrafts()[session.id] : undefined;
+        // Never treat a live background-streaming session as an interrupted draft!
+        const savedDraft =
+          !tail && !isSessionActivelyRunning
+            ? readInflightDrafts()[session.id]
+            : undefined;
         if (savedDraft) {
           clearInflightDraft(session.id);
           const recoveredContent = savedDraft.content
@@ -672,7 +693,6 @@ export default function HarnessConsole({
             ? [...merged, cachedError]
             : merged
         );
-        if (tail) restoreTail(tail);
         setIsLoadingTranscript(false);
         // A loaded transcript opens at its end, not its start: the reply the
         // user came back for is the last one, and scrolling to the bottom
@@ -712,6 +732,7 @@ export default function HarnessConsole({
   const scrollRafRef = useRef<number | null>(null);
   const pendingAutoScrollRef = useRef(false);
   const pendingScrollCheckRef = useRef(false);
+  const forceScrollToBottomRef = useRef(false);
 
   const scheduleScrollWork = useCallback(() => {
     if (scrollRafRef.current !== null) return;
@@ -720,9 +741,16 @@ export default function HarnessConsole({
       const el = scrollRef.current;
       const checkScroll = pendingScrollCheckRef.current;
       const autoScroll = pendingAutoScrollRef.current;
+      const forceBottom = forceScrollToBottomRef.current;
       pendingScrollCheckRef.current = false;
       pendingAutoScrollRef.current = false;
+      forceScrollToBottomRef.current = false;
       if (!el) return;
+      if (forceBottom) {
+        el.scrollTop = bottomScrollTop(el.scrollHeight, el.clientHeight);
+        isNearBottomRef.current = true;
+        return;
+      }
       if (checkScroll) {
         isNearBottomRef.current = isNearBottom(
           el.scrollHeight,
@@ -823,15 +851,21 @@ export default function HarnessConsole({
   }
 
   const handleStop = useCallback(async () => {
-    const reqId = activeRequestIdRef.current;
-    if (reqId === null) return;
+    const sid = session?.id ?? null;
+    const reqId =
+      (sid ? runningRequestsRef.current[sid] : undefined) ??
+      activeRequestIdRef.current;
+    if (reqId === null || reqId === undefined) return;
+    if (sid) {
+      stoppedSessionsRef.current.add(sid);
+    }
     setIsStopping(true);
     try {
       await invoke("cancel_agent_chat", { requestId: reqId });
     } catch {
       // Ignore if turn already finished.
     }
-  }, []);
+  }, [session?.id]);
 
   // Escape stops an active generation or closes the undo confirmation dialog.
   useEffect(() => {
@@ -1028,6 +1062,66 @@ export default function HarnessConsole({
     ]);
   }, []);
 
+  const attachFilePaths = useCallback(async (paths: string[]) => {
+    if (paths.length === 0) return;
+    const errors: string[] = [];
+    for (const filePath of paths.slice(0, 6)) {
+      try {
+        const payload = await invoke<{
+          kind: "image" | "file";
+          name: string;
+          mimeType: string;
+          sizeBytes: number;
+          dataUrl?: string | null;
+          textContent?: string | null;
+          truncated: boolean;
+        }>("read_attached_file", { path: filePath });
+
+        setAttachments((prev) => {
+          if (prev.length >= 6) return prev;
+          return [
+            ...prev,
+            {
+              id: `att_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+              kind: payload.kind,
+              name: payload.name,
+              mimeType: payload.mimeType,
+              sizeBytes: payload.sizeBytes,
+              dataUrl: payload.dataUrl ?? undefined,
+              textContent: payload.textContent ?? undefined,
+              truncated: payload.truncated,
+            },
+          ];
+        });
+      } catch (err) {
+        errors.push(
+          typeof err === "string"
+            ? err
+            : err instanceof Error
+              ? err.message
+              : `Could not attach ${filePath}`
+        );
+      }
+    }
+    if (errors.length > 0) {
+      setAttachmentNotice(errors.join(" "));
+    } else {
+      setAttachmentNotice(null);
+    }
+  }, []);
+
+  useEffect(() => {
+    const onDroppedFiles = (event: Event) => {
+      const detail = (event as CustomEvent<string[]>).detail;
+      if (!Array.isArray(detail) || detail.length === 0) return;
+      void attachFilePaths(detail);
+    };
+    window.addEventListener("orbit:attach-dropped-files", onDroppedFiles);
+    return () => {
+      window.removeEventListener("orbit:attach-dropped-files", onDroppedFiles);
+    };
+  }, [attachFilePaths]);
+
   const handlePickFiles = useCallback(async () => {
     try {
       const picked = await open({
@@ -1037,60 +1131,44 @@ export default function HarnessConsole({
       });
       if (!picked) return;
       const paths = Array.isArray(picked) ? picked : [picked];
-      const errors: string[] = [];
-      for (const filePath of paths.slice(0, 6)) {
-        try {
-          const payload = await invoke<{
-            kind: "image" | "file";
-            name: string;
-            mimeType: string;
-            sizeBytes: number;
-            dataUrl?: string | null;
-            textContent?: string | null;
-            truncated: boolean;
-          }>("read_attached_file", { path: filePath });
-
-          setAttachments((prev) => {
-            if (prev.length >= 6) return prev;
-            return [
-              ...prev,
-              {
-                id: `att_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
-                kind: payload.kind,
-                name: payload.name,
-                mimeType: payload.mimeType,
-                sizeBytes: payload.sizeBytes,
-                dataUrl: payload.dataUrl ?? undefined,
-                textContent: payload.textContent ?? undefined,
-                truncated: payload.truncated,
-              },
-            ];
-          });
-        } catch (err) {
-          errors.push(
-            typeof err === "string"
-              ? err
-              : err instanceof Error
-                ? err.message
-                : `Could not attach ${filePath}`
-          );
-        }
-      }
-      if (errors.length > 0) {
-        setAttachmentNotice(errors.join(" "));
-      } else {
-        setAttachmentNotice(null);
-      }
+      await attachFilePaths(paths);
     } catch {
       // User cancelled or dialog unavailable.
     }
-  }, []);
+  }, [attachFilePaths]);
 
   const sendPrompt = useCallback(
-    async (rawText: string) => {
+    async (
+      rawText: string,
+      options?: { targetSession?: AgentSession; fromQueue?: boolean }
+    ) => {
       const trimmed = rawText.trim();
-      if ((!trimmed && attachments.length === 0) || isStreaming) return;
+      const isQueuedTurn = Boolean(options?.fromQueue);
+      if (!trimmed && (isQueuedTurn || attachments.length === 0)) return;
       if (mode === "code" && !workspace) return;
+
+      const effectiveSession = options?.targetSession ?? session;
+
+      // If THIS session is already generating (or already draining its next
+      // queued item), enqueue the message instead of sending concurrently —
+      // while other sessions remain free to start immediately.
+      if (
+        !isQueuedTurn &&
+        effectiveSession?.id &&
+        (runningRequestsRef.current[effectiveSession.id] !== undefined ||
+          drainingSessionsRef.current.has(effectiveSession.id))
+      ) {
+        if (!trimmed) return;
+        const sid = effectiveSession.id;
+        const nextQueue = [...(messageQueuesRef.current[sid] ?? []), trimmed];
+        commitMessageQueues({
+          ...messageQueuesRef.current,
+          [sid]: nextQueue,
+        });
+        setInput("");
+        setSelectedSkillNames([]);
+        return;
+      }
 
       // 1. Handle slash commands locally in Code mode (and /think, /clear, /help in Chat mode).
       let parsed = parseSlashCommand(trimmed);
@@ -1180,19 +1258,25 @@ export default function HarnessConsole({
         return;
       }
 
-      setInput("");
-      const imageAttachments = attachments.filter(
-        (a) => a.kind === "image" && a.dataUrl
-      );
+      if (!isQueuedTurn) {
+        setInput("");
+      }
+      const imageAttachments = isQueuedTurn
+        ? []
+        : attachments.filter((a) => a.kind === "image" && a.dataUrl);
       const attachedImages =
         imageAttachments.length > 0
           ? imageAttachments.map((a) => a.dataUrl as string)
           : undefined;
-      const attachedFiles = attachments.filter(
-        (a) => a.kind === "file" && a.textContent !== undefined
-      );
-      setAttachments([]);
-      setAttachmentNotice(null);
+      const attachedFiles = isQueuedTurn
+        ? []
+        : attachments.filter(
+            (a) => a.kind === "file" && a.textContent !== undefined
+          );
+      if (!isQueuedTurn) {
+        setAttachments([]);
+        setAttachmentNotice(null);
+      }
 
       const basePrompt =
         trimmed ||
@@ -1211,13 +1295,31 @@ export default function HarnessConsole({
           ? [basePrompt, ...attachmentBlocks].join("\n\n")
           : basePrompt;
 
-      const isBrandNewSession = session === null;
-      let activeSession = session;
+      const isBrandNewSession = effectiveSession === null;
+      let activeSession = effectiveSession;
       if (!activeSession) {
         const created = await onEnsureSession(basePrompt);
         if (!created) return;
         justCreatedSessionIdRef.current = created.id;
         activeSession = created;
+      }
+
+      const targetSessionId = activeSession.id;
+      const viewingTargetSession = activeSessionIdRef.current === targetSessionId;
+
+      // Always read the fresh stored transcript when draining a queued message
+      // (or sending in the background) so the previous turn's assistant reply
+      // is guaranteed to be included in `nextHistory`, preventing stale-closure
+      // overwrites and ensuring strictly sequential one-by-one execution.
+      let baseHistory = messages;
+      if (isQueuedTurn || !viewingTargetSession) {
+        const storedRows = await invoke<StoredAgentMessage[]>(
+          "get_agent_session",
+          { sessionId: targetSessionId }
+        ).catch(() => null);
+        if (storedRows) {
+          baseHistory = storedListToChat(storedRows, sessionDurationsRef.current);
+        }
       }
 
       const userMsg: ChatMessage = {
@@ -1226,9 +1328,24 @@ export default function HarnessConsole({
         content: finalContent,
         images: attachedImages,
       };
-      const nextHistory = [...messages, userMsg];
-      isNearBottomRef.current = true;
-      setMessages(nextHistory);
+      const nextHistory = [...baseHistory, userMsg];
+      if (activeSessionIdRef.current === targetSessionId) {
+        forceScrollToBottomRef.current = true;
+        isNearBottomRef.current = true;
+        pendingScrollCheckRef.current = false;
+        pendingAutoScrollRef.current = true;
+        setMessages(nextHistory);
+        scheduleScrollWork();
+        requestAnimationFrame(() => {
+          requestAnimationFrame(() => {
+            const el = scrollRef.current;
+            if (el) {
+              el.scrollTop = bottomScrollTop(el.scrollHeight, el.clientHeight);
+              isNearBottomRef.current = true;
+            }
+          });
+        });
+      }
 
       // Persist user message (Rust `agent_chat` persists the assistant reply).
       let userDbId: number | undefined;
@@ -1240,7 +1357,7 @@ export default function HarnessConsole({
           toolCalls: null,
           images: attachedImages ?? null,
         });
-        if (userDbId !== undefined) {
+        if (userDbId !== undefined && activeSessionIdRef.current === activeSession.id) {
           setMessages((prev) =>
             prev.map((m) =>
               m.id === userMsg.id ? { ...m, dbId: userDbId } : m
@@ -1251,37 +1368,124 @@ export default function HarnessConsole({
         // Non-fatal; continue turn.
       }
 
-      // Prepare throttled streaming state.
+      // Prepare isolated per-session throttled streaming state so multiple
+      // sessions can stream concurrently without overwriting each other.
       const reqId = nextRequestId++;
       const currentSessionId = activeSession.id;
+      const turnModelKey = selectedModelKey || null;
+      const turnStartedAt = Date.now();
+      let turnContent = "";
+      let turnThinking = "";
+      let turnTools: NonNullable<ChatMessage["toolCalls"]> = [];
+      let turnSources: NonNullable<ChatMessage["sources"]> = [];
+      let turnFrameId: number | null = null;
+
+      const publishTurnTail = () => {
+        turnFrameId = null;
+        const tail: ChatMessage = {
+          id: `streaming_${currentSessionId}`,
+          role: "assistant",
+          content: turnContent,
+          thinking: turnThinking || undefined,
+          toolCalls: turnTools.length > 0 ? [...turnTools] : undefined,
+          sources: turnSources.length > 0 ? [...turnSources] : undefined,
+          model: turnModelKey ?? undefined,
+          startedAt: turnStartedAt,
+          streaming: true,
+        };
+        setStreamingTails((prev) => ({ ...prev, [currentSessionId]: tail }));
+        inFlightMessagesRef.current = [
+          ...inFlightMessagesRef.current.filter(
+            (entry) =>
+              entry.sessionId !== currentSessionId || !entry.message.streaming
+          ),
+          { sessionId: currentSessionId, message: tail },
+        ];
+      };
+
+      const scheduleTurnPublish = () => {
+        if (turnFrameId !== null) return;
+        turnFrameId = window.requestAnimationFrame(publishTurnTail);
+      };
+
+      const clearTurnTail = () => {
+        if (turnFrameId !== null) {
+          window.cancelAnimationFrame(turnFrameId);
+          turnFrameId = null;
+        }
+        setStreamingTails((prev) => {
+          if (!(currentSessionId in prev)) return prev;
+          const next = { ...prev };
+          delete next[currentSessionId];
+          return next;
+        });
+      };
+
       sessionErrorsRef.current.delete(currentSessionId);
+      stoppedSessionsRef.current.delete(currentSessionId);
+      drainingSessionsRef.current.delete(currentSessionId);
       activeRequestIdRef.current = reqId;
+      runningRequestsRef.current = {
+        ...runningRequestsRef.current,
+        [currentSessionId]: reqId,
+      };
+      setRunningRequests(runningRequestsRef.current);
+
+      // Remove this message from the persistent queue ONLY now that its own turn
+      // is officially registered in `runningRequestsRef` — so closing the app
+      // before it starts never loses it, and new messages stay queued behind it.
+      if (isQueuedTurn) {
+        const currentQueue = messageQueuesRef.current[currentSessionId] ?? [];
+        if (currentQueue.length > 0) {
+          const [, ...rest] = currentQueue;
+          const updatedQueues = { ...messageQueuesRef.current };
+          if (rest.length > 0) {
+            updatedQueues[currentSessionId] = rest;
+          } else {
+            delete updatedQueues[currentSessionId];
+          }
+          commitMessageQueues(updatedQueues);
+        }
+      }
       setIsStopping(false);
-      setIsStreaming(true);
       onRunningSessionChange(currentSessionId);
-      // The reply is only persisted once the turn ends, so keep it aside for
-      // the transcript reload to merge back in.
-      streamingSessionIdRef.current = currentSessionId;
-      streamingModelRef.current = selectedModelKey || null;
-      beginTurn();
       inFlightMessagesRef.current = [
+        ...inFlightMessagesRef.current.filter(
+          (entry) => entry.sessionId !== currentSessionId
+        ),
         { sessionId: currentSessionId, message: userMsg },
       ];
+      publishTurnTail();
 
       const channel = new Channel<AgentEvent>();
       channel.onmessage = (event) => {
         switch (event.kind) {
           case "content":
-            appendContent(event.text);
+            turnContent += event.text;
+            scheduleTurnPublish();
             break;
           case "thinking":
-            appendThinking(event.text);
+            turnThinking += event.text;
+            scheduleTurnPublish();
             break;
-          case "toolCall":
-            upsertTool(event.call);
+          case "toolCall": {
+            const idx = turnTools.findIndex((t) => t.id === event.call.id);
+            if (idx >= 0) {
+              turnTools = turnTools.map((t, i) => (i === idx ? event.call : t));
+            } else {
+              turnTools = [...turnTools, event.call];
+            }
+            scheduleTurnPublish();
             break;
-          case "toolResult":
-            upsertTool(event.call);
+          }
+          case "toolResult": {
+            const idx = turnTools.findIndex((t) => t.id === event.call.id);
+            if (idx >= 0) {
+              turnTools = turnTools.map((t, i) => (i === idx ? event.call : t));
+            } else {
+              turnTools = [...turnTools, event.call];
+            }
+            scheduleTurnPublish();
             if (
               event.call.name === "todo_add" ||
               event.call.name === "todo_update"
@@ -1289,6 +1493,7 @@ export default function HarnessConsole({
               setTodoNonce((n) => n + 1);
             }
             break;
+          }
           case "fileApprovalRequest":
             onAppendApproval({
               kind: "file",
@@ -1311,13 +1516,16 @@ export default function HarnessConsole({
             });
             break;
           case "meterUpdate":
-            setMeter(event.meter);
+            if (activeSessionIdRef.current === currentSessionId) {
+              setMeter(event.meter);
+            }
             break;
           case "sources":
-            setSources(event.sources);
+            turnSources = event.sources;
+            scheduleTurnPublish();
             break;
-          case "subagentProgress":
-            upsertSubagentLane(event.parentCallId, {
+          case "subagentProgress": {
+            const lane = {
               laneId: event.laneId,
               label: event.label,
               status: event.status,
@@ -1325,8 +1533,27 @@ export default function HarnessConsole({
               steps: event.steps,
               elapsedMs: event.elapsedMs,
               preview: event.preview,
+            };
+            turnTools = turnTools.map((t) => {
+              if (t.id !== event.parentCallId) return t;
+              const existingRaw = t.arguments?._lanes;
+              const existing = Array.isArray(existingRaw)
+                ? (existingRaw as Array<typeof lane>).slice()
+                : [];
+              const idx = existing.findIndex((l) => l.laneId === lane.laneId);
+              if (idx >= 0) existing[idx] = { ...existing[idx], ...lane };
+              else existing.push(lane);
+              return {
+                ...t,
+                arguments: {
+                  ...t.arguments,
+                  _lanes: existing,
+                },
+              };
             });
+            scheduleTurnPublish();
             break;
+          }
         }
       };
 
@@ -1366,7 +1593,7 @@ export default function HarnessConsole({
           harnessProfile,
           mode,
           strictFolder: mode === "chat" ? strictFolder : false,
-          webSearch: mode === "chat" ? webSearch : false,
+          webSearch,
           overviewRequested,
           localModelOptions:
             providerId === "ollama" || providerId === "colibri"
@@ -1375,17 +1602,15 @@ export default function HarnessConsole({
           onEvent: channel,
         });
 
-        const finalContent = response.content || streamContentRef.current;
-        const finalThinking = response.thinking || streamThinkingRef.current;
+        const finalContent = response.content || turnContent;
+        const finalThinking = response.thinking || turnThinking;
         const finalTools =
-          response.toolCalls.length > 0
-            ? response.toolCalls
-            : streamToolsRef.current;
+          response.toolCalls.length > 0 ? response.toolCalls : turnTools;
         const finalSources =
           response.sources && response.sources.length > 0
             ? response.sources
-            : streamSourcesRef.current.length > 0
-            ? [...streamSourcesRef.current]
+            : turnSources.length > 0
+            ? [...turnSources]
             : undefined;
 
         hadWorkspaceMutation = finalTools.some(
@@ -1408,7 +1633,7 @@ export default function HarnessConsole({
         // applied when this session is still the one on screen.
         const stillViewing = activeSessionIdRef.current === currentSessionId;
 
-        const turnDurationMs = Math.max(0, Date.now() - streamStartedAtRef.current);
+        const turnDurationMs = Math.max(0, Date.now() - turnStartedAt);
 
         if (reloaded && reloaded.length > 0) {
           const mapped = storedListToChat(reloaded, sessionDurationsRef.current);
@@ -1497,9 +1722,7 @@ export default function HarnessConsole({
           }
         }
 
-        if (stillViewing) {
-          endTurn();
-        }
+        clearTurnTail();
 
         if (isBrandNewSession && !response.cancelled) {
           void invoke<string>("generate_agent_session_title", {
@@ -1512,25 +1735,21 @@ export default function HarnessConsole({
             .catch(() => {});
         }
       } catch (error) {
-        const partialContent = streamContentRef.current;
-        const partialThinking = streamThinkingRef.current;
-        const partialTools = [...streamToolsRef.current];
+        const partialContent = turnContent;
+        const partialThinking = turnThinking;
+        const partialTools = [...turnTools];
         const partialSources =
-          streamSourcesRef.current.length > 0
-            ? [...streamSourcesRef.current]
-            : undefined;
-        const turnDurationMs = Math.max(
-          0,
-          Date.now() - streamStartedAtRef.current
-        );
+          turnSources.length > 0 ? [...turnSources] : undefined;
+        const turnDurationMs = Math.max(0, Date.now() - turnStartedAt);
         const hasPartial =
           Boolean(partialContent) ||
           Boolean(partialThinking) ||
           partialTools.length > 0;
 
-        endTurn();
+        clearTurnTail();
 
         const nextAdditions: ChatMessage[] = [];
+        let partialPersistedPromise: Promise<unknown> = Promise.resolve();
         if (hasPartial) {
           nextAdditions.push({
             id: `a_partial_${Date.now()}`,
@@ -1539,10 +1758,10 @@ export default function HarnessConsole({
             thinking: partialThinking || undefined,
             toolCalls: partialTools.length > 0 ? partialTools : undefined,
             sources: partialSources,
-            model: streamingModelRef.current ?? selectedModelKey,
+            model: turnModelKey ?? selectedModelKey,
             durationMs: turnDurationMs,
           });
-          void invoke("append_agent_message", {
+          partialPersistedPromise = invoke("append_agent_message", {
             sessionId: currentSessionId,
             role: "assistant",
             content: partialContent,
@@ -1558,28 +1777,41 @@ export default function HarnessConsole({
         };
         sessionErrorsRef.current.set(currentSessionId, errorMsg);
         nextAdditions.push(errorMsg);
-        void invoke<number>("append_agent_message", {
-          sessionId: currentSessionId,
-          role: "error",
-          content: errorText,
-          toolCalls: null,
-        })
-          .then((dbId) => {
-            sessionErrorsRef.current.delete(currentSessionId);
-            if (activeSessionIdRef.current === currentSessionId) {
-              setMessages((prev) =>
-                prev.map((m) => (m.id === errorMsg.id ? { ...m, dbId } : m))
-              );
-            }
-          })
-          .catch(() => {});
 
         if (activeSessionIdRef.current === currentSessionId) {
           setMessages((prev) => [...prev, ...nextAdditions]);
         }
+
+        // Persist the partial assistant text *before* the error row so SQLite
+        // row IDs always keep the error strictly below the generated text!
+        void partialPersistedPromise.then(() =>
+          invoke<number>("append_agent_message", {
+            sessionId: currentSessionId,
+            role: "error",
+            content: errorText,
+            toolCalls: null,
+          })
+            .then((dbId) => {
+              sessionErrorsRef.current.delete(currentSessionId);
+              if (activeSessionIdRef.current === currentSessionId) {
+                setMessages((prev) =>
+                  prev.map((m) => (m.id === errorMsg.id ? { ...m, dbId } : m))
+                );
+              }
+            })
+            .catch(() => {})
+        );
       } finally {
         clearInflightDraft(currentSessionId);
-        activeRequestIdRef.current = null;
+        if (activeRequestIdRef.current === reqId) {
+          activeRequestIdRef.current = null;
+        }
+        const nextRunning = { ...runningRequestsRef.current };
+        if (nextRunning[currentSessionId] === reqId) {
+          delete nextRunning[currentSessionId];
+        }
+        runningRequestsRef.current = nextRunning;
+        setRunningRequests(nextRunning);
         // The reply is persisted now, so it no longer needs to be merged
         // back in by a transcript reload.
         inFlightMessagesRef.current = inFlightMessagesRef.current.filter(
@@ -1590,10 +1822,33 @@ export default function HarnessConsole({
           streamingModelRef.current = null;
         }
         setIsStopping(false);
-        setIsStreaming(false);
-        onRunningSessionChange(null);
+        const remainingRunningSession = Object.keys(nextRunning)[0] ?? null;
+        onRunningSessionChange(remainingRunningSession);
         onClearApprovals();
         onTurnCompleted(hadWorkspaceMutation);
+
+        // Drain the next queued message ONE BY ONE for this session (unless
+        // manually stopped, in which case the remaining items stay safely in
+        // the persisted queue until the user sends or removes them).
+        const wasStopped = stoppedSessionsRef.current.delete(currentSessionId);
+        const queuedForSession = messageQueuesRef.current[currentSessionId] ?? [];
+        if (
+          !wasStopped &&
+          queuedForSession.length > 0 &&
+          !drainingSessionsRef.current.has(currentSessionId)
+        ) {
+          const nextMsg = queuedForSession[0];
+          const capturedSession = activeSession;
+          drainingSessionsRef.current.add(currentSessionId);
+          window.setTimeout(() => {
+            void sendPromptRef.current?.(nextMsg, {
+              targetSession: capturedSession,
+              fromQueue: true,
+            }).catch(() => {
+              drainingSessionsRef.current.delete(currentSessionId);
+            });
+          }, 40);
+        }
       }
     },
     [
@@ -1612,6 +1867,7 @@ export default function HarnessConsole({
       thinkingPolicy,
       strictFolder,
       webSearch,
+      commitMessageQueues,
       onEnsureSession,
       onSelectProfile,
       onToggleInspector,
@@ -1621,14 +1877,7 @@ export default function HarnessConsole({
       onClearApprovals,
       onTurnCompleted,
       appendSystemNote,
-      beginTurn,
-      appendContent,
-      appendThinking,
-      upsertTool,
-      streamContentRef,
-      streamThinkingRef,
-      streamToolsRef,
-      endTurn,
+      scheduleScrollWork,
     ]
   );
 
@@ -1812,6 +2061,7 @@ export default function HarnessConsole({
               <MessageItem
                 key={msg.id}
                 message={msg}
+                skills={skills}
                 canUndo={!isStreaming}
                 sessionModel={session?.model}
                 onRequestUndo={msg.role === "user" ? handleRequestUndo : undefined}
@@ -1838,13 +2088,18 @@ export default function HarnessConsole({
                 activeArtifactId={activeArtifactId}
               />
             )}
-            {pendingApprovals.map((approval) => (
-              <ApprovalCard
-                key={approval.id}
-                approval={approval}
-                onResolve={onResolveApproval}
-              />
-            ))}
+            {pendingApprovals
+              .filter(
+                (approval) =>
+                  !approval.sessionId || approval.sessionId === session?.id
+              )
+              .map((approval) => (
+                <ApprovalCard
+                  key={approval.id}
+                  approval={approval}
+                  onResolve={onResolveApproval}
+                />
+              ))}
           </div>
         )}
         </div>
@@ -1896,7 +2151,10 @@ export default function HarnessConsole({
           strictFolder={strictFolder}
           onToggleStrictFolder={() => setStrictFolder((v) => !v)}
           webSearch={webSearch}
-          onToggleWebSearch={() => setWebSearch((v) => !v)}
+          onToggleWebSearch={() => {
+            if (mode === "code") setCodeWebSearch((v) => !v);
+            else setChatWebSearch((v) => !v);
+          }}
           onSelectModel={onSelectModel}
           onSelectProfile={onSelectProfile}
           onSelectThinkingPolicy={onSelectThinkingPolicy}
@@ -1904,6 +2162,38 @@ export default function HarnessConsole({
           onAddAttachments={handleAddAttachments}
           onPickFiles={handlePickFiles}
           onRemoveAttachment={handleRemoveAttachment}
+          queuedMessages={session?.id ? messageQueues[session.id] ?? [] : []}
+          onRemoveQueuedMessage={(idx) => {
+            if (!session?.id) return;
+            const sid = session.id;
+            const current = messageQueuesRef.current[sid] ?? [];
+            const next = current.filter((_, i) => i !== idx);
+            const updated = { ...messageQueuesRef.current };
+            if (next.length > 0) {
+              updated[sid] = next;
+            } else {
+              delete updated[sid];
+            }
+            commitMessageQueues(updated);
+          }}
+          onSendQueuedNow={
+            !isStreaming &&
+            Boolean(session?.id && (messageQueues[session.id]?.length ?? 0) > 0)
+              ? () => {
+                  if (!session) return;
+                  const sid = session.id;
+                  const queue = messageQueuesRef.current[sid] ?? [];
+                  if (queue.length === 0) return;
+                  drainingSessionsRef.current.add(sid);
+                  void sendPrompt(queue[0], {
+                    targetSession: session,
+                    fromQueue: true,
+                  }).catch(() => {
+                    drainingSessionsRef.current.delete(sid);
+                  });
+                }
+              : undefined
+          }
           onChange={setInput}
           onSubmit={(text) => void sendPrompt(text)}
           onStop={() => void handleStop()}

@@ -64,7 +64,8 @@ const PROFILES: Array<{ value: HarnessProfile; label: string; detail: string }> 
   {
     value: "auto",
     label: "Auto",
-    detail: "Uses Guided for local Ollama models and Hybrid for frontier APIs.",
+    detail:
+      "Guided for local Ollama, Hybrid for everyday edits, and FreeHand for complex tasks on frontier models.",
   },
   {
     value: "hybrid",
@@ -607,7 +608,7 @@ export default function SettingsPage({
             <div className="settings-row">
               <div className="settings-row-label">
                 <strong>
-                  ORBIT v{updater.currentVersion ?? "0.4.0"}
+                  ORBIT v{updater.currentVersion ?? "0.4.1"}
                 </strong>
                 <span>
                   {updater.status === "checking"
@@ -711,7 +712,7 @@ export default function SettingsPage({
           {/* Quiet Footer */}
           <footer className="settings-footer">
             <span>
-              ORBIT Harness · v{updater.currentVersion ?? "0.4.0"} · Local-first
+              ORBIT Harness · v{updater.currentVersion ?? "0.4.1"} · Local-first
               private workspace
             </span>
             <button
